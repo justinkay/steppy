@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -306,6 +307,7 @@ class PointWindowDataset(Dataset):
             *[f"cand_cont_valid::{band_id}" for band_id in self.continuous_band_ids],
             *[f"cand_cat_valid::{band_id}" for band_id in self.categorical_band_ids],
         ]
+        self.candidate_proposal_feature_names = ["cand_log_q"]
 
     def __len__(self):
         return len(self.windows)
@@ -350,6 +352,45 @@ class PointWindowDataset(Dataset):
             cat_valid = env.new_zeros((env.shape[0], 0, env.shape[2]))
 
         return cont_env, cont_valid, cat_env, cat_valid
+
+    def _proposal_log_q(self, spec, step_length, turn_angle):
+        sampler = getattr(spec.manifest, "sampler", {})
+        gamma = sampler.get("gamma") if isinstance(sampler.get("gamma"), dict) else None
+        vonmises = sampler.get("vonmises") if isinstance(sampler.get("vonmises"), dict) else None
+        gamma_params = gamma.get("params") if gamma is not None else None
+        vonmises_params = vonmises.get("params") if vonmises is not None else None
+        is_parametric = str(sampler.get("type", "")) == "parametric"
+        has_gamma = bool(gamma and gamma.get("used", False)) and isinstance(gamma_params, list) and gamma_params
+        has_vonmises = bool(vonmises and vonmises.get("used", False)) and isinstance(vonmises_params, list) and vonmises_params
+        if not (is_parametric and has_gamma and has_vonmises):
+            return torch.zeros_like(step_length)
+        gamma_shape, _gamma_loc, gamma_scale = (float(x) for x in gamma_params)
+        vm_kappa, vm_loc, vm_scale = (float(x) for x in vonmises_params)
+        gamma_log_norm = math.lgamma(gamma_shape) + gamma_shape * math.log(gamma_scale)
+        vm_log_norm = math.log(2.0 * math.pi * vm_scale) + (
+            torch.log(torch.special.i0e(torch.tensor(vm_kappa, dtype=torch.float64)))
+            + abs(vm_kappa)
+        ).item()
+
+        step_length = step_length.to(torch.float64)
+        turn_angle = turn_angle.to(torch.float64)
+        log_q_len = torch.full_like(step_length, -50.0)
+        valid_step_length = step_length > 0
+        if bool(valid_step_length.any()):
+            x = step_length[valid_step_length]
+            log_q_len[valid_step_length] = (
+                (gamma_shape - 1.0) * torch.log(x)
+                - x / gamma_scale
+                - gamma_log_norm
+            )
+        z = (turn_angle - vm_loc) / vm_scale
+        log_q_turn = vm_kappa * torch.cos(z) - vm_log_norm
+        return torch.nan_to_num(
+            (log_q_len + log_q_turn).to(torch.float32),
+            nan=0.0,
+            posinf=50.0,
+            neginf=-50.0,
+        )
 
     def __getitem__(self, idx):
         window = self.windows[idx]
@@ -396,6 +437,7 @@ class PointWindowDataset(Dataset):
             dim=-1,
         )
         candidate_raster_valid = torch.cat([cand_cont_valid, cand_cat_valid], dim=-1)
+        candidate_proposal_features = self._proposal_log_q(spec, step_length, turn_angle).unsqueeze(-1)
         candidate_mask = torch.ones((seq_len, self.candidate_count), dtype=torch.bool)
         prev_dx = torch.zeros(seq_len, dtype=torch.float32)
         prev_dy = torch.zeros(seq_len, dtype=torch.float32)
@@ -458,6 +500,7 @@ class PointWindowDataset(Dataset):
             "token_features": token_features,
             "candidate_features": candidate_features,
             "candidate_raster_valid": candidate_raster_valid,
+            "candidate_proposal_features": candidate_proposal_features,
             "candidate_mask": candidate_mask,
             "target_index": torch.full((seq_len,), self.target_idx, dtype=torch.long),
             "step_mask": torch.ones(seq_len, dtype=torch.bool),
@@ -477,10 +520,12 @@ def collate_point_windows(examples):
     token_dim = examples[0]["token_features"].shape[1]
     candidate_dim = examples[0]["candidate_features"].shape[2]
     candidate_valid_dim = examples[0]["candidate_raster_valid"].shape[2]
+    candidate_proposal_dim = examples[0]["candidate_proposal_features"].shape[2]
 
     token_features = torch.zeros((batch_size, max_len, token_dim), dtype=torch.float32)
     candidate_features = torch.zeros((batch_size, max_len, candidate_count, candidate_dim), dtype=torch.float32)
     candidate_raster_valid = torch.zeros((batch_size, max_len, candidate_count, candidate_valid_dim), dtype=torch.float32)
+    candidate_proposal_features = torch.zeros((batch_size, max_len, candidate_count, candidate_proposal_dim), dtype=torch.float32)
     candidate_mask = torch.zeros((batch_size, max_len, candidate_count), dtype=torch.bool)
     target_index = torch.full((batch_size, max_len), -1, dtype=torch.long)
     step_mask = torch.zeros((batch_size, max_len), dtype=torch.bool)
@@ -494,6 +539,7 @@ def collate_point_windows(examples):
         token_features[batch_idx, :seq_len] = example["token_features"]
         candidate_features[batch_idx, :seq_len] = example["candidate_features"]
         candidate_raster_valid[batch_idx, :seq_len] = example["candidate_raster_valid"]
+        candidate_proposal_features[batch_idx, :seq_len] = example["candidate_proposal_features"]
         candidate_mask[batch_idx, :seq_len] = example["candidate_mask"]
         target_index[batch_idx, :seq_len] = example["target_index"]
         step_mask[batch_idx, :seq_len] = example["step_mask"]
@@ -508,6 +554,7 @@ def collate_point_windows(examples):
         "token_features": token_features,
         "candidate_features": candidate_features,
         "candidate_raster_valid": candidate_raster_valid,
+        "candidate_proposal_features": candidate_proposal_features,
         "candidate_mask": candidate_mask,
         "target_index": target_index,
         "step_mask": step_mask,
@@ -599,6 +646,7 @@ def build_timescale_bundle(
         "token_feature_names": train_dataset.token_feature_names,
         "candidate_feature_names": train_dataset.candidate_feature_names,
         "candidate_raster_valid_feature_names": train_dataset.candidate_raster_valid_feature_names,
+        "candidate_proposal_feature_names": train_dataset.candidate_proposal_feature_names,
         "skipped_train_stores_missing_stats": skipped_train_specs,
     }
 
