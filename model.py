@@ -7,7 +7,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-class ChoiceHistory(nn.Module):
+class CandidateEncoder(nn.Module):
     def __init__(
         self,
         *,
@@ -15,24 +15,55 @@ class ChoiceHistory(nn.Module):
         candidate_dim,
         candidate_valid_dim,
         d_model=128,
-        trunk_hidden=256,
-        event_hidden=256,
-        num_history_layers=1,
+        hidden=256,
         dropout=0.1,
-        max_seq_len=64,
     ):
         super().__init__()
         self.d_model = int(d_model)
-        self.candidate_valid_dim = int(candidate_valid_dim)
-        phi_dim = int(token_dim) + int(candidate_dim) + self.candidate_valid_dim
+        phi_dim = int(token_dim) + int(candidate_dim) + int(candidate_valid_dim)
 
-        self.candidate_trunk = nn.Sequential(
-            nn.Linear(phi_dim, trunk_hidden),
+        self.trunk = nn.Sequential(
+            nn.Linear(phi_dim, hidden),
             nn.GELU(),
-            nn.LayerNorm(trunk_hidden),
+            nn.LayerNorm(hidden),
             nn.Dropout(dropout),
-            nn.Linear(trunk_hidden, d_model),
+            nn.Linear(hidden, d_model),
         )
+
+    def forward(
+        self,
+        *,
+        token_features,
+        candidate_features,
+        candidate_raster_valid,
+        candidate_mask,
+        step_mask,
+    ):
+        batch_size, seq_len, candidate_count, _ = candidate_features.shape
+        step_mask = step_mask.bool()
+        candidate_mask = candidate_mask.bool() & step_mask.unsqueeze(-1)
+
+        token_rep = token_features.unsqueeze(2).expand(batch_size, seq_len, candidate_count, -1)
+        phi = torch.cat([token_rep, candidate_features, candidate_raster_valid.float()], dim=-1)
+        phi = torch.nan_to_num(phi, nan=0.0, posinf=0.0, neginf=0.0)
+
+        candidate_embed = self.trunk(phi)
+        candidate_embed = candidate_embed * candidate_mask.unsqueeze(-1).to(candidate_embed.dtype)
+        return candidate_embed
+
+
+class ChoiceHistory(nn.Module):
+    def __init__(
+        self,
+        *,
+        d_model=128,
+        event_hidden=256,
+        num_history_layers=1,
+        num_heads=1,
+        dropout=0.1,
+    ):
+        super().__init__()
+        self.d_model = int(d_model)
 
         self.q_proj = nn.Linear(d_model, d_model, bias=False)
         self.k_proj = nn.Linear(d_model, d_model, bias=False)
@@ -45,10 +76,9 @@ class ChoiceHistory(nn.Module):
             nn.Linear(event_hidden, d_model),
         )
 
-        self.pos_embed = nn.Embedding(max_seq_len, d_model)
         history_layer = nn.TransformerEncoderLayer(
             d_model=d_model,
-            nhead=1,
+            nhead=num_heads,
             dim_feedforward=4 * d_model,
             dropout=dropout,
             activation="gelu",
@@ -64,27 +94,25 @@ class ChoiceHistory(nn.Module):
         self,
         *,
         token_features,
-        candidate_features,
+        candidate_embed,
         candidate_raster_valid,
         candidate_mask,
         target_index,
         step_mask,
     ):
-        batch_size, seq_len, candidate_count, _ = candidate_features.shape
+        del token_features
+        batch_size, seq_len, candidate_count, candidate_dim = candidate_embed.shape
+        if candidate_dim != self.d_model:
+            raise ValueError(f"candidate_embed dim {candidate_dim} != d_model {self.d_model}")
+
         step_mask = step_mask.bool()
         candidate_mask = candidate_mask.bool() & step_mask.unsqueeze(-1)
+        safe_target = target_index.clamp(0, candidate_count - 1)
 
-        token_rep = token_features.unsqueeze(2).expand(-1, -1, candidate_count, -1)
-        phi = torch.cat([token_rep, candidate_features, candidate_raster_valid.float()], dim=-1)
-        phi = torch.nan_to_num(phi, nan=0.0, posinf=0.0, neginf=0.0)
-
-        candidate_embed = self.candidate_trunk(phi)
-        candidate_embed = candidate_embed * candidate_mask.unsqueeze(-1).to(candidate_embed.dtype)
-
-        chosen_mask = F.one_hot(target_index, num_classes=candidate_count).bool() & step_mask.unsqueeze(-1)
+        chosen_mask = F.one_hot(safe_target, num_classes=candidate_count).bool() & step_mask.unsqueeze(-1)
         chosen_embed = candidate_embed.gather(
             2,
-            target_index[:, :, None, None].expand(-1, -1, 1, self.d_model),
+            safe_target[:, :, None, None].expand(-1, -1, 1, self.d_model),
         ).squeeze(2)
         chosen_value = self.v_proj(chosen_embed)
 
@@ -100,15 +128,16 @@ class ChoiceHistory(nn.Module):
         attention_weights = torch.where(has_pseudo, attention_weights, torch.zeros_like(attention_weights))
         attended = (attention_weights.unsqueeze(-1) * v).sum(dim=2)
 
-        if self.candidate_valid_dim:
+        candidate_valid_dim = int(candidate_raster_valid.shape[-1])
+        if candidate_valid_dim:
             valid_float = candidate_raster_valid.float()
             chosen_valid = valid_float.gather(
                 2,
-                target_index[:, :, None, None].expand(-1, -1, 1, self.candidate_valid_dim),
+                safe_target[:, :, None, None].expand(-1, -1, 1, candidate_valid_dim),
             ).squeeze(2)
             pseudo_valid_sum = (valid_float * pseudo_mask.unsqueeze(-1).to(valid_float.dtype)).sum(dim=(2, 3)).unsqueeze(-1)
             pseudo_count = pseudo_mask.sum(dim=-1, keepdim=True).float()
-            pseudo_valid_denom = pseudo_count * float(self.candidate_valid_dim)
+            pseudo_valid_denom = pseudo_count * float(candidate_valid_dim)
             frac_valid_pseudo = torch.where(
                 pseudo_valid_denom > 0,
                 pseudo_valid_sum / pseudo_valid_denom,
@@ -117,8 +146,9 @@ class ChoiceHistory(nn.Module):
             frac_valid_chosen = chosen_valid.mean(dim=-1, keepdim=True)
         else:
             pseudo_count = pseudo_mask.sum(dim=-1, keepdim=True).float()
-            frac_valid_pseudo = candidate_features.new_zeros((batch_size, seq_len, 1))
-            frac_valid_chosen = candidate_features.new_zeros((batch_size, seq_len, 1))
+            frac_valid_pseudo = candidate_embed.new_zeros((batch_size, seq_len, 1))
+            frac_valid_chosen = candidate_embed.new_zeros((batch_size, seq_len, 1))
+
         availability_summary = torch.cat(
             [
                 torch.log1p(pseudo_count),
@@ -140,8 +170,6 @@ class ChoiceHistory(nn.Module):
             [self.h_init.view(1, 1, -1).expand(batch_size, 1, -1), events[:, :-1]],
             dim=1,
         )
-        positions = torch.arange(seq_len, device=history_inputs.device)
-        history_inputs = history_inputs + self.pos_embed(positions)[None, :, :]
         causal_mask = torch.triu(
             torch.ones((seq_len, seq_len), device=history_inputs.device, dtype=torch.bool),
             diagonal=1,
@@ -162,9 +190,73 @@ class ChoiceHistory(nn.Module):
 
         return {
             "history": history,
-            "candidate_embed": candidate_embed,
             "events": events,
             "attention_weights": attention_weights,
+        }
+
+
+class MoveFormerHistory(nn.Module):
+    def __init__(
+        self,
+        *,
+        token_dim,
+        d_model=128,
+        num_history_layers=6,
+        num_heads=8,
+        dropout=0.1,
+    ):
+        super().__init__()
+        self.token_dim = int(token_dim)
+        self.d_model = int(d_model)
+
+        self.token_proj = nn.Sequential(
+            nn.LayerNorm(self.token_dim),
+            nn.Linear(self.token_dim, d_model),
+        )
+        history_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=num_heads,
+            dim_feedforward=4 * d_model,
+            dropout=dropout,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
+        )
+        self.history_encoder = nn.TransformerEncoder(history_layer, num_layers=num_history_layers)
+        self.history_norm = nn.LayerNorm(d_model)
+
+    def forward(
+        self,
+        *,
+        token_features,
+        candidate_embed,
+        candidate_raster_valid,
+        candidate_mask,
+        target_index,
+        step_mask,
+    ):
+        del candidate_embed, candidate_raster_valid, candidate_mask, target_index
+        if token_features.shape[-1] != self.token_dim:
+            raise ValueError(f"token_features dim {token_features.shape[-1]} != token_dim {self.token_dim}")
+
+        step_mask = step_mask.bool()
+        seq_len = token_features.shape[1]
+        history_inputs = torch.nan_to_num(token_features, nan=0.0, posinf=0.0, neginf=0.0)
+        history_inputs = self.token_proj(history_inputs)
+
+        causal_mask = torch.triu(
+            torch.ones((seq_len, seq_len), device=history_inputs.device, dtype=torch.bool),
+            diagonal=1,
+        )
+        history = self.history_encoder(
+            history_inputs,
+            mask=causal_mask,
+            src_key_padding_mask=~step_mask,
+        )
+        history = self.history_norm(history)
+        history = history * step_mask.unsqueeze(-1).to(history.dtype)
+        return {
+            "history": history,
         }
 
 
@@ -348,8 +440,9 @@ class AttentionChoiceForecastHead(nn.Module):
 
 
 class MovementChoiceModel(nn.Module):
-    def __init__(self, history_module, forecast_head, *, use_proposal_offset=True):
+    def __init__(self, candidate_encoder, history_module, forecast_head, *, use_proposal_offset=True):
         super().__init__()
+        self.candidate_encoder = candidate_encoder
         self.history_module = history_module
         self.forecast_head = forecast_head
         self.use_proposal_offset = bool(use_proposal_offset)
@@ -365,9 +458,17 @@ class MovementChoiceModel(nn.Module):
         target_index,
         step_mask,
     ):
-        history_out = self.history_module(
+        candidate_embed = self.candidate_encoder(
             token_features=token_features,
             candidate_features=candidate_features,
+            candidate_raster_valid=candidate_raster_valid,
+            candidate_mask=candidate_mask,
+            step_mask=step_mask,
+        )
+
+        history_out = self.history_module(
+            token_features=token_features,
+            candidate_embed=candidate_embed,
             candidate_raster_valid=candidate_raster_valid,
             candidate_mask=candidate_mask,
             target_index=target_index,
@@ -380,7 +481,7 @@ class MovementChoiceModel(nn.Module):
 
         forecast_out = self.forecast_head(
             history=history_out["history"],
-            candidate_embed=history_out["candidate_embed"],
+            candidate_embed=candidate_embed,
             step_mask=step_mask,
             candidate_mask=candidate_mask,
             offset=offset,
@@ -388,13 +489,16 @@ class MovementChoiceModel(nn.Module):
 
         return {
             **history_out,
+            "candidate_embed": candidate_embed,
             **forecast_out,
         }
 
 
 __all__ = [
     "AttentionChoiceForecastHead",
+    "CandidateEncoder",
     "ChoiceHistory",
+    "MoveFormerHistory",
     "MovementChoiceModel",
     "SimpleChoiceForecastHead",
 ]

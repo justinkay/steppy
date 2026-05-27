@@ -65,6 +65,22 @@ def cyclic_time_features(timestamp_ns):
     )
 
 
+def local_mean_time_features(timestamp_ns, longitude):
+    ts = pd.to_datetime(timestamp_ns.cpu().numpy().astype(np.int64))
+    hour = (ts.hour.to_numpy() + ts.minute.to_numpy() / 60.0 + ts.second.to_numpy() / 3600.0) / 24.0
+    longitude = longitude.cpu().numpy().astype(np.float64)
+    lmt = 2.0 * np.pi * (hour + longitude / 360.0)
+    return torch.from_numpy(
+        np.stack(
+            [
+                np.sin(lmt),
+                np.cos(lmt),
+            ],
+            axis=-1,
+        ).astype(np.float32)
+    )
+
+
 @dataclass(frozen=True)
 class _StoreSpec:
     study_dir: Path
@@ -281,6 +297,8 @@ class PointWindowDataset(Dataset):
         self.token_feature_names = [
             "start_x_m",
             "start_y_m",
+            "start_lon",
+            "start_lat",
             "prev_dx_m",
             "prev_dy_m",
             "prev_step_length_m",
@@ -289,6 +307,15 @@ class PointWindowDataset(Dataset):
             "cos_hour",
             "sin_doy",
             "cos_doy",
+            "time_lmt_sin",
+            "time_lmt_cos",
+            "tgt_sin_hour",
+            "tgt_cos_hour",
+            "tgt_sin_doy",
+            "tgt_cos_doy",
+            "tgt_time_lmt_sin",
+            "tgt_time_lmt_cos",
+            "delta_time_s",
             *[f"prev_cont::{band_id}" for band_id in self.continuous_band_ids],
             *[f"prev_cat::{band_id}" for band_id in self.categorical_band_ids],
             *[f"prev_cont_valid::{band_id}" for band_id in self.continuous_band_ids],
@@ -400,7 +427,7 @@ class PointWindowDataset(Dataset):
         row_idxs = chain.row_idxs[window.start:window.stop]
 
         shared = store.load_shared_rows(
-            keys=["candidate_lon", "candidate_lat", "step_length_m", "turn_angle_rad", "start_lon", "start_lat", "point_id_start", "timestamp_ns"],
+            keys=["candidate_lon", "candidate_lat", "step_length_m", "turn_angle_rad", "start_lon", "start_lat", "point_id_start", "timestamp_ns", "timestamp_end_ns"],
             row_idxs=row_idxs,
         )
         env, valid = self._load_env_valid(chain.store_idx, row_idxs)
@@ -482,11 +509,23 @@ class PointWindowDataset(Dataset):
                 prev_cat_valid[0] = prev_cat_valid0[0, :, self.target_idx]
             has_prev_step[0, 0] = 1.0
 
+        target_lon = shared["candidate_lon"][:, self.target_idx]
+        time_features = cyclic_time_features(shared["timestamp_ns"])
+        time_lmt = local_mean_time_features(shared["timestamp_ns"], shared["start_lon"])
+        target_time_features = cyclic_time_features(shared["timestamp_end_ns"])
+        target_time_lmt = local_mean_time_features(shared["timestamp_end_ns"], target_lon)
+        delta_time_s = ((shared["timestamp_end_ns"] - shared["timestamp_ns"]).to(torch.float32) / 1_000_000_000.0).unsqueeze(-1)
+
         token_features = torch.cat(
             [
                 torch.stack([start_x - start_x[0], start_y - start_y[0]], dim=-1),
+                torch.stack([shared["start_lon"].float(), shared["start_lat"].float()], dim=-1),
                 torch.stack([prev_dx, prev_dy, prev_step_length, prev_turn_angle], dim=-1),
-                cyclic_time_features(shared["timestamp_ns"]),
+                time_features,
+                time_lmt,
+                target_time_features,
+                target_time_lmt,
+                delta_time_s,
                 prev_cont,
                 prev_cat,
                 prev_cont_valid,
