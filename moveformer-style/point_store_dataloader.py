@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -264,11 +265,47 @@ def _build_window_catalog(chains, seq_len: int, split: str):
     return windows
 
 
+def _subsample_windows_by_study(windows, chains, specs, *, max_windows_per_study: int, seed: int):
+    grouped_indices = defaultdict(list)
+    for window_idx, window in enumerate(windows):
+        chain = chains[window.chain_idx]
+        grouped_indices[specs[chain.store_idx].study_id].append(window_idx)
+
+    selected = []
+    for study_id in sorted(grouped_indices):
+        study_window_idxs = np.asarray(grouped_indices[study_id], dtype=np.int64)
+        if study_window_idxs.size <= max_windows_per_study:
+            selected.extend(int(idx) for idx in study_window_idxs.tolist())
+            continue
+
+        seed_bytes = f"{int(seed)}::{study_id}".encode("utf-8")
+        study_seed = int.from_bytes(hashlib.sha256(seed_bytes).digest()[:8], byteorder="big", signed=False)
+        rng = np.random.default_rng(study_seed)
+        sampled = np.sort(rng.choice(study_window_idxs, size=int(max_windows_per_study), replace=False))
+        selected.extend(int(idx) for idx in sampled.tolist())
+
+    selected.sort()
+    return [windows[window_idx] for window_idx in selected]
+
+
 class PointWindowDataset(Dataset):
-    def __init__(self, specs, *, split, seq_len, band_schema, continuous_mean, continuous_std):
+    def __init__(
+        self,
+        specs,
+        *,
+        split,
+        seq_len,
+        band_schema,
+        continuous_mean,
+        continuous_std,
+        max_windows_per_study=None,
+        sample_seed=0,
+    ):
         self.specs = list(specs)
         self.split = split
         self.seq_len = int(seq_len)
+        self.max_windows_per_study = None if max_windows_per_study is None else int(max_windows_per_study)
+        self.sample_seed = int(sample_seed)
         self.all_band_ids = list(band_schema["all_band_ids"])
         self.continuous_band_ids = list(band_schema["continuous_band_ids"])
         self.categorical_band_ids = list(band_schema["categorical_band_ids"])
@@ -293,6 +330,16 @@ class PointWindowDataset(Dataset):
 
         self.chains = [chain for store_idx, store in enumerate(self.stores) for chain in _build_chains(store_idx, store)]
         self.windows = _build_window_catalog(self.chains, seq_len=self.seq_len, split=self.split)
+        self.full_window_count = len(self.windows)
+        if self.max_windows_per_study is not None:
+            self.windows = _subsample_windows_by_study(
+                self.windows,
+                self.chains,
+                self.specs,
+                max_windows_per_study=self.max_windows_per_study,
+                seed=self.sample_seed,
+            )
+        self.sampled_window_count = len(self.windows)
 
         self.token_feature_names = [
             "start_x_m",
@@ -612,8 +659,11 @@ def build_timescale_bundle(
     seq_len=64,
     batch_size=8,
     num_workers=0,
+    loader_prefetch_factor=2,
     train_split=TRAIN_SPLIT,
     val_split=VAL_SPLIT,
+    val_max_windows_per_study=100,
+    val_sample_seed=0,
 ):
     specs = _load_store_specs(manifest_paths)
     if not specs:
@@ -653,8 +703,11 @@ def build_timescale_bundle(
         band_schema=band_schema,
         continuous_mean=continuous_mean,
         continuous_std=continuous_std,
+        max_windows_per_study=val_max_windows_per_study,
+        sample_seed=val_sample_seed,
     )
 
+    prefetch_factor = None if int(num_workers) <= 0 else int(loader_prefetch_factor)
     train_loader = DataLoader(
         train_dataset,
         batch_size=batch_size,
@@ -662,6 +715,8 @@ def build_timescale_bundle(
         num_workers=num_workers,
         collate_fn=collate_point_windows,
         pin_memory=torch.cuda.is_available(),
+        persistent_workers=bool(num_workers),
+        prefetch_factor=prefetch_factor,
     )
     val_loader = None if val_dataset is None else DataLoader(
         val_dataset,
@@ -670,6 +725,8 @@ def build_timescale_bundle(
         num_workers=num_workers,
         collate_fn=collate_point_windows,
         pin_memory=torch.cuda.is_available(),
+        persistent_workers=bool(num_workers),
+        prefetch_factor=prefetch_factor,
     )
 
     return {
@@ -704,6 +761,7 @@ def describe_bundle(bundle):
         "val_chains": 0 if val_dataset is None else len(val_dataset.chains),
         "train_windows": len(train_dataset),
         "val_windows": 0 if val_dataset is None else len(val_dataset),
+        "val_windows_full": 0 if val_dataset is None else val_dataset.full_window_count,
         "continuous_bands": len(bundle["band_schema"]["continuous_band_ids"]),
         "categorical_bands": len(bundle["band_schema"]["categorical_band_ids"]),
         "skipped_train_stores_missing_stats": bundle["skipped_train_stores_missing_stats"],
