@@ -1,0 +1,265 @@
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from einops import rearrange
+
+
+# ViT-C-18GF from arXiv:2106.14881 / facebookresearch/pycls, adapted from RGB to 64 channels.
+VITC_MODEL = "18GF"
+VITC_HIDDEN_DIM = 768
+VITC_C3_CHANNELS = [64, 128, 128, 256, 256, 512]
+VITC_C3_STRIDES = [2, 2, 1, 2, 1, 2]
+
+
+
+class AlphaEarthViTCStem(nn.Module):
+    def __init__(self, in_channels=64, hidden_dim=768):
+        super().__init__()
+        layers = []
+        w_in = in_channels
+        for w_out, stride in zip(VITC_C3_CHANNELS, VITC_C3_STRIDES):
+            layers.extend(
+                [
+                    nn.Conv2d(w_in, w_out, kernel_size=3, stride=stride, padding=1, bias=False),
+                    nn.BatchNorm2d(w_out, eps=1e-5, momentum=0.1),
+                    nn.ReLU(inplace=True),
+                ]
+            )
+            w_in = w_out
+        layers.append(nn.Conv2d(w_in, hidden_dim, kernel_size=1, stride=1, bias=True))
+        self.stem = nn.Sequential(*layers)
+
+    def forward(self, x):
+        feature_map = self.stem(x)
+        image_tokens = rearrange(feature_map, "bt d h w -> bt (h w) d")
+        return image_tokens, feature_map
+
+
+class HierarchicalTaxonEmbedding(nn.Module):
+    def __init__(self, num_taxonomy_nodes, d_taxon, d_model, num_ranks=7):
+        super().__init__()
+        self.node_embed = nn.Embedding(num_taxonomy_nodes, d_taxon, padding_idx=0)
+        self.rank_embed = nn.Embedding(num_ranks, d_taxon)
+        self.depth_embed = nn.Embedding(num_ranks + 1, d_taxon)
+        self.proj = nn.Sequential(
+            nn.LayerNorm(d_taxon),
+            nn.Linear(d_taxon, d_model),
+        )
+
+    def forward(self, node_ids, rank_ids, known_mask):
+        node_ids = node_ids.long()
+        rank_ids = rank_ids.long()
+        known_mask = known_mask.bool()
+
+        rank_vecs = self.node_embed(node_ids) + self.rank_embed(rank_ids)
+        masked_rank_vecs = rank_vecs * known_mask.unsqueeze(-1).to(rank_vecs.dtype)
+        known_count = known_mask.sum(dim=-1).clamp_min(1)
+        taxon_vec = masked_rank_vecs.sum(dim=-2) / known_count.unsqueeze(-1)
+        taxon_vec = taxon_vec + self.depth_embed(known_count)
+        return self.proj(taxon_vec)
+
+
+class StepLVMSpacetimeEmbedding(nn.Module):
+    """Embed [TAXON, SCALE] prefix plus per-step [TIME, MOVE, image, QUERY, NEXT_LOC] blocks."""
+
+    TAXON = 0
+    SCALE = 1
+    TIME = 2
+    MOVE_STATE = 3
+    IMAGE = 4
+    STEP_QUERY = 5
+    NEXT_LOCATION = 6
+
+    def __init__(self, d_model, image_grid_hw, mask_hw, max_timesteps, num_taxonomy_nodes):
+        super().__init__()
+        image_h, image_w = image_grid_hw
+        mask_h, mask_w = mask_hw
+
+        self.image_h = image_h
+        self.image_w = image_w
+        self.mask_h = mask_h
+        self.mask_w = mask_w
+        self.d_model = d_model
+        self.prefix_len = 2
+
+        self.type_embed = nn.Embedding(7, d_model)
+        self.position_embed = nn.Embedding(max_timesteps, d_model)
+        self.taxon_embedder = HierarchicalTaxonEmbedding(num_taxonomy_nodes, d_taxon=128, d_model=d_model)
+        self.scale_proj = nn.Sequential(nn.LayerNorm(1), nn.Linear(1, d_model))
+        self.time_proj = nn.Sequential(nn.LayerNorm(4), nn.Linear(4, d_model))
+        self.move_proj = nn.Sequential(nn.LayerNorm(4), nn.Linear(4, d_model))
+
+        self.img_row_embed = nn.Embedding(image_h, d_model)
+        self.img_col_embed = nn.Embedding(image_w, d_model)
+        self.loc_token_embed = nn.Embedding(mask_h * mask_w, d_model)
+        self.loc_row_embed = nn.Embedding(mask_h, d_model)
+        self.loc_col_embed = nn.Embedding(mask_w, d_model)
+        self.step_query_embed = nn.Parameter(torch.zeros(d_model))
+
+    def forward(
+        self,
+        image_tokens,
+        target_loc_rowmajor,
+        *,
+        time_features,
+        movement_features,
+        scale_features,
+        taxon_node_ids,
+        taxon_rank_ids,
+        taxon_known_mask,
+    ):
+        B, T, N, D = image_tokens.shape
+        assert D == self.d_model
+        assert N == self.image_h * self.image_w
+
+        device = image_tokens.device
+        time_ids = torch.arange(T, device=device)
+        token_time = self.position_embed(time_ids)[None, :, None, :]
+
+        if taxon_node_ids.ndim == 3:
+            taxon_node_ids = taxon_node_ids[:, 0]
+            taxon_rank_ids = taxon_rank_ids[:, 0]
+            taxon_known_mask = taxon_known_mask[:, 0]
+
+        taxon_embeds = (
+            self.taxon_embedder(taxon_node_ids.to(device), taxon_rank_ids.to(device), taxon_known_mask.to(device))
+            + self.type_embed(torch.full((B,), self.TAXON, device=device))
+        )[:, None, :]
+        scale_embeds = (
+            self.scale_proj(scale_features.to(device).float())
+            + self.type_embed(torch.full((B,), self.SCALE, device=device))
+        )[:, None, :]
+        prefix = torch.cat([taxon_embeds, scale_embeds], dim=1)
+
+        time_embeds = (
+            self.time_proj(time_features.to(device).float())[:, :, None, :]
+            + self.type_embed(torch.full((B, T, 1), self.TIME, device=device))
+            + token_time
+        )
+        move_embeds = (
+            self.move_proj(movement_features.to(device).float())[:, :, None, :]
+            + self.type_embed(torch.full((B, T, 1), self.MOVE_STATE, device=device))
+            + token_time
+        )
+
+        image_pos = torch.arange(N, device=device)
+        image_rows = image_pos // self.image_w
+        image_cols = image_pos % self.image_w
+        image_embeds = (
+            image_tokens
+            + self.type_embed(torch.full((B, T, N), self.IMAGE, device=device))
+            + token_time
+            + self.img_row_embed(image_rows)[None, None, :, :]
+            + self.img_col_embed(image_cols)[None, None, :, :]
+        )
+
+        step_query_embeds = (
+            self.step_query_embed[None, None, None, :]
+            + self.type_embed(torch.full((B, T, 1), self.STEP_QUERY, device=device))
+            + token_time
+        )
+
+        loc_rows = target_loc_rowmajor // self.mask_w
+        loc_cols = target_loc_rowmajor % self.mask_w
+        next_loc_embeds = (
+            self.loc_token_embed(target_loc_rowmajor)[:, :, None, :]
+            + self.loc_row_embed(loc_rows)[:, :, None, :]
+            + self.loc_col_embed(loc_cols)[:, :, None, :]
+            + self.type_embed(torch.full((B, T, 1), self.NEXT_LOCATION, device=device))
+            + token_time
+        )
+
+        timestep_blocks = torch.cat(
+            [time_embeds, move_embeds, image_embeds, step_query_embeds, next_loc_embeds],
+            dim=2,
+        )
+        sequence = torch.cat([prefix, rearrange(timestep_blocks, "b t n d -> b (t n) d")], dim=1)
+
+        block_len = N + 4
+        step_query_positions = self.prefix_len + torch.arange(T, device=device) * block_len + (N + 2)
+        next_loc_token_positions = step_query_positions + 1
+        return sequence, timestep_blocks, step_query_positions, next_loc_token_positions
+
+
+def make_step_lvm_attention_mask(num_timesteps, num_image_tokens, device, prefix_len=2):
+    block_len = num_image_tokens + 4
+    seq_len = prefix_len + num_timesteps * block_len
+    allowed = torch.zeros(seq_len, seq_len, dtype=torch.bool, device=device)
+    allowed[:prefix_len, :prefix_len] = True
+
+    for t in range(num_timesteps):
+        block_start = prefix_len + t * block_len
+        observed_slice = slice(block_start, block_start + 2 + num_image_tokens)
+        query_pos = block_start + 2 + num_image_tokens
+        loc_pos = query_pos + 1
+        block_slice = slice(block_start, block_start + block_len)
+
+        allowed[block_slice, :prefix_len] = True
+        allowed[block_slice, prefix_len:block_start] = True
+        allowed[observed_slice, observed_slice] = True
+        allowed[query_pos, observed_slice] = True
+        allowed[query_pos, query_pos] = True
+        allowed[loc_pos, block_start : loc_pos + 1] = True
+
+    return allowed
+
+
+class StepLVMAutoregressiveTransformer(nn.Module):
+    """Decoder-only transformer for Step-LVM visual sentences."""
+
+    def __init__(self, d_model, n_heads, n_layers, mlp_ratio, mask_hw, dropout=0.1):
+        super().__init__()
+        mask_h, mask_w = mask_hw
+        self.mask_h = mask_h
+        self.mask_w = mask_w
+        self.vocab_size = mask_h * mask_w
+
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=n_heads,
+            dim_feedforward=int(d_model * mlp_ratio),
+            dropout=dropout,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
+        )
+        self.transformer = nn.TransformerEncoder(
+            encoder_layer,
+            num_layers=n_layers,
+            norm=nn.LayerNorm(d_model),
+        )
+        self.loc_head = nn.Linear(d_model, self.vocab_size)
+
+    def forward(self, sequence, attention_allowed, step_query_positions, target_loc_rowmajor=None, loss_mask=None):
+        attention_blocked = ~attention_allowed
+        hidden = self.transformer(sequence, mask=attention_blocked)
+        query_hidden = hidden[:, step_query_positions, :]
+        next_step_logits = self.loc_head(query_hidden)
+
+        out = {
+            "hidden": hidden,
+            "query_hidden": query_hidden,
+            "next_step_logits": next_step_logits,
+            "next_step_heatmaps": next_step_logits.reshape(
+                sequence.shape[0], len(step_query_positions), self.mask_h, self.mask_w
+            ),
+        }
+
+        if target_loc_rowmajor is not None:
+            if target_loc_rowmajor.ndim == 1:
+                target_loc_rowmajor = target_loc_rowmajor[None, :].expand(sequence.shape[0], -1)
+            target_loc_rowmajor = target_loc_rowmajor.to(sequence.device).long()
+            out["target_loc_rowmajor"] = target_loc_rowmajor
+            loss_per_step = F.cross_entropy(
+                next_step_logits.reshape(-1, self.vocab_size),
+                target_loc_rowmajor.reshape(-1),
+                reduction="none",
+            ).reshape_as(target_loc_rowmajor).float()
+            if loss_mask is None:
+                out["loss"] = loss_per_step.mean()
+            else:
+                loss_mask = loss_mask.to(sequence.device).bool()
+                out["loss"] = (loss_per_step * loss_mask).sum() / loss_mask.sum().clamp_min(1)
+                out["loss_mask"] = loss_mask
+
+        return out
