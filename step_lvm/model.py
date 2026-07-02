@@ -212,9 +212,10 @@ def make_step_lvm_attention_mask(num_timesteps, num_image_tokens, device, prefix
     """Return the allowed-attention mask for the Step-LVM token layout.
 
     Prefix tokens attend to each other. Within each timestep, observed tokens
-    attend to the prefix, all earlier timestep blocks, and each other. The
-    STEP_QUERY token can read the current observed tokens but not the current
-    NEXT_LOC token. NEXT_LOC can read through its own position so later
+    attend to the prefix, all earlier timestep blocks, and each other, except
+    image tokens only attend to prefix, current TIME/MOVE_STATE, and themselves.
+    The STEP_QUERY token can read the current observed tokens but not the
+    current NEXT_LOC token. NEXT_LOC can read through its own position so later
     timesteps can condition on previous target locations.
     """
     block_len = num_image_tokens + 4
@@ -225,6 +226,8 @@ def make_step_lvm_attention_mask(num_timesteps, num_image_tokens, device, prefix
     for t in range(num_timesteps):
         block_start = prefix_len + t * block_len
         observed_slice = slice(block_start, block_start + 2 + num_image_tokens)
+        image_start = block_start + 2
+        image_slice = slice(image_start, image_start + num_image_tokens)
         query_pos = block_start + 2 + num_image_tokens
         loc_pos = query_pos + 1
         block_slice = slice(block_start, block_start + block_len)
@@ -235,6 +238,14 @@ def make_step_lvm_attention_mask(num_timesteps, num_image_tokens, device, prefix
         allowed[query_pos, observed_slice] = True
         allowed[query_pos, query_pos] = True
         allowed[loc_pos, block_start : loc_pos + 1] = True
+
+        image_positions = torch.arange(
+            image_start, image_start + num_image_tokens, device=device
+        )
+        allowed[image_slice, :] = False
+        allowed[image_slice, :prefix_len] = True
+        allowed[image_slice, block_start : block_start + 2] = True
+        allowed[image_positions, image_positions] = True
 
     return allowed
 
