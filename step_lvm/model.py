@@ -1,3 +1,5 @@
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -21,7 +23,7 @@ class AlphaEarthViTCStem(nn.Module):
             layers.extend(
                 [
                     nn.Conv2d(w_in, w_out, kernel_size=3, stride=stride, padding=1, bias=False),
-                    nn.BatchNorm2d(w_out, eps=1e-5, momentum=0.1),
+                    nn.GroupNorm(32, w_out),
                     nn.ReLU(inplace=True),
                 ]
             )
@@ -31,6 +33,31 @@ class AlphaEarthViTCStem(nn.Module):
 
     def forward(self, x):
         feature_map = self.stem(x)
+        image_tokens = rearrange(feature_map, "bt d h w -> bt (h w) d")
+        return image_tokens, feature_map
+
+
+class AlphaEarthViTPatchStem(nn.Module):
+    def __init__(self, in_channels=64, hidden_dim=768, patch_size=16):
+        super().__init__()
+        self.patch_size = patch_size
+        self.patch_embed = nn.Conv2d(
+            in_channels,
+            hidden_dim,
+            kernel_size=patch_size,
+            stride=patch_size,
+            padding=0,
+            bias=True,
+        )
+        fan_in = in_channels * patch_size * patch_size
+        nn.init.trunc_normal_(self.patch_embed.weight, std=math.sqrt(1 / fan_in))
+        nn.init.zeros_(self.patch_embed.bias)
+
+    def forward(self, x):
+        _, _, h, w = x.shape
+        torch._assert(h % self.patch_size == 0, "Image height must be divisible by patch size")
+        torch._assert(w % self.patch_size == 0, "Image width must be divisible by patch size")
+        feature_map = self.patch_embed(x)
         image_tokens = rearrange(feature_map, "bt d h w -> bt (h w) d")
         return image_tokens, feature_map
 
@@ -182,6 +209,14 @@ class StepLVMSpacetimeEmbedding(nn.Module):
 
 
 def make_step_lvm_attention_mask(num_timesteps, num_image_tokens, device, prefix_len=2):
+    """Return the allowed-attention mask for the Step-LVM token layout.
+
+    Prefix tokens attend to each other. Within each timestep, observed tokens
+    attend to the prefix, all earlier timestep blocks, and each other. The
+    STEP_QUERY token can read the current observed tokens but not the current
+    NEXT_LOC token. NEXT_LOC can read through its own position so later
+    timesteps can condition on previous target locations.
+    """
     block_len = num_image_tokens + 4
     seq_len = prefix_len + num_timesteps * block_len
     allowed = torch.zeros(seq_len, seq_len, dtype=torch.bool, device=device)

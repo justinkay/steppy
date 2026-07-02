@@ -11,6 +11,7 @@ from step_lvm.defaults import MOVEBENCH_DATA_ROOT
 from step_lvm.taxonomy import TAXONOMY_RANKS, TaxonomyVocabulary
 
 os.environ.setdefault("MOVEBENCH_DATA_ROOT", MOVEBENCH_DATA_ROOT)
+os.environ.setdefault("CPL_LOG", os.devnull)
 
 from movebench import Study, paths
 from movebench.bench import config as bench_config
@@ -55,7 +56,15 @@ def time_features(timestamps):
     )
 
 
-def linked_chains(records, *, step_time_ns, max_time_error_ns=None):
+def predecessors_for_records(records, *, step_time_ns, max_time_error_ns=None):
+    """Return each record's best previous requested-interval step.
+
+    A predecessor is an earlier record whose end point is this record's start
+    point and whose start timestamp is within max_time_error_ns of the expected
+    previous start timestamp. By default, the tolerance is step_time_ns / 3 in
+    either direction. Multiple records may share the same successor; this keeps
+    histories intact when valid interval paths merge.
+    """
     if max_time_error_ns is None:
         max_time_error_ns = int(step_time_ns) / 3
 
@@ -64,8 +73,7 @@ def linked_chains(records, *, step_time_ns, max_time_error_ns=None):
     for idx, record in enumerate(ordered):
         preds_by_end.setdefault(record.point_id_end, []).append(idx)
 
-    predecessor = [-1] * len(ordered)
-    successor = [-1] * len(ordered)
+    predecessor = {record: None for record in ordered}
     for idx, record in enumerate(ordered):
         desired_prev_ts = int(record.timestamp_ns) - int(step_time_ns)
         candidates = [
@@ -84,58 +92,13 @@ def linked_chains(records, *, step_time_ns, max_time_error_ns=None):
                 int(ordered[cand_idx].point_id_start),
             ),
         )
-        predecessor[idx] = best_idx
-        if successor[best_idx] != -1:
-            raise ValueError("Chain construction produced multiple successors")
-        successor[best_idx] = idx
-
-    chains = []
-    visited = set()
-    for root_idx, pred_idx in enumerate(predecessor):
-        if pred_idx != -1:
-            continue
-        chain = []
-        idx = root_idx
-        while idx != -1 and idx not in visited:
-            visited.add(idx)
-            chain.append(ordered[idx])
-            idx = successor[idx]
-        if chain:
-            chains.append(chain)
-    return chains
-
-
-def windows_for_chain(chain, *, sequence_len, target_split, window_mode):
-    windows = []
-    if window_mode == "sliding":
-        if len(chain) >= sequence_len:
-            starts = range(len(chain) - sequence_len + 1)
-            slices = [chain[start : start + sequence_len] for start in starts]
-        else:
-            slices = [chain]
-        for window in slices:
-            loss_offsets = [idx for idx, record in enumerate(window) if record.split_key == target_split]
-            if loss_offsets:
-                windows.append((window, loss_offsets, [None] * len(window)))
-        return windows
-
-    if window_mode == "target_last":
-        for target_idx, record in enumerate(chain):
-            if record.split_key != target_split:
-                continue
-            start = max(0, target_idx - sequence_len + 1)
-            window = chain[start : target_idx + 1]
-            windows.append((window, [len(window) - 1], [None] * len(window)))
-        return windows
-
-    raise ValueError(f"Unknown window_mode={window_mode!r}")
+        predecessor[record] = ordered[best_idx]
+    return predecessor
 
 
 @dataclass(frozen=True)
 class WindowItem:
-    records: list
-    loss_offsets: list[int]
-    prev_records: list
+    target: StepRecord
 
 
 class AllStudyStepSequenceDataset(Dataset):
@@ -149,7 +112,7 @@ class AllStudyStepSequenceDataset(Dataset):
         output_hw,
         taxonomy: TaxonomyVocabulary,
         context_splits=None,
-        window_mode="sliding",
+        window_mode="target_last",
     ):
         self.target_split = str(split)
         self.context_splits = list(dict.fromkeys([str(x) for x in (context_splits or [split])]))
@@ -158,11 +121,14 @@ class AllStudyStepSequenceDataset(Dataset):
         self.sequence_len = int(sequence_len)
         self.output_hw = tuple(output_hw)
         self.window_mode = str(window_mode)
+        if self.window_mode != "target_last":
+            raise ValueError("Step-LVM sequences use target_last requested-interval histories")
         self.taxonomy = taxonomy
         self.study_ids = []
         self.chips = []
         self.meta = []
         self.windows = []
+        self.prev_records = {}
         self.skipped = []
         self.band_ids = None
 
@@ -242,28 +208,19 @@ class AllStudyStepSequenceDataset(Dataset):
                         point_id_end=int(row["point_id_end"]),
                         timestamp_ns=int(pd.Timestamp(row["timestamp"]).value),
                     )
-                    key = (str(row[INDIVIDUAL_COL]), int(row["burst_id"]))
+                    key = str(row[INDIVIDUAL_COL])
                     records_by_group.setdefault(key, []).append(record)
 
             study_windows = []
             for records in records_by_group.values():
-                for chain in linked_chains(records, step_time_ns=step_time_ns):
-                    prev_by_record = {id(record): None for record in chain}
-                    for i in range(1, len(chain)):
-                        prev_by_record[id(chain[i])] = chain[i - 1]
-                    for window, loss_offsets, _prevs in windows_for_chain(
-                        chain,
-                        sequence_len=self.sequence_len,
-                        target_split=self.target_split,
-                        window_mode=self.window_mode,
-                    ):
-                        study_windows.append(
-                            WindowItem(
-                                records=window,
-                                loss_offsets=loss_offsets,
-                                prev_records=[prev_by_record[id(record)] for record in window],
-                            )
-                        )
+                self.prev_records.update(
+                    predecessors_for_records(records, step_time_ns=step_time_ns)
+                )
+                study_windows.extend(
+                    WindowItem(record)
+                    for record in records
+                    if record.split_key == self.target_split
+                )
 
             if not study_windows:
                 self.skipped.append((study_id, f"no {self.target_split} {self.window_mode} windows"))
@@ -280,24 +237,26 @@ class AllStudyStepSequenceDataset(Dataset):
 
     def __getitem__(self, idx):
         item = self.windows[int(idx)]
-        window = item.records
-        loss_offsets = item.loss_offsets
+        window = []
+        prev_records = []
+        record = item.target
+        while record is not None and len(window) < self.sequence_len:
+            window.append(record)
+            prev_records.append(self.prev_records[record])
+            record = prev_records[-1]
+        window.reverse()
+        prev_records.reverse()
+        loss_offsets = [len(window) - 1]
         n = len(window)
-        pad = self.sequence_len - n
-
         rows = [self.chips[record.chip_idx][record.row_idx] for record in window]
         env = torch.stack([row[0] for row in rows])
         y = torch.stack([row[2] for row in rows])
 
-        if pad:
-            env = torch.cat([env, torch.zeros((pad, *env.shape[1:]), dtype=env.dtype)])
-            y = torch.cat([y, torch.zeros((pad, *y.shape[1:]), dtype=y.dtype)])
-
-        time = torch.zeros((self.sequence_len, 4), dtype=torch.float32)
-        movement_features = torch.zeros((self.sequence_len, 4), dtype=torch.float32)
-        taxon_node_ids = torch.zeros((self.sequence_len, len(TAXONOMY_RANKS)), dtype=torch.long)
-        taxon_rank_ids = torch.arange(len(TAXONOMY_RANKS), dtype=torch.long).expand(self.sequence_len, -1).clone()
-        taxon_known_mask = torch.zeros((self.sequence_len, len(TAXONOMY_RANKS)), dtype=torch.bool)
+        time = torch.zeros((n, 4), dtype=torch.float32)
+        movement_features = torch.zeros((n, 4), dtype=torch.float32)
+        taxon_node_ids = torch.zeros((n, len(TAXONOMY_RANKS)), dtype=torch.long)
+        taxon_rank_ids = torch.arange(len(TAXONOMY_RANKS), dtype=torch.long).expand(n, -1).clone()
+        taxon_known_mask = torch.zeros((n, len(TAXONOMY_RANKS)), dtype=torch.bool)
         individual_id = []
         taxon_name = []
 
@@ -305,7 +264,7 @@ class AllStudyStepSequenceDataset(Dataset):
             meta = self.meta[record.chip_idx]
             row_idx = int(record.row_idx)
             step_row = self.chips[record.chip_idx].step_starts_df.iloc[row_idx]
-            prev_record = item.prev_records[t]
+            prev_record = prev_records[t]
             if prev_record is None:
                 prev_length_m = 0.0
                 prev_duration_s = 0.0
@@ -329,21 +288,19 @@ class AllStudyStepSequenceDataset(Dataset):
             individual_id.append(meta["individual_id"][row_idx])
             taxon_name.append(meta["taxon_name"][row_idx])
 
-        individual_id += [""] * pad
-        taxon_name += [""] * pad
-        real_mask = torch.zeros((self.sequence_len,), dtype=torch.bool)
-        real_mask[:n] = True
-        loss_positions = torch.zeros((self.sequence_len,), dtype=torch.bool)
+        real_mask = torch.ones((n,), dtype=torch.bool)
+        loss_positions = torch.zeros((n,), dtype=torch.bool)
         loss_positions[loss_offsets] = True
-        target_valid = real_mask & y.reshape(self.sequence_len, -1).sum(dim=1).eq(1.0)
+        target_valid = y.reshape(n, -1).sum(dim=1).eq(1.0)
         loss_mask = target_valid & loss_positions
-        target_loc_rowmajor = y.reshape(self.sequence_len, -1).argmax(dim=1).long()
+        target_loc_rowmajor = y.reshape(n, -1).argmax(dim=1).long()
         target_loc_rowmajor[~target_valid] = 0
 
         return {
             "x": env.contiguous(),
             "target_loc_rowmajor": target_loc_rowmajor,
             "loss_mask": loss_mask,
+            "real_mask": real_mask,
             "time_features": time,
             "movement_features": movement_features,
             "scale_features": torch.tensor(
@@ -357,24 +314,35 @@ class AllStudyStepSequenceDataset(Dataset):
             "individual_id": individual_id,
             "taxon_name": taxon_name,
             "band_ids": list(self.band_ids),
+            "max_sequence_len": self.sequence_len,
         }
 
 
+def pad_time_tensor(value, max_len):
+    if value.shape[0] == max_len:
+        return value
+    pad_shape = (max_len - value.shape[0], *value.shape[1:])
+    return torch.cat([value, torch.zeros(pad_shape, dtype=value.dtype)], dim=0)
+
+
 def collate_step_sequences(items):
-    tensor_keys = [
+    time_keys = [
         "x",
         "target_loc_rowmajor",
         "loss_mask",
+        "real_mask",
         "time_features",
         "movement_features",
-        "scale_features",
         "taxon_node_ids",
         "taxon_rank_ids",
         "taxon_known_mask",
     ]
-    batch = {key: torch.stack([item[key] for item in items]) for key in tensor_keys}
+    max_len = max(int(item["real_mask"].shape[0]) for item in items)
+    batch = {key: torch.stack([pad_time_tensor(item[key], max_len) for item in items]) for key in time_keys}
+    batch["scale_features"] = torch.stack([item["scale_features"] for item in items])
     batch["study_id"] = [item["study_id"] for item in items]
-    batch["individual_id"] = [item["individual_id"] for item in items]
-    batch["taxon_name"] = [item["taxon_name"] for item in items]
+    batch["individual_id"] = [item["individual_id"] + [""] * (max_len - len(item["individual_id"])) for item in items]
+    batch["taxon_name"] = [item["taxon_name"] + [""] * (max_len - len(item["taxon_name"])) for item in items]
     batch["band_ids"] = items[0]["band_ids"]
+    batch["max_sequence_len"] = max(int(item["max_sequence_len"]) for item in items)
     return batch
