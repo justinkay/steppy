@@ -1,3 +1,4 @@
+from bisect import bisect_left
 from dataclasses import dataclass, replace
 import math
 import os
@@ -57,38 +58,34 @@ def time_features(timestamps):
 
 
 def predecessors_for_records(records, *, step_time_ns, max_time_error_ns=None):
-    """Return each record's best previous requested-interval step.
-
-    A predecessor is an earlier record whose end point is this record's start
-    point and whose start timestamp is within max_time_error_ns of the expected
-    previous start timestamp. By default, the tolerance is step_time_ns / 3 in
-    either direction. Multiple records may share the same successor; this keeps
-    histories intact when valid interval paths merge.
-    """
-    if max_time_error_ns is None:
-        max_time_error_ns = int(step_time_ns) / 3
-
+    """Return each record's nearest-cadence earlier record."""
     ordered = sorted(records, key=lambda r: (r.timestamp_ns, r.point_id_start))
-    preds_by_end = {}
-    for idx, record in enumerate(ordered):
-        preds_by_end.setdefault(record.point_id_end, []).append(idx)
-
+    timestamps = [int(record.timestamp_ns) for record in ordered]
+    max_error_ns = None if max_time_error_ns is None else int(max_time_error_ns)
     predecessor = {record: None for record in ordered}
     for idx, record in enumerate(ordered):
-        desired_prev_ts = int(record.timestamp_ns) - int(step_time_ns)
-        candidates = [
-            cand_idx
-            for cand_idx in preds_by_end.get(record.point_id_start, [])
-            if ordered[cand_idx].timestamp_ns < record.timestamp_ns
-            and abs(int(ordered[cand_idx].timestamp_ns) - desired_prev_ts) <= max_time_error_ns
-        ]
+        current_ts = int(record.timestamp_ns)
+        desired_prev_ts = current_ts - int(step_time_ns)
+        hi = bisect_left(timestamps, current_ts, 0, idx)
+        insert = bisect_left(timestamps, desired_prev_ts, 0, hi)
+        candidates = []
+        if insert < hi:
+            candidates.append(insert)
+        if insert > 0:
+            candidates.append(insert - 1)
+        if max_error_ns is not None:
+            candidates = [
+                cand_idx
+                for cand_idx in candidates
+                if abs(timestamps[cand_idx] - desired_prev_ts) <= max_error_ns
+            ]
         if not candidates:
             continue
         best_idx = min(
             candidates,
             key=lambda cand_idx: (
-                abs(int(ordered[cand_idx].timestamp_ns) - desired_prev_ts),
-                -int(ordered[cand_idx].timestamp_ns),
+                abs(timestamps[cand_idx] - desired_prev_ts),
+                -timestamps[cand_idx],
                 int(ordered[cand_idx].point_id_start),
             ),
         )
@@ -267,17 +264,19 @@ class AllStudyStepSequenceDataset(Dataset):
             prev_record = prev_records[t]
             if prev_record is None:
                 prev_length_m = 0.0
-                prev_duration_s = 0.0
+                prev_gap_s = 0.0
             else:
                 prev_row = self.chips[prev_record.chip_idx].step_starts_df.iloc[int(prev_record.row_idx)]
                 prev_length_m = float(prev_row["step_length_m"])
-                prev_duration_s = float(prev_row["actual_step_time_s"])
+                prev_gap_s = (
+                    int(record.timestamp_ns) - int(prev_record.timestamp_ns)
+                ) / 1_000_000_000.0
             movement_features[t] = torch.tensor(
                 [
                     math.sin(float(step_row["start_bearing"])),
                     math.cos(float(step_row["start_bearing"])),
                     math.log1p(prev_length_m),
-                    math.log1p(prev_duration_s),
+                    math.log1p(prev_gap_s),
                 ],
                 dtype=torch.float32,
             )
