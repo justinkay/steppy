@@ -93,11 +93,6 @@ def predecessors_for_records(records, *, step_time_ns, max_time_error_ns=None):
     return predecessor
 
 
-@dataclass(frozen=True)
-class WindowItem:
-    target: StepRecord
-
-
 class AllStudyStepSequenceDataset(Dataset):
     def __init__(
         self,
@@ -109,7 +104,6 @@ class AllStudyStepSequenceDataset(Dataset):
         output_hw,
         taxonomy: TaxonomyVocabulary,
         context_splits=None,
-        window_mode="target_last",
     ):
         self.target_split = str(split)
         self.context_splits = list(dict.fromkeys([str(x) for x in (context_splits or [split])]))
@@ -117,9 +111,6 @@ class AllStudyStepSequenceDataset(Dataset):
             self.context_splits.append(self.target_split)
         self.sequence_len = int(sequence_len)
         self.output_hw = tuple(output_hw)
-        self.window_mode = str(window_mode)
-        if self.window_mode != "target_last":
-            raise ValueError("Step-LVM sequences use target_last requested-interval histories")
         self.taxonomy = taxonomy
         self.study_ids = []
         self.chips = []
@@ -214,13 +205,11 @@ class AllStudyStepSequenceDataset(Dataset):
                     predecessors_for_records(records, step_time_ns=step_time_ns)
                 )
                 study_windows.extend(
-                    WindowItem(record)
-                    for record in records
-                    if record.split_key == self.target_split
+                    record for record in records if record.split_key == self.target_split
                 )
 
             if not study_windows:
-                self.skipped.append((study_id, f"no {self.target_split} {self.window_mode} windows"))
+                self.skipped.append((study_id, f"no {self.target_split} windows"))
                 continue
 
             self.study_ids.append(study_id)
@@ -233,17 +222,15 @@ class AllStudyStepSequenceDataset(Dataset):
         return len(self.windows)
 
     def __getitem__(self, idx):
-        item = self.windows[int(idx)]
+        record = self.windows[int(idx)]
         window = []
         prev_records = []
-        record = item.target
         while record is not None and len(window) < self.sequence_len:
             window.append(record)
             prev_records.append(self.prev_records[record])
             record = prev_records[-1]
         window.reverse()
         prev_records.reverse()
-        loss_offsets = [len(window) - 1]
         n = len(window)
         rows = [self.chips[record.chip_idx][record.row_idx] for record in window]
         env = torch.stack([row[0] for row in rows])
@@ -288,17 +275,14 @@ class AllStudyStepSequenceDataset(Dataset):
             taxon_name.append(meta["taxon_name"][row_idx])
 
         real_mask = torch.ones((n,), dtype=torch.bool)
-        loss_positions = torch.zeros((n,), dtype=torch.bool)
-        loss_positions[loss_offsets] = True
-        target_valid = y.reshape(n, -1).sum(dim=1).eq(1.0)
-        loss_mask = target_valid & loss_positions
+        target_valid_mask = y.reshape(n, -1).sum(dim=1).eq(1.0)
         target_loc_rowmajor = y.reshape(n, -1).argmax(dim=1).long()
-        target_loc_rowmajor[~target_valid] = 0
+        target_loc_rowmajor[~target_valid_mask] = 0
 
         return {
             "x": env.contiguous(),
             "target_loc_rowmajor": target_loc_rowmajor,
-            "loss_mask": loss_mask,
+            "target_valid_mask": target_valid_mask,
             "real_mask": real_mask,
             "time_features": time,
             "movement_features": movement_features,
@@ -328,7 +312,7 @@ def collate_step_sequences(items):
     time_keys = [
         "x",
         "target_loc_rowmajor",
-        "loss_mask",
+        "target_valid_mask",
         "real_mask",
         "time_features",
         "movement_features",

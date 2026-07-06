@@ -32,7 +32,7 @@ from step_lvm.training import (
 )
 
 SMOKE_STUDY = "Batbayar_26c82518_raw_merged"
-DATASET_CACHE_VERSION = 4
+DATASET_CACHE_VERSION = 5
 
 
 def parse_args():
@@ -104,27 +104,25 @@ def timer(device):
     return time.perf_counter()
 
 
-def make_dataset(args, taxonomy, split, context_splits, window_mode):
+def make_dataset(args, taxonomy, split, context_splits):
     return AllStudyStepSequenceDataset(
         studies=args.studies,
         timescale_key=args.timescale,
         split=split,
         context_splits=context_splits,
-        window_mode=window_mode,
         sequence_len=args.sequence_len,
         output_hw=defaults.OUTPUT_HW,
         taxonomy=taxonomy,
     )
 
 
-def dataset_cache_key(args, taxonomy, split, context_splits, window_mode):
+def dataset_cache_key(args, taxonomy, split, context_splits):
     payload = {
         "version": DATASET_CACHE_VERSION,
         "studies": list(resolve_study_selection(args.studies)),
         "timescale": args.timescale,
         "split": split,
         "context_splits": list(context_splits),
-        "window_mode": window_mode,
         "sequence_len": args.sequence_len,
         "output_hw": list(defaults.OUTPUT_HW),
         "taxonomy_sha256": taxonomy.csv_sha256,
@@ -173,8 +171,8 @@ def main():
     train_context = [args.train_split]
     train_dataset = cached_dataset(
         args.dataset_cache_dir,
-        dataset_cache_key(args, taxonomy, args.train_split, train_context, "target_last"),
-        lambda: make_dataset(args, taxonomy, args.train_split, train_context, "target_last"),
+        dataset_cache_key(args, taxonomy, args.train_split, train_context),
+        lambda: make_dataset(args, taxonomy, args.train_split, train_context),
     )
     train_loader = make_loader(train_dataset, args, shuffle=True)
     val_loaders = {}
@@ -183,9 +181,9 @@ def main():
             val_context = [args.train_split, split]
             val_dataset = cached_dataset(
                 args.dataset_cache_dir,
-                dataset_cache_key(args, taxonomy, split, val_context, "target_last"),
+                dataset_cache_key(args, taxonomy, split, val_context),
                 lambda split=split, val_context=val_context: make_dataset(
-                    args, taxonomy, split, val_context, "target_last"
+                    args, taxonomy, split, val_context
                 ),
             )
             val_loaders[split] = make_loader(val_dataset, args, shuffle=False)
