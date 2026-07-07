@@ -9,6 +9,7 @@ from itertools import chain
 from pathlib import Path
 
 import torch
+import wandb
 from torch.utils.data import DataLoader
 
 from step_lvm import defaults
@@ -71,6 +72,8 @@ def parse_args():
     parser.add_argument("--run-dir", type=Path, default=None)
     parser.add_argument("--dataset-cache-dir", type=Path, default=None)
     parser.add_argument("--resume", type=Path, default=None)
+    parser.add_argument("--wandb-entity", default=defaults.WANDB_ENTITY)
+    parser.add_argument("--wandb-project", default=defaults.WANDB_PROJECT)
     parser.add_argument("--smoke", action="store_true")
     return parser.parse_args()
 
@@ -159,6 +162,16 @@ def main():
     run_dir.mkdir(parents=True, exist_ok=True)
     config = config_dict(args, run_dir)
     write_json(run_dir / "config.json", config)
+    wandb_run = (
+        wandb.init(
+            entity=args.wandb_entity,
+            project=args.wandb_project,
+            name=run_dir.name,
+            config=config,
+        )
+        if args.wandb_project
+        else None
+    )
 
     device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
     use_amp = device.type == "cuda"
@@ -258,6 +271,7 @@ def main():
 
             global_step += 1
             train_loss = float(out["loss"].detach().cpu())
+            wandb_metrics = {}
             log_step = global_step == 1 or global_step % args.log_every == 0
             timing_step = args.timing_every and (global_step == 1 or global_step % args.timing_every == 0)
             if log_step or timing_step:
@@ -268,6 +282,8 @@ def main():
                     row.update(timings)
                 append_jsonl(metrics_path, row)
                 print(row)
+                if wandb_run:
+                    wandb_metrics["train/loss"] = train_loss
             if args.timing_every:
                 data_start = timer(device)
 
@@ -285,6 +301,10 @@ def main():
                     row = {"split": split, "epoch": epoch, "step": global_step, "loss": loss}
                     append_jsonl(metrics_path, row)
                     print(row)
+                if wandb_run:
+                    wandb_metrics.update(
+                        {f"{split}/loss": loss for split, loss in val_losses.items()}
+                    )
                 mean_val_loss = sum(val_losses.values()) / len(val_losses)
                 set_model_mode(parts, True)
                 if best_val_loss is None or mean_val_loss < best_val_loss:
@@ -300,6 +320,9 @@ def main():
                         step=global_step,
                         val_loss=val_losses,
                     )
+
+            if wandb_run and wandb_metrics:
+                wandb_run.log(wandb_metrics, step=global_step)
 
             if args.save_every and global_step % args.save_every == 0:
                 save_checkpoint(
@@ -324,6 +347,8 @@ def main():
                     step=global_step,
                     val_loss=best_val_losses,
                 )
+                if wandb_run:
+                    wandb_run.finish()
                 return
 
     save_checkpoint(
@@ -336,6 +361,8 @@ def main():
         step=global_step,
         val_loss=best_val_losses,
     )
+    if wandb_run:
+        wandb_run.finish()
 
 
 if __name__ == "__main__":

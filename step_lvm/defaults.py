@@ -3,6 +3,9 @@ from pathlib import Path
 
 
 MOVEBENCH_DATA_ROOT = os.environ.get("MOVEBENCH_DATA_ROOT", "/archive/vision/beery/movebench/")
+RUNS_DIR = Path("runs")
+WANDB_ENTITY = "justinkay"
+WANDB_PROJECT = "steppy2"
 
 STUDY_SELECTION = "all"
 TIMESCALE = "1h"
@@ -30,6 +33,5 @@ LOG_EVERY = 50
 TIMING_EVERY = 50
 VAL_EVERY = 2000
 SAVE_EVERY = 5000
-VAL_EXAMPLES = 2500
+VAL_EXAMPLES = 5000
 GRAD_CLIP = 0.0
-RUNS_DIR = Path("runs")

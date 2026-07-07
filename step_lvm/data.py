@@ -127,6 +127,10 @@ class AllStudyStepSequenceDataset(Dataset):
             base_config = load_layers_config(paths.repo_root() / str(timescale["layers_config"]))
             alphaearth_config = replace(base_config, layers=["alphaearth_embeddings"])
             plan = REGISTRY.resolve(alphaearth_config)
+            tile_dir = study.study_dir / "rasters" / str(plan.rasters_hash) / "tiles" / "alphaearth_embeddings"
+            if not any(tile_dir.glob("index*.json")):
+                self.skipped.append((study_id, f"missing alphaearth_embeddings tile index: {tile_dir}"))
+                continue
             records_by_group = {}
 
             for split_key in self.context_splits:
