@@ -10,7 +10,7 @@ from pathlib import Path
 
 import torch
 import wandb
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 
 from step_lvm import defaults
 from step_lvm.data import (
@@ -199,6 +199,11 @@ def main():
                     args, taxonomy, split, val_context
                 ),
             )
+            if args.val_examples:
+                generator = torch.Generator().manual_seed(0)
+                n = min(args.val_examples, len(val_dataset))
+                indices = torch.randperm(len(val_dataset), generator=generator)[:n]
+                val_dataset = Subset(val_dataset, indices.tolist())
             val_loaders[split] = make_loader(val_dataset, args, shuffle=False)
 
     train_iter = iter(train_loader)
@@ -294,7 +299,6 @@ def main():
                         parts,
                         loader,
                         device,
-                        max_examples=args.val_examples or None,
                         use_amp=use_amp,
                     )
                     val_losses[split] = loss

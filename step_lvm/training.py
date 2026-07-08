@@ -159,30 +159,12 @@ def forward_batch(
         )
 
 
-def batch_head(batch, n):
-    out = {}
-    for key, value in batch.items():
-        if torch.is_tensor(value):
-            out[key] = value[:n]
-        elif key in {"study_id", "individual_id", "taxon_name"}:
-            out[key] = value[:n]
-        else:
-            out[key] = value
-    return out
-
-
-def evaluate(parts, loader, device, *, max_examples=None, use_amp=False):
+def evaluate(parts, loader, device, *, use_amp=False):
     set_model_mode(parts, False)
     total_loss = 0.0
     total_examples = 0
     with torch.no_grad():
         for batch in loader:
-            if max_examples is not None:
-                remaining = int(max_examples) - total_examples
-                if remaining <= 0:
-                    break
-                if batch["x"].shape[0] > remaining:
-                    batch = batch_head(batch, remaining)
             n = int(batch["x"].shape[0])
             out = forward_batch(parts, batch, device, use_amp=use_amp, loss_final_only=True)
             total_loss += float(out["loss"].detach().cpu()) * n
