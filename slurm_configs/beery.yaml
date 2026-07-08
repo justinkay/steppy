@@ -1,0 +1,10 @@
+defaults:
+  partition: vision-beery
+  qos: vision-beery-main
+  account: vision-beery
+  mem: 256GB
+  cpus_per_task: 16
+  gpus_per_node: 1
+  nodes: 1
+  time: 7-00:00:00
+  nodelist: beery-a100-[1-2]
