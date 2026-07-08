@@ -188,7 +188,7 @@ def main():
         lambda: make_dataset(args, taxonomy, args.train_split, train_context),
     )
     train_loader = make_loader(train_dataset, args, shuffle=True)
-    val_loaders = {}
+    val_datasets = {}
     if not args.no_val:
         for split in args.validation_splits:
             val_context = [args.train_split, split]
@@ -204,7 +204,7 @@ def main():
                 n = min(args.val_examples, len(val_dataset))
                 indices = torch.randperm(len(val_dataset), generator=generator)[:n]
                 val_dataset = Subset(val_dataset, indices.tolist())
-            val_loaders[split] = make_loader(val_dataset, args, shuffle=False)
+            val_datasets[split] = val_dataset
 
     train_iter = iter(train_loader)
     first_batch = next(train_iter)
@@ -240,8 +240,7 @@ def main():
     metrics_path = run_dir / "metrics.jsonl"
     print(f"device={device} run_dir={run_dir}")
     print(f"train_windows={len(train_dataset)} taxonomy_nodes={taxonomy.num_nodes}")
-    if val_loaders:
-        print(f"validation_splits={list(val_loaders)} val_examples={args.val_examples}")
+    print(f"validation_splits={list(val_datasets)} val_examples={args.val_examples}")
 
     first_epoch = True
     for epoch in range(start_epoch, args.epochs):
@@ -292,15 +291,24 @@ def main():
             if args.timing_every:
                 data_start = timer(device)
 
-            if val_loaders and args.val_every and global_step % args.val_every == 0:
+            if val_datasets and args.val_every and global_step % args.val_every == 0:
                 val_losses = {}
-                for split, loader in val_loaders.items():
+                for split, val_dataset in val_datasets.items():
+                    loader = DataLoader(
+                        val_dataset,
+                        batch_size=args.batch_size,
+                        shuffle=False,
+                        num_workers=0,
+                        collate_fn=collate_step_sequences,
+                        pin_memory=False,
+                    )
                     loss = evaluate(
                         parts,
                         loader,
                         device,
                         use_amp=use_amp,
                     )
+                    del loader
                     val_losses[split] = loss
                     row = {"split": split, "epoch": epoch, "step": global_step, "loss": loss}
                     append_jsonl(metrics_path, row)

@@ -10,7 +10,6 @@ import yaml
 
 TIMESCALES = ("1h", "12h", "1d", "7d")
 TRAIN_EPOCHS = 1_000_000
-MICROMAMBA = Path("/data/vision/beery/scratch/justin/bin/micromamba")
 MOVEBENCH2_ENV = Path("/data/vision/beery/scratch/justin/micromamba/envs/movebench2")
 SLURM_DIRECTIVES = {
     "partition": "partition",
@@ -63,11 +62,8 @@ def resolve_resume_checkpoint(run_dir):
 
 def render_script(repo_dir, slurm_defaults, job_name, run_dir, timescale, train_args):
     command = [
-        str(MICROMAMBA),
-        "run",
-        "-p",
-        str(MOVEBENCH2_ENV),
-        "python",
+        "exec",
+        str(MOVEBENCH2_ENV / "bin" / "python"),
         str(repo_dir / "train.py"),
         *train_args,
         "--timescale",
