@@ -112,9 +112,9 @@ class StepLVMSpacetimeEmbedding(nn.Module):
         self.type_embed = nn.Embedding(7, d_model)
         self.position_embed = nn.Embedding(max_timesteps, d_model)
         self.taxon_embedder = HierarchicalTaxonEmbedding(num_taxonomy_nodes, d_taxon=128, d_model=d_model)
-        self.scale_proj = nn.Sequential(nn.LayerNorm(1), nn.Linear(1, d_model))
-        self.time_proj = nn.Sequential(nn.LayerNorm(4), nn.Linear(4, d_model))
-        self.move_proj = nn.Sequential(nn.LayerNorm(4), nn.Linear(4, d_model))
+        self.scale_proj = nn.Linear(1, d_model)
+        self.time_proj = nn.Linear(4, d_model)
+        self.move_proj = nn.Linear(4, d_model)
 
         self.img_row_embed = nn.Embedding(image_h, d_model)
         self.img_col_embed = nn.Embedding(image_w, d_model)

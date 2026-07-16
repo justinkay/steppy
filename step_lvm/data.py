@@ -34,6 +34,8 @@ class StepRecord:
     point_id_start: int
     point_id_end: int
     timestamp_ns: int
+    timestamp_end_ns: int
+    burst_id: int
 
 
 def time_features(timestamps):
@@ -57,39 +59,40 @@ def time_features(timestamps):
     )
 
 
-def predecessors_for_records(records, *, step_time_ns, max_time_error_ns=None):
-    """Return each record's nearest-cadence earlier record."""
+def predecessors_for_records(records, *, step_time_ns):
+    """Return each record's exact or latest completed predecessor."""
     ordered = sorted(records, key=lambda r: (r.timestamp_ns, r.point_id_start))
-    timestamps = [int(record.timestamp_ns) for record in ordered]
-    max_error_ns = None if max_time_error_ns is None else int(max_time_error_ns)
+    records_by_endpoint = {}
+    records_by_end_time = {}
+    for record in ordered:
+        records_by_endpoint.setdefault(
+            (record.burst_id, record.point_id_end, record.timestamp_end_ns), []
+        ).append(record)
+        records_by_end_time.setdefault(record.timestamp_end_ns, []).append(record)
+    end_times = sorted(records_by_end_time)
+
     predecessor = {record: None for record in ordered}
-    for idx, record in enumerate(ordered):
-        current_ts = int(record.timestamp_ns)
-        desired_prev_ts = current_ts - int(step_time_ns)
-        hi = bisect_left(timestamps, current_ts, 0, idx)
-        insert = bisect_left(timestamps, desired_prev_ts, 0, hi)
-        candidates = []
-        if insert < hi:
-            candidates.append(insert)
-        if insert > 0:
-            candidates.append(insert - 1)
-        if max_error_ns is not None:
-            candidates = [
-                cand_idx
-                for cand_idx in candidates
-                if abs(timestamps[cand_idx] - desired_prev_ts) <= max_error_ns
-            ]
+    for record in ordered:
+        candidates = records_by_endpoint.get(
+            (record.burst_id, record.point_id_start, record.timestamp_ns), []
+        )
         if not candidates:
-            continue
-        best_idx = min(
+            insert = bisect_left(end_times, record.timestamp_ns)
+            if insert == 0:
+                continue
+            candidates = records_by_end_time[end_times[insert - 1]]
+        predecessor[record] = min(
             candidates,
-            key=lambda cand_idx: (
-                abs(timestamps[cand_idx] - desired_prev_ts),
-                -timestamps[cand_idx],
-                int(ordered[cand_idx].point_id_start),
+            key=lambda candidate: (
+                abs(
+                    candidate.timestamp_end_ns
+                    - candidate.timestamp_ns
+                    - step_time_ns
+                ),
+                -candidate.timestamp_ns,
+                candidate.point_id_start,
             ),
         )
-        predecessor[record] = ordered[best_idx]
     return predecessor
 
 
@@ -182,6 +185,7 @@ class AllStudyStepSequenceDataset(Dataset):
                     {
                         "study_id": study_id,
                         "split_key": split_key,
+                        "step_time_ns": step_time_ns,
                         "time_features": time_features(steps["timestamp"]),
                         "taxon_node_ids": torch.stack(node_rows),
                         "taxon_rank_ids": torch.stack(rank_rows),
@@ -199,6 +203,8 @@ class AllStudyStepSequenceDataset(Dataset):
                         point_id_start=int(row["point_id_start"]),
                         point_id_end=int(row["point_id_end"]),
                         timestamp_ns=int(pd.Timestamp(row["timestamp"]).value),
+                        timestamp_end_ns=int(pd.Timestamp(row["timestamp_end"]).value),
+                        burst_id=int(row["burst_id"]),
                     )
                     key = str(row[INDIVIDUAL_COL])
                     records_by_group.setdefault(key, []).append(record)
@@ -228,13 +234,10 @@ class AllStudyStepSequenceDataset(Dataset):
     def __getitem__(self, idx):
         record = self.windows[int(idx)]
         window = []
-        prev_records = []
         while record is not None and len(window) < self.sequence_len:
             window.append(record)
-            prev_records.append(self.prev_records[record])
-            record = prev_records[-1]
+            record = self.prev_records[record]
         window.reverse()
-        prev_records.reverse()
         n = len(window)
         rows = [self.chips[record.chip_idx][record.row_idx] for record in window]
         env = torch.stack([row[0] for row in rows])
@@ -252,22 +255,28 @@ class AllStudyStepSequenceDataset(Dataset):
             meta = self.meta[record.chip_idx]
             row_idx = int(record.row_idx)
             step_row = self.chips[record.chip_idx].step_starts_df.iloc[row_idx]
-            prev_record = prev_records[t]
+            prev_record = window[t - 1] if t else None
             if prev_record is None:
                 prev_length_m = 0.0
-                prev_gap_s = 0.0
-            else:
-                prev_row = self.chips[prev_record.chip_idx].step_starts_df.iloc[int(prev_record.row_idx)]
+                gap_feature = 1.0
+            elif prev_record.timestamp_end_ns == record.timestamp_ns:
+                prev_row = self.chips[prev_record.chip_idx].step_starts_df.iloc[
+                    int(prev_record.row_idx)
+                ]
                 prev_length_m = float(prev_row["step_length_m"])
-                prev_gap_s = (
-                    int(record.timestamp_ns) - int(prev_record.timestamp_ns)
-                ) / 1_000_000_000.0
+                gap_feature = 0.0
+            else:
+                prev_length_m = 0.0
+                gap_feature = 1.0 + math.log1p(
+                    (record.timestamp_ns - prev_record.timestamp_end_ns)
+                    / meta["step_time_ns"]
+                )
             movement_features[t] = torch.tensor(
                 [
                     math.sin(float(step_row["start_bearing"])),
                     math.cos(float(step_row["start_bearing"])),
                     math.log1p(prev_length_m),
-                    math.log1p(prev_gap_s),
+                    gap_feature,
                 ],
                 dtype=torch.float32,
             )
