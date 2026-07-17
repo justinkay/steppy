@@ -308,6 +308,7 @@ class AllStudyStepSequenceDataset(Dataset):
                 [math.log(float(self.chips[window[0].chip_idx].pixel_size_m))],
                 dtype=torch.float32,
             ),
+            "point_id_start": torch.tensor(window[-1].point_id_start, dtype=torch.long),
             "taxon_node_ids": taxon_node_ids,
             "taxon_rank_ids": taxon_rank_ids,
             "taxon_known_mask": taxon_known_mask,
@@ -342,6 +343,7 @@ def collate_step_sequences(items):
     max_len = max(int(item["real_mask"].shape[0]) for item in items)
     batch = {key: torch.stack([pad_time_tensor(item[key], max_len) for item in items]) for key in time_keys}
     batch["scale_features"] = torch.stack([item["scale_features"] for item in items])
+    batch["point_id_start"] = torch.stack([item["point_id_start"] for item in items])
     batch["study_id"] = [item["study_id"] for item in items]
     batch["individual_id"] = [item["individual_id"] + [""] * (max_len - len(item["individual_id"])) for item in items]
     batch["taxon_name"] = [item["taxon_name"] + [""] * (max_len - len(item["taxon_name"])) for item in items]
