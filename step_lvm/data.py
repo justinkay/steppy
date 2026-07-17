@@ -6,6 +6,10 @@ import os
 import numpy as np
 import pandas as pd
 import torch
+from pyproj import Transformer
+from pyproj.enums import TransformDirection
+from rasterio.enums import Resampling
+from rasterio.transform import from_bounds, rowcol
 from torch.utils.data import Dataset
 
 from step_lvm.defaults import MOVEBENCH_DATA_ROOT
@@ -16,14 +20,83 @@ os.environ.setdefault("CPL_LOG", os.devnull)
 
 from movebench import Study, paths
 from movebench.bench import config as bench_config
-from movebench.datasets.chips import ChipDataset
+from movebench.datasets.chips import ChipDataset as MoveBenchChipDataset
 from movebench.layers import REGISTRY
 from movebench.layers.config import load_layers_config
+from movebench.rasters import reproject_to_meters
 from movebench.study import resolve_study_selection
 from movebench.trajectories import INDIVIDUAL_COL, POINT_ID_COL
 
 
 TAXON_COL = "individual-taxon-canonical-name"
+EARTH_RADIUS_M = 6_371_000.0
+
+
+class ChipDataset(MoveBenchChipDataset):
+    """Load Step-LVM chips on a start-centered physical-distance grid."""
+
+    def __getitem__(self, idx):
+        step = self.step_starts_df.iloc[int(idx)]
+        height, width = self.output_hw
+        pixel_size_m = self.pixel_size_m
+        edge_m = self.step_buffer_m + 0.5 * pixel_size_m
+        target_crs = (
+            f"+proj=aeqd +lat_0={float(step['start_lat']):.17g} "
+            f"+lon_0={float(step['start_lon']):.17g} +R={EARTH_RADIUS_M:.17g} "
+            "+units=m +no_defs +type=crs"
+        )
+        to_target = Transformer.from_crs("EPSG:4326", target_crs, always_xy=True)
+        left, bottom, right, top = to_target.transform_bounds(
+            -edge_m,
+            -edge_m,
+            edge_m,
+            edge_m,
+            densify_pts=max(height, width),
+            direction=TransformDirection.INVERSE,
+        )
+        source_bounds = (
+            [(left, bottom, right, top)]
+            if left <= right
+            else [
+                (left, bottom, 180.0, top),
+                (-180.0, bottom, right, top),
+            ]
+        )
+        dst_transform = from_bounds(
+            -edge_m, -edge_m, edge_m, edge_m, width, height
+        )
+
+        values = None
+        for bounds in source_bounds:
+            raster = self.io.load_layer(
+                self.plan.layers_in_order[0],
+                bounds_latlon=bounds,
+                timestamp=step["timestamp"],
+            )
+            (aligned,), final_transform, final_crs = reproject_to_meters(
+                [raster],
+                dst_crs=target_crs,
+                resampling=Resampling.bilinear,
+                dst_height=height,
+                dst_width=width,
+                dst_transform=dst_transform,
+            )
+            values = (
+                aligned
+                if values is None
+                else np.where(np.isfinite(values), values, aligned)
+            )
+
+        env = torch.from_numpy(values.astype(np.float32, copy=False))
+        valid = torch.isfinite(env)
+        env = torch.where(valid, env, torch.zeros_like(env))
+        x_m, y_m = to_target.transform(
+            float(step["end_lon"]), float(step["end_lat"])
+        )
+        row, col = rowcol(final_transform, x_m, y_m)
+        target = torch.zeros((height, width), dtype=torch.float32)
+        target[int(row), int(col)] = 1.0
+        return env, valid, target, final_transform, str(final_crs)
 
 
 @dataclass(frozen=True)

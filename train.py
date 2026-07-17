@@ -33,7 +33,7 @@ from step_lvm.training import (
 )
 
 SMOKE_STUDY = "Batbayar_26c82518_raw_merged"
-DATASET_CACHE_VERSION = 6
+DATASET_CACHE_VERSION = 7
 
 
 def parse_args():
