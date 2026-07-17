@@ -65,6 +65,7 @@ def build_model_parts(
             n_layers=n_layers,
             mlp_ratio=mlp_ratio,
             mask_hw=(H, W),
+            num_image_tokens=grid_h * grid_w,
             dropout=dropout,
         ).to(device),
     }

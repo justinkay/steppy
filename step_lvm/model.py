@@ -255,17 +255,86 @@ def make_step_lvm_attention_mask(num_timesteps, num_image_tokens, device, prefix
     return allowed
 
 
+class QuerySplitTransformerEncoderLayer(nn.TransformerEncoderLayer):
+    """Transformer layer that evaluates map and non-map query rows separately."""
+
+    def __init__(self, *args, num_image_tokens, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.num_image_tokens = num_image_tokens
+
+    def _sa_block(self, x, attn_mask, key_padding_mask, is_causal=False):
+        batch_size, seq_len, d_model = x.shape
+        num_heads = self.self_attn.num_heads
+        head_dim = d_model // num_heads
+        block_len = self.num_image_tokens + 4
+        num_timesteps = (seq_len - 2) // block_len
+
+        qkv = F.linear(x, self.self_attn.in_proj_weight, self.self_attn.in_proj_bias)
+        q, k, v = qkv.unflatten(-1, (3, num_heads, head_dim)).permute(2, 0, 3, 1, 4)
+        q_blocks = q[:, :, 2:].unflatten(2, (num_timesteps, block_len))
+        k_blocks = k[:, :, 2:].unflatten(2, (num_timesteps, block_len))
+        v_blocks = v[:, :, 2:].unflatten(2, (num_timesteps, block_len))
+        dropout_p = self.self_attn.dropout if self.training else 0.0
+
+        non_image_q_blocks = torch.cat([q_blocks[:, :, :, :2], q_blocks[:, :, :, -2:]], dim=3)
+        non_image_q = torch.cat([q[:, :, :2], non_image_q_blocks.flatten(2, 3)], dim=2)
+        mask_blocks = attn_mask[2:].unflatten(0, (num_timesteps, block_len))
+        non_image_mask = torch.cat(
+            [
+                attn_mask[:2],
+                torch.cat([mask_blocks[:, :2], mask_blocks[:, -2:]], dim=1).flatten(0, 1),
+            ],
+            dim=0,
+        )
+        non_image_out = F.scaled_dot_product_attention(
+            non_image_q,
+            k,
+            v,
+            attn_mask=non_image_mask,
+            dropout_p=dropout_p,
+        )
+
+        prefix_k = k[:, :, :2].unsqueeze(2).expand(-1, -1, num_timesteps, -1, -1)
+        prefix_v = v[:, :, :2].unsqueeze(2).expand(-1, -1, num_timesteps, -1, -1)
+        image_q = q_blocks[:, :, :, 2:-2].transpose(1, 2)
+        image_k = torch.cat([prefix_k, k_blocks[:, :, :, :-2]], dim=3).transpose(1, 2)
+        image_v = torch.cat([prefix_v, v_blocks[:, :, :, :-2]], dim=3).transpose(1, 2)
+        image_out = F.scaled_dot_product_attention(
+            image_q,
+            image_k,
+            image_v,
+            attn_mask=attn_mask[4:block_len, :block_len],
+            dropout_p=dropout_p,
+        ).transpose(1, 2)
+
+        non_image_out_blocks = non_image_out[:, :, 2:].unflatten(2, (num_timesteps, 4))
+        blocks = torch.cat(
+            [non_image_out_blocks[:, :, :, :2], image_out, non_image_out_blocks[:, :, :, 2:]],
+            dim=3,
+        )
+        out = torch.cat([non_image_out[:, :, :2], blocks.flatten(2, 3)], dim=2)
+        out = out.transpose(1, 2).reshape(batch_size, seq_len, d_model)
+        return self.dropout1(self.self_attn.out_proj(out))
+
+    def forward(self, src, src_mask=None, src_key_padding_mask=None, is_causal=False):
+        x = src
+        x = x + self._sa_block(self.norm1(x), src_mask, src_key_padding_mask, is_causal)
+        return x + self._ff_block(self.norm2(x))
+
+
 class StepLVMAutoregressiveTransformer(nn.Module):
     """Decoder-only transformer for Step-LVM visual sentences."""
 
-    def __init__(self, d_model, n_heads, n_layers, mlp_ratio, mask_hw, dropout=0.1):
+    def __init__(
+        self, d_model, n_heads, n_layers, mlp_ratio, mask_hw, num_image_tokens, dropout=0.1
+    ):
         super().__init__()
         mask_h, mask_w = mask_hw
         self.mask_h = mask_h
         self.mask_w = mask_w
         self.vocab_size = mask_h * mask_w
 
-        encoder_layer = nn.TransformerEncoderLayer(
+        encoder_layer = QuerySplitTransformerEncoderLayer(
             d_model=d_model,
             nhead=n_heads,
             dim_feedforward=int(d_model * mlp_ratio),
@@ -273,6 +342,7 @@ class StepLVMAutoregressiveTransformer(nn.Module):
             activation="gelu",
             batch_first=True,
             norm_first=True,
+            num_image_tokens=num_image_tokens,
         )
         self.transformer = nn.TransformerEncoder(
             encoder_layer,
