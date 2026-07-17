@@ -115,6 +115,7 @@ class StepLVMSpacetimeEmbedding(nn.Module):
         self.scale_proj = nn.Linear(1, d_model)
         self.time_proj = nn.Linear(4, d_model)
         self.move_proj = nn.Linear(4, d_model)
+        self.step_duration_proj = nn.Linear(1, d_model, bias=False)
 
         self.img_row_embed = nn.Embedding(image_h, d_model)
         self.img_col_embed = nn.Embedding(image_w, d_model)
@@ -130,6 +131,7 @@ class StepLVMSpacetimeEmbedding(nn.Module):
         *,
         time_features,
         movement_features,
+        step_duration_features,
         scale_features,
         taxon_node_ids,
         taxon_rank_ids,
@@ -192,6 +194,9 @@ class StepLVMSpacetimeEmbedding(nn.Module):
             self.loc_token_embed(target_loc_rowmajor)[:, :, None, :]
             + self.loc_row_embed(loc_rows)[:, :, None, :]
             + self.loc_col_embed(loc_cols)[:, :, None, :]
+            + self.step_duration_proj(
+                step_duration_features.to(device).float()
+            )[:, :, None, :]
             + self.type_embed(torch.full((B, T, 1), self.NEXT_LOCATION, device=device))
             + token_time
         )

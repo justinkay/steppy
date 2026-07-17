@@ -144,6 +144,7 @@ def forward_batch(
             target_loc_rowmajor,
             time_features=batch["time_features"],
             movement_features=batch["movement_features"],
+            step_duration_features=batch["step_duration_features"],
             scale_features=batch["scale_features"],
             taxon_node_ids=batch["taxon_node_ids"],
             taxon_rank_ids=batch["taxon_rank_ids"],

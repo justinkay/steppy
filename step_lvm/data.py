@@ -245,6 +245,7 @@ class AllStudyStepSequenceDataset(Dataset):
 
         time = torch.zeros((n, 4), dtype=torch.float32)
         movement_features = torch.zeros((n, 4), dtype=torch.float32)
+        step_duration_features = torch.zeros((n, 1), dtype=torch.float32)
         taxon_node_ids = torch.zeros((n, len(TAXONOMY_RANKS)), dtype=torch.long)
         taxon_rank_ids = torch.arange(len(TAXONOMY_RANKS), dtype=torch.long).expand(n, -1).clone()
         taxon_known_mask = torch.zeros((n, len(TAXONOMY_RANKS)), dtype=torch.bool)
@@ -280,6 +281,9 @@ class AllStudyStepSequenceDataset(Dataset):
                 ],
                 dtype=torch.float32,
             )
+            step_duration_features[t, 0] = math.log(
+                (record.timestamp_end_ns - record.timestamp_ns) / meta["step_time_ns"]
+            )
             time[t] = meta["time_features"][row_idx]
             taxon_node_ids[t] = meta["taxon_node_ids"][row_idx]
             taxon_rank_ids[t] = meta["taxon_rank_ids"][row_idx]
@@ -299,6 +303,7 @@ class AllStudyStepSequenceDataset(Dataset):
             "real_mask": real_mask,
             "time_features": time,
             "movement_features": movement_features,
+            "step_duration_features": step_duration_features,
             "scale_features": torch.tensor(
                 [math.log(float(self.chips[window[0].chip_idx].pixel_size_m))],
                 dtype=torch.float32,
@@ -329,6 +334,7 @@ def collate_step_sequences(items):
         "real_mask",
         "time_features",
         "movement_features",
+        "step_duration_features",
         "taxon_node_ids",
         "taxon_rank_ids",
         "taxon_known_mask",
