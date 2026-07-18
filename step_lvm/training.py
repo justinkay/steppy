@@ -21,6 +21,10 @@ _ATTENTION_MASK_CACHE = {}
 _ATTENTION_MASK_CACHE_ORDER = []
 
 
+def _append_map_validity_channel(x, map_valid):
+    return torch.cat([x, map_valid.to(x.dtype)], dim=2)
+
+
 def build_model_parts(
     batch,
     taxonomy,
@@ -34,7 +38,8 @@ def build_model_parts(
     vit_patch_size=16,
     max_timesteps=None,
 ):
-    B, T, C, H, W = batch["x"].shape
+    image = _append_map_validity_channel(batch["x"], batch["map_valid"])
+    B, T, C, H, W = image.shape
     max_timesteps = int(max_timesteps or batch.get("max_sequence_len", T))
     if image_stem == "vit_patch":
         stem = AlphaEarthViTPatchStem(C, VITC_HIDDEN_DIM, patch_size=vit_patch_size)
@@ -46,7 +51,9 @@ def build_model_parts(
     stem = stem.to(device)
     stem.eval()
     with torch.no_grad():
-        image_bchw = rearrange(batch["x"].to(device, non_blocking=True), "b t c h w -> (b t) c h w")
+        image_bchw = rearrange(
+            image.to(device, non_blocking=True), "b t c h w -> (b t) c h w"
+        )
         _, feature_map = stem(image_bchw)
     _, hidden_dim, grid_h, grid_w = feature_map.shape
 
@@ -126,7 +133,8 @@ def forward_batch(
     loss_final_only=False,
 ):
     batch = move_batch_to_device(trim_batch(batch), device)
-    B, T, _, _, _ = batch["x"].shape
+    image = _append_map_validity_channel(batch["x"], batch["map_valid"])
+    B, T, _, _, _ = image.shape
     real_mask = batch["real_mask"].bool()
     loss_mask = real_mask & batch["target_valid_mask"].bool()
     if loss_final_only:
@@ -135,7 +143,7 @@ def forward_batch(
         final_mask[torch.arange(B, device=device), final_idx] = True
         loss_mask = loss_mask & final_mask
     with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-        image_bchw = rearrange(batch["x"], "b t c h w -> (b t) c h w")
+        image_bchw = rearrange(image, "b t c h w -> (b t) c h w")
         image_tokens_flat, image_feature_map = parts["image_stem"](image_bchw)
         _, _, grid_h, grid_w = image_feature_map.shape
         image_tokens = rearrange(image_tokens_flat, "(b t) n d -> b t n d", b=B, t=T)

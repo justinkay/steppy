@@ -314,6 +314,7 @@ class AllStudyStepSequenceDataset(Dataset):
         n = len(window)
         rows = [self.chips[record.chip_idx][record.row_idx] for record in window]
         env = torch.stack([row[0] for row in rows])
+        env_valid = torch.stack([row[1] for row in rows]).all(dim=1, keepdim=True)
         y = torch.stack([row[2] for row in rows])
 
         time = torch.zeros((n, 4), dtype=torch.float32)
@@ -371,6 +372,7 @@ class AllStudyStepSequenceDataset(Dataset):
 
         return {
             "x": env.contiguous(),
+            "map_valid": env_valid.contiguous(),
             "target_loc_rowmajor": target_loc_rowmajor,
             "target_valid_mask": target_valid_mask,
             "real_mask": real_mask,
@@ -403,6 +405,7 @@ def pad_time_tensor(value, max_len):
 def collate_step_sequences(items):
     time_keys = [
         "x",
+        "map_valid",
         "target_loc_rowmajor",
         "target_valid_mask",
         "real_mask",
