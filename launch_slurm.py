@@ -29,7 +29,12 @@ def parse_args():
     parser.add_argument("--config", type=Path, default=Path("slurm_configs/beery.yaml"))
     parser.add_argument("--job-name", default="steppy2")
     parser.add_argument("--run-root", type=Path, default=Path("runs/slurm"))
-    parser.add_argument("--timescales", nargs="+", choices=TIMESCALES, default=list(TIMESCALES))
+    parser.add_argument(
+        "--timescales",
+        nargs="+",
+        choices=TIMESCALES,
+        default=list(TIMESCALES),
+    )
     parser.add_argument("--fresh", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("train_args", nargs=argparse.REMAINDER)
@@ -46,8 +51,6 @@ def load_slurm_defaults(path):
 def resolve_resume_checkpoint(run_dir):
     checkpoints_dir = run_dir / "checkpoints"
     last = checkpoints_dir / "last.pt"
-    if last.exists():
-        return last
     step_checkpoints = []
     for path in checkpoints_dir.glob("step_*.pt"):
         try:
@@ -56,44 +59,47 @@ def resolve_resume_checkpoint(run_dir):
             pass
     if step_checkpoints:
         return max(step_checkpoints)[1]
+    if last.exists():
+        return last
     best = checkpoints_dir / "best.pt"
     return best if best.exists() else None
 
 
-def render_script(repo_dir, slurm_defaults, job_name, run_dir, timescale, train_args):
-    command = [
-        "exec",
-        str(MOVEBENCH2_ENV / "bin" / "python"),
-        str(repo_dir / "train.py"),
-        *train_args,
-        "--timescale",
-        timescale,
-        "--epochs",
-        str(TRAIN_EPOCHS),
-        "--run-dir",
-        str(run_dir),
-    ]
+def render_script(repo_dir, slurm_defaults, job_name, command, output=None):
     lines = ["#!/bin/bash", f"#SBATCH --job-name={job_name}"]
     for key, directive in SLURM_DIRECTIVES.items():
         if key in slurm_defaults:
             lines.append(f"#SBATCH --{directive}={slurm_defaults[key]}")
+    if output is not None:
+        lines.append(f"#SBATCH --output={output}")
     lines += [
         "",
         "set -euo pipefail",
         f"cd {shlex.quote(str(repo_dir))}",
         f"export LD_LIBRARY_PATH={MOVEBENCH2_ENV / 'lib'}:${{LD_LIBRARY_PATH:-}}",
         "export WANDB_MODE=online",
-        shlex.join(command),
+        shlex.join(["exec", *map(str, command)]),
         "",
     ]
     return "\n".join(lines)
+
+
+def submit_script(script):
+    return subprocess.run(
+        ["sbatch", "--parsable"],
+        input=script,
+        text=True,
+        check=True,
+        capture_output=True,
+    ).stdout.strip()
 
 
 def main():
     args = parse_args()
     repo_dir = Path(__file__).resolve().parent
     run_root = args.run_root if args.run_root.is_absolute() else repo_dir / args.run_root
-    slurm_defaults = load_slurm_defaults(args.config)
+    slurm_config = args.config if args.config.is_absolute() else repo_dir / args.config
+    slurm_defaults = load_slurm_defaults(slurm_config)
     jobs = []
 
     for timescale in args.timescales:
@@ -110,19 +116,27 @@ def main():
                     raise SystemExit(f"run dir exists but has no checkpoint: {run_dir}")
             else:
                 train_args += ["--resume", str(checkpoint)]
-        script = render_script(
-            repo_dir, slurm_defaults, job_name, run_dir, timescale, train_args
-        )
+        command = [
+            MOVEBENCH2_ENV / "bin" / "python",
+            repo_dir / "train.py",
+            *train_args,
+            "--timescale",
+            timescale,
+            "--epochs",
+            str(TRAIN_EPOCHS),
+            "--run-dir",
+            run_dir,
+            "--slurm-config",
+            slurm_config,
+        ]
+        script = render_script(repo_dir, slurm_defaults, job_name, command)
         jobs.append((timescale, script))
 
     for timescale, script in jobs:
         if args.dry_run:
             print(script)
             continue
-        result = subprocess.run(
-            ["sbatch"], input=script, text=True, check=True, capture_output=True
-        )
-        print(f"{timescale}: {result.stdout.strip()}")
+        print(f"{timescale}: {submit_script(script)}")
 
 
 if __name__ == "__main__":

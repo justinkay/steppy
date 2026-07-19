@@ -1,7 +1,10 @@
 from bisect import bisect_left
 from dataclasses import dataclass, replace
+import hashlib
+import json
 import math
 import os
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -12,8 +15,9 @@ from rasterio.enums import Resampling
 from rasterio.transform import from_bounds, rowcol
 from torch.utils.data import Dataset
 
-from step_lvm.defaults import MOVEBENCH_DATA_ROOT
+from step_lvm.defaults import MOVEBENCH_DATA_ROOT, OUTPUT_HW
 from step_lvm.taxonomy import TAXONOMY_RANKS, TaxonomyVocabulary
+from step_lvm.training import atomic_torch_save
 
 os.environ.setdefault("MOVEBENCH_DATA_ROOT", MOVEBENCH_DATA_ROOT)
 os.environ.setdefault("CPL_LOG", os.devnull)
@@ -30,6 +34,8 @@ from movebench.trajectories import INDIVIDUAL_COL, POINT_ID_COL
 
 TAXON_COL = "individual-taxon-canonical-name"
 EARTH_RADIUS_M = 6_371_000.0
+
+DATASET_CACHE_VERSION = 7
 
 
 class ChipDataset(MoveBenchChipDataset):
@@ -393,6 +399,46 @@ class AllStudyStepSequenceDataset(Dataset):
             "band_ids": list(self.band_ids),
             "max_sequence_len": self.sequence_len,
         }
+
+
+def make_dataset(args, taxonomy, split, context_splits):
+    return AllStudyStepSequenceDataset(
+        studies=args.studies,
+        timescale_key=args.timescale,
+        split=split,
+        context_splits=context_splits,
+        sequence_len=args.sequence_len,
+        output_hw=OUTPUT_HW,
+        taxonomy=taxonomy,
+    )
+
+
+def dataset_cache_key(args, taxonomy, split, context_splits):
+    payload = {
+        "version": DATASET_CACHE_VERSION,
+        "studies": list(resolve_study_selection(args.studies)),
+        "timescale": args.timescale,
+        "split": split,
+        "context_splits": list(context_splits),
+        "sequence_len": args.sequence_len,
+        "output_hw": list(OUTPUT_HW),
+        "taxonomy_sha256": taxonomy.csv_sha256,
+    }
+    raw = json.dumps(payload, sort_keys=True)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def cached_dataset(cache_dir, cache_key, build_fn):
+    if cache_dir is None:
+        return build_fn()
+    path = Path(cache_dir) / f"{cache_key}.pt"
+    if path.exists():
+        print(f"loading dataset cache: {path}")
+        return torch.load(path, weights_only=False)
+    dataset = build_fn()
+    atomic_torch_save(path, dataset)
+    print(f"saved dataset cache: {path}")
+    return dataset
 
 
 def pad_time_tensor(value, max_len):

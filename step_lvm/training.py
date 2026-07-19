@@ -1,8 +1,12 @@
 import json
+import os
+import tempfile
+import uuid
 from pathlib import Path
 
 import torch
 from einops import rearrange
+from torch.utils.data import Sampler
 
 from step_lvm.model import (
     AlphaEarthViTCStem,
@@ -12,13 +16,33 @@ from step_lvm.model import (
     VITC_HIDDEN_DIM,
     make_step_lvm_attention_mask,
 )
-from step_lvm.taxonomy import TaxonomyVocabulary
 
 
 MODEL_KEYS = ("image_stem", "seq_embedder", "step_lvm_model")
+CHECKPOINT_VERSION = 2
 MAX_ATTENTION_MASK_CACHE = 4
 _ATTENTION_MASK_CACHE = {}
 _ATTENTION_MASK_CACHE_ORDER = []
+
+
+class EpochShuffleSampler(Sampler):
+    def __init__(self, dataset, seed):
+        self.dataset = dataset
+        self.seed = int(seed)
+        self.epoch = 0
+        self.start_index = 0
+
+    def set_epoch(self, epoch, start_index=0):
+        self.epoch = int(epoch)
+        self.start_index = int(start_index)
+
+    def __iter__(self):
+        generator = torch.Generator().manual_seed(self.seed + self.epoch)
+        indices = torch.randperm(len(self.dataset), generator=generator).tolist()
+        yield from indices[self.start_index :]
+
+    def __len__(self):
+        return len(self.dataset) - self.start_index
 
 
 def _append_map_validity_channel(x, map_valid):
@@ -182,38 +206,95 @@ def evaluate(parts, loader, device, *, use_amp=False):
     return total_loss / max(total_examples, 1)
 
 
-def save_checkpoint(path, parts, optimizer, taxonomy, config, *, epoch, step, val_loss=None):
+def atomic_torch_save(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent, prefix=f".{path.name}.", delete=False
+        ) as file:
+            temp_path = Path(file.name)
+            torch.save(data, file)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temp_path, path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+
+def replace_hardlink(source, target):
+    source, target = Path(source), Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp = target.parent / f".{target.name}.{uuid.uuid4().hex}"
+    try:
+        os.link(source, temp)
+        os.replace(temp, target)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def save_checkpoint(
+    path,
+    parts,
+    optimizer,
+    taxonomy,
+    config,
+    *,
+    step,
+    next_epoch,
+    next_batch_in_epoch,
+    train_dataset_size,
+):
+    atomic_torch_save(
+        path,
         {
-            "epoch": epoch,
-            "step": step,
-            "val_loss": val_loss,
+            "checkpoint_version": CHECKPOINT_VERSION,
+            "step": int(step),
+            "next_epoch": int(next_epoch),
+            "next_batch_in_epoch": int(next_batch_in_epoch),
+            "train_dataset_size": int(train_dataset_size),
+            "torch_rng_state": torch.get_rng_state(),
+            "cuda_rng_states": torch.cuda.get_rng_state_all()
+            if torch.cuda.is_available()
+            else [],
             "config": config,
             "taxonomy": taxonomy.to_dict(),
             "optimizer": optimizer.state_dict(),
             **{key: parts[key].state_dict() for key in MODEL_KEYS},
         },
-        path,
     )
 
 
-def load_checkpoint(path, parts, optimizer=None, map_location="cpu"):
-    checkpoint = torch.load(path, map_location=map_location)
+def restore_checkpoint(checkpoint, parts, optimizer=None):
     for key in MODEL_KEYS:
         parts[key].load_state_dict(checkpoint[key])
-    if optimizer is not None and "optimizer" in checkpoint:
+    if optimizer is not None:
         optimizer.load_state_dict(checkpoint["optimizer"])
-    return checkpoint
-
-
-def load_checkpoint_taxonomy(path, map_location="cpu"):
-    return TaxonomyVocabulary.from_dict(torch.load(path, map_location=map_location)["taxonomy"])
 
 
 def write_json(path, data):
-    Path(path).write_text(json.dumps(data, indent=2) + "\n")
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            delete=False,
+        ) as file:
+            temp_path = Path(file.name)
+            json.dump(data, file, indent=2)
+            file.write("\n")
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temp_path, path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
 
 
 def append_jsonl(path, row):
