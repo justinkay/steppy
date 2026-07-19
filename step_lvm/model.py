@@ -371,16 +371,9 @@ class StepLVMAutoregressiveTransformer(nn.Module):
                 target_loc_rowmajor = target_loc_rowmajor[None, :].expand(sequence.shape[0], -1)
             target_loc_rowmajor = target_loc_rowmajor.to(sequence.device).long()
             out["target_loc_rowmajor"] = target_loc_rowmajor
-            loss_per_step = F.cross_entropy(
-                next_step_logits.reshape(-1, self.vocab_size),
-                target_loc_rowmajor.reshape(-1),
-                reduction="none",
-            ).reshape_as(target_loc_rowmajor).float()
-            if loss_mask is None:
-                out["loss"] = loss_per_step.mean()
-            else:
-                loss_mask = loss_mask.to(sequence.device).bool()
-                out["loss"] = (loss_per_step * loss_mask).sum() / loss_mask.sum().clamp_min(1)
-                out["loss_mask"] = loss_mask
+            out["loss"] = F.cross_entropy(
+                next_step_logits[loss_mask],
+                target_loc_rowmajor[loss_mask],
+            )
 
         return out

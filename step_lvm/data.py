@@ -372,15 +372,12 @@ class AllStudyStepSequenceDataset(Dataset):
             taxon_name.append(meta["taxon_name"][row_idx])
 
         real_mask = torch.ones((n,), dtype=torch.bool)
-        target_valid_mask = y.reshape(n, -1).sum(dim=1).eq(1.0)
         target_loc_rowmajor = y.reshape(n, -1).argmax(dim=1).long()
-        target_loc_rowmajor[~target_valid_mask] = 0
 
         return {
             "x": env.contiguous(),
             "map_valid": env_valid.contiguous(),
             "target_loc_rowmajor": target_loc_rowmajor,
-            "target_valid_mask": target_valid_mask,
             "real_mask": real_mask,
             "time_features": time,
             "movement_features": movement_features,
@@ -453,7 +450,6 @@ def collate_step_sequences(items):
         "x",
         "map_valid",
         "target_loc_rowmajor",
-        "target_valid_mask",
         "real_mask",
         "time_features",
         "movement_features",

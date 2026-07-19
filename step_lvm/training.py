@@ -160,12 +160,11 @@ def forward_batch(
     image = _append_map_validity_channel(batch["x"], batch["map_valid"])
     B, T, _, _, _ = image.shape
     real_mask = batch["real_mask"].bool()
-    loss_mask = real_mask & batch["target_valid_mask"].bool()
+    loss_mask = real_mask
     if loss_final_only:
-        final_mask = torch.zeros_like(loss_mask)
+        loss_mask = torch.zeros_like(real_mask)
         final_idx = real_mask.sum(dim=1).long() - 1
-        final_mask[torch.arange(B, device=device), final_idx] = True
-        loss_mask = loss_mask & final_mask
+        loss_mask[torch.arange(B, device=device), final_idx] = True
     with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
         image_bchw = rearrange(image, "b t c h w -> (b t) c h w")
         image_tokens_flat, image_feature_map = parts["image_stem"](image_bchw)
