@@ -73,10 +73,12 @@ class HierarchicalTaxonEmbedding(nn.Module):
             nn.Linear(d_taxon, d_model),
         )
 
-    def forward(self, node_ids, rank_ids, known_mask):
+    def forward(self, node_ids):
         node_ids = node_ids.long()
-        rank_ids = rank_ids.long()
-        known_mask = known_mask.bool()
+        rank_ids = torch.arange(
+            node_ids.shape[-1], device=node_ids.device
+        ).expand_as(node_ids)
+        known_mask = node_ids.ne(0)
 
         rank_vecs = self.node_embed(node_ids) + self.rank_embed(rank_ids)
         masked_rank_vecs = rank_vecs * known_mask.unsqueeze(-1).to(rank_vecs.dtype)
@@ -134,8 +136,6 @@ class StepLVMSpacetimeEmbedding(nn.Module):
         step_duration_features,
         scale_features,
         taxon_node_ids,
-        taxon_rank_ids,
-        taxon_known_mask,
     ):
         B, T, N, D = image_tokens.shape
         assert D == self.d_model
@@ -145,13 +145,8 @@ class StepLVMSpacetimeEmbedding(nn.Module):
         time_ids = torch.arange(T, device=device)
         token_time = self.position_embed(time_ids)[None, :, None, :]
 
-        if taxon_node_ids.ndim == 3:
-            taxon_node_ids = taxon_node_ids[:, 0]
-            taxon_rank_ids = taxon_rank_ids[:, 0]
-            taxon_known_mask = taxon_known_mask[:, 0]
-
         taxon_embeds = (
-            self.taxon_embedder(taxon_node_ids.to(device), taxon_rank_ids.to(device), taxon_known_mask.to(device))
+            self.taxon_embedder(taxon_node_ids.to(device))
             + self.type_embed(torch.full((B,), self.TAXON, device=device))
         )[:, None, :]
         scale_embeds = (

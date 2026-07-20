@@ -8,20 +8,17 @@ from pathlib import Path
 import yaml
 
 
-TIMESCALES = ("1h", "12h", "1d", "7d")
+TIMESCALES = (
+    # "1h", 
+    "12h", 
+    # "1d", 
+    # "7d"
+)
 TRAIN_EPOCHS = 1_000_000
 MOVEBENCH2_ENV = Path("/data/vision/beery/scratch/justin/micromamba/envs/movebench2")
-SLURM_DIRECTIVES = {
-    "partition": "partition",
-    "qos": "qos",
-    "account": "account",
-    "mem": "mem",
-    "cpus_per_task": "cpus-per-task",
-    "gpus_per_node": "gpus-per-node",
-    "nodes": "nodes",
-    "nodelist": "nodelist",
-    "time": "time",
-}
+SLURM_DIRECTIVES = (
+    "partition qos account mem cpus_per_task gpus_per_node nodes nodelist time"
+).split()
 
 
 def parse_args():
@@ -67,14 +64,15 @@ def resolve_resume_checkpoint(run_dir):
 
 def render_script(repo_dir, slurm_defaults, job_name, command, output=None):
     lines = ["#!/bin/bash", f"#SBATCH --job-name={job_name}"]
-    for key, directive in SLURM_DIRECTIVES.items():
+    for key in SLURM_DIRECTIVES:
         if key in slurm_defaults:
-            lines.append(f"#SBATCH --{directive}={slurm_defaults[key]}")
+            lines.append(f"#SBATCH --{key.replace('_', '-')}={slurm_defaults[key]}")
     if output is not None:
         lines.append(f"#SBATCH --output={output}")
     lines += [
         "",
         "set -euo pipefail",
+        "unset WANDB_SERVICE",
         f"cd {shlex.quote(str(repo_dir))}",
         f"export LD_LIBRARY_PATH={MOVEBENCH2_ENV / 'lib'}:${{LD_LIBRARY_PATH:-}}",
         "export WANDB_MODE=online",

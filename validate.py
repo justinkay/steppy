@@ -3,23 +3,20 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
-from itertools import chain
 from pathlib import Path
 
 import torch
 from torch.utils.data import DataLoader, Subset
 
 from step_lvm.data import (
-    cached_dataset,
     collate_step_sequences,
-    dataset_cache_key,
-    make_dataset,
+    load_dataset,
 )
 from step_lvm.taxonomy import TaxonomyVocabulary
 from step_lvm.training import (
-    CHECKPOINT_VERSION,
     build_model_parts,
     evaluate,
+    load_checkpoint,
     replace_hardlink,
     restore_checkpoint,
     write_json,
@@ -50,15 +47,7 @@ def update_best(validation_dir, checkpoints_dir):
 
 def main():
     cli_args = parse_args()
-    checkpoint_path = cli_args.checkpoint.resolve()
-    checkpoint = torch.load(
-        checkpoint_path,
-        map_location="cpu",
-        weights_only=True,
-        mmap=True,
-    )
-    if checkpoint.get("checkpoint_version") != CHECKPOINT_VERSION:
-        raise ValueError(f"unsupported checkpoint format: {checkpoint_path}")
+    checkpoint_path, checkpoint = load_checkpoint(cli_args.checkpoint)
     if not torch.cuda.is_available():
         raise RuntimeError("validation requires CUDA")
 
@@ -78,13 +67,11 @@ def main():
 
     for split in args.validation_splits:
         context_splits = [args.train_split, split]
-        dataset = cached_dataset(
-            args.dataset_cache_dir,
-            dataset_cache_key(args, taxonomy, split, context_splits),
-            lambda split=split, context_splits=context_splits: make_dataset(
-                args, taxonomy, split, context_splits
-            ),
-        )
+        dataset = load_dataset(args, taxonomy, split, context_splits)
+        if parts is None:
+            parts = build_model_parts(dataset, taxonomy, args, device)
+            restore_checkpoint(checkpoint, parts)
+            del checkpoint
         if args.val_examples:
             generator = torch.Generator().manual_seed(0)
             count = min(args.val_examples, len(dataset))
@@ -102,30 +89,8 @@ def main():
             loader_kwargs["prefetch_factor"] = args.prefetch_factor
             loader_kwargs["persistent_workers"] = False
         loader = DataLoader(dataset, **loader_kwargs)
-        iterator = iter(loader)
-        first_batch = next(iterator)
-        if parts is None:
-            parts = build_model_parts(
-                first_batch,
-                taxonomy,
-                device,
-                n_heads=args.n_heads,
-                n_layers=args.n_layers,
-                mlp_ratio=args.mlp_ratio,
-                dropout=args.dropout,
-                image_stem=args.image_stem,
-                vit_patch_size=args.vit_patch_size,
-                max_timesteps=args.sequence_len,
-            )
-            restore_checkpoint(checkpoint, parts)
-            del checkpoint
-        losses[split] = evaluate(
-            parts,
-            chain([first_batch], iterator),
-            device,
-            use_amp=True,
-        )
-        del iterator, loader, dataset
+        losses[split] = evaluate(parts, loader, device, use_amp=True)
+        del loader, dataset
 
     result = {
         "step": step,

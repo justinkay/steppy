@@ -15,7 +15,6 @@ import torch
 
 COL_DATASET_KEY = "315192"
 TAXONOMY_RANKS = ("kingdom", "phylum", "class", "order", "family", "genus", "species")
-RANK_TO_ID = {rank: idx for idx, rank in enumerate(TAXONOMY_RANKS)}
 
 # The raw AMT Deer trajectories use this common-name placeholder.
 NAME_OVERRIDES = {"deer": "Cervus elaphus"}
@@ -61,16 +60,12 @@ def load_taxonomy_vocabulary(path: str | Path) -> TaxonomyVocabulary:
     by_input = {row["input_name"].strip(): row for row in rows}
 
     node_to_id = {}
-    next_node_id = 1
     for row in rows:
         for rank in TAXONOMY_RANKS:
             name = row.get(rank, "").strip()
             if not name:
                 break
-            key = (rank, name)
-            if key not in node_to_id:
-                node_to_id[key] = next_node_id
-                next_node_id += 1
+            node_to_id.setdefault((rank, name), len(node_to_id) + 1)
 
     return TaxonomyVocabulary(
         rows=rows,
@@ -153,16 +148,9 @@ def write_taxonomy_csv(names: list[str], output_path: str | Path) -> None:
     rows = []
     for name in sorted(set(names)):
         resolved = resolve_taxonomy(name)
-        rows.append(
-            {
-                "input_name": resolved["input_name"],
-                "query_name": resolved["query_name"],
-                "matched_name": resolved["matched_name"],
-                "status": resolved["status"],
-                "rank": resolved["rank"],
-                **dict(zip(TAXONOMY_RANKS, resolved["taxonomy"])),
-            }
-        )
+        row = {field: resolved[field] for field in fields[:5]}
+        row.update(zip(TAXONOMY_RANKS, resolved["taxonomy"]))
+        rows.append(row)
 
     with Path(output_path).open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fields, lineterminator="\n")

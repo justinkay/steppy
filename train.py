@@ -5,7 +5,6 @@ import math
 import sys
 import time
 from datetime import datetime
-from itertools import chain
 from pathlib import Path
 
 import torch
@@ -14,24 +13,20 @@ from torch.utils.data import DataLoader
 from launch_slurm import load_slurm_defaults, render_script, submit_script
 from step_lvm import defaults
 from step_lvm.data import (
-    cached_dataset,
     collate_step_sequences,
-    dataset_cache_key,
-    make_dataset,
+    load_dataset,
     resolve_study_selection,
 )
 from step_lvm.taxonomy import TaxonomyVocabulary, load_taxonomy_vocabulary
 from step_lvm.training import (
-    CHECKPOINT_VERSION,
     EpochShuffleSampler,
     append_jsonl,
     build_model_parts,
     forward_batch,
-    model_parameters,
+    load_checkpoint,
     replace_hardlink,
     restore_checkpoint,
     save_checkpoint,
-    set_model_mode,
     write_json,
 )
 from step_lvm.wandb_logging import init_training_run, new_run_id
@@ -99,12 +94,10 @@ def parse_args():
 
 
 def config_dict(args, run_dir):
-    config = vars(args).copy()
-    config["run_dir"] = str(run_dir)
-    for key, value in list(config.items()):
-        if isinstance(value, Path):
-            config[key] = str(value)
-    return config
+    return {
+        key: str(value) if isinstance(value, Path) else value
+        for key, value in vars(args).items()
+    } | {"run_dir": str(run_dir)}
 
 
 def timer(device):
@@ -117,17 +110,7 @@ def main():
     cli_args = parse_args()
     checkpoint = None
     if cli_args.resume:
-        checkpoint_path = cli_args.resume.resolve()
-        checkpoint = torch.load(
-            checkpoint_path,
-            map_location="cpu",
-            weights_only=True,
-            mmap=True,
-        )
-        if checkpoint.get("checkpoint_version") != CHECKPOINT_VERSION:
-            raise ValueError(
-                "legacy checkpoints cannot resume exactly; start a new run"
-            )
+        checkpoint_path, checkpoint = load_checkpoint(cli_args.resume)
         args = argparse.Namespace(**checkpoint["config"])
         args.resume = checkpoint_path
         args.run_dir = checkpoint_path.parent.parent
@@ -159,29 +142,16 @@ def main():
     repo_dir = Path(__file__).resolve().parent
     run_dir.mkdir(parents=True, exist_ok=True)
     validation_dir.mkdir(parents=True, exist_ok=True)
-    if checkpoint:
-        config = dict(checkpoint["config"])
-        config.update(
-            {
-                "run_dir": str(run_dir),
-                "resume": str(args.resume),
-                "max_steps": args.max_steps,
-            }
-        )
-    else:
-        config = config_dict(args, run_dir)
-        config["validation_wandb_id"] = (
-            new_run_id() if args.wandb_project else None
-        )
+    config = config_dict(args, run_dir)
+    if checkpoint is None:
+        config["validation_wandb_id"] = new_run_id() if args.wandb_project else None
     write_json(run_dir / "config.json", config)
     wandb_run = init_training_run(
         args.wandb_entity, args.wandb_project, run_dir.name, config
     )
     torch.manual_seed(args.seed)
 
-    device = (
-        torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
-    )
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = device.type == "cuda"
     taxonomy = (
         TaxonomyVocabulary.from_dict(checkpoint["taxonomy"])
@@ -189,11 +159,7 @@ def main():
         else load_taxonomy_vocabulary(args.taxonomy_csv)
     )
     train_context = [args.train_split]
-    train_dataset = cached_dataset(
-        args.dataset_cache_dir,
-        dataset_cache_key(args, taxonomy, args.train_split, train_context),
-        lambda: make_dataset(args, taxonomy, args.train_split, train_context),
-    )
+    train_dataset = load_dataset(args, taxonomy, args.train_split, train_context)
     if checkpoint and len(train_dataset) != checkpoint["train_dataset_size"]:
         raise ValueError(
             f"training dataset size changed: "
@@ -213,7 +179,6 @@ def main():
         return
 
     sampler = EpochShuffleSampler(train_dataset, args.seed)
-    sampler.set_epoch(start_epoch, start_batch * args.batch_size)
     loader_kwargs = {
         "batch_size": args.batch_size,
         "sampler": sampler,
@@ -226,21 +191,8 @@ def main():
         loader_kwargs["persistent_workers"] = args.persistent_workers
         loader_kwargs["prefetch_factor"] = args.prefetch_factor
     train_loader = DataLoader(train_dataset, **loader_kwargs)
-    train_iter = iter(train_loader)
-    first_batch = next(train_iter)
-    parts = build_model_parts(
-        first_batch,
-        taxonomy,
-        device,
-        n_heads=args.n_heads,
-        n_layers=args.n_layers,
-        mlp_ratio=args.mlp_ratio,
-        dropout=args.dropout,
-        image_stem=args.image_stem,
-        vit_patch_size=args.vit_patch_size,
-        max_timesteps=args.sequence_len,
-    )
-    optimizer = torch.optim.AdamW(model_parameters(parts), lr=args.lr)
+    parts = build_model_parts(train_dataset, taxonomy, args, device)
+    optimizer = torch.optim.AdamW(parts.parameters(), lr=args.lr)
 
     if checkpoint:
         restore_checkpoint(checkpoint, parts, optimizer)
@@ -254,28 +206,18 @@ def main():
     print(f"train_windows={len(train_dataset)} taxonomy_nodes={taxonomy.num_nodes}")
     print(f"validation_splits={args.validation_splits} val_examples={args.val_examples}")
 
-    first_epoch = True
     for epoch in range(start_epoch, args.epochs):
-        set_model_mode(parts, True)
-        if first_epoch:
-            batch_start = start_batch
-            batches = chain([first_batch], train_iter)
-            first_epoch = False
-        else:
-            batch_start = 0
-            sampler.set_epoch(epoch)
-            batches = iter(train_loader)
+        parts.train()
+        batch_start = start_batch if epoch == start_epoch else 0
+        sampler.set_epoch(epoch, batch_start * args.batch_size)
+        batches = iter(train_loader)
         data_start = timer(device) if args.timing_every else None
         for batch_index, batch in enumerate(batches, start=batch_start):
             timings = {}
             if args.timing_every:
                 t0 = timer(device)
                 timings["data_s"] = t0 - data_start
-            batch_timesteps = (
-                int(batch["real_mask"].sum(dim=1).max().item())
-                if "real_mask" in batch
-                else None
-            )
+            batch_timesteps = int(batch["real_mask"].sum(dim=1).max().item())
             optimizer.zero_grad(set_to_none=True)
             if args.timing_every:
                 t1 = timer(device)
@@ -289,7 +231,7 @@ def main():
                 timings["backward_s"] = t3 - t2
             if args.grad_clip:
                 torch.nn.utils.clip_grad_norm_(
-                    list(model_parameters(parts)), args.grad_clip
+                    parts.parameters(), args.grad_clip
                 )
             optimizer.step()
             if args.timing_every:
@@ -305,7 +247,6 @@ def main():
                 next_epoch = epoch
 
             train_loss = float(out["loss"].detach().cpu())
-            wandb_metrics = {}
             log_step = global_step == 1 or global_step % args.log_every == 0
             timing_step = args.timing_every and (
                 global_step == 1 or global_step % args.timing_every == 0
@@ -317,19 +258,16 @@ def main():
                     "step": global_step,
                     "loss": train_loss,
                 }
-                if batch_timesteps is not None:
-                    row["batch_timesteps"] = batch_timesteps
+                row["batch_timesteps"] = batch_timesteps
                 if timing_step:
                     row.update(timings)
                 append_jsonl(metrics_path, row)
                 print(row)
-                if wandb_run:
-                    wandb_metrics["train/loss"] = train_loss
             if args.timing_every:
                 data_start = timer(device)
 
-            if wandb_run and wandb_metrics:
-                wandb_run.log(wandb_metrics, step=global_step)
+            if wandb_run and (log_step or timing_step):
+                wandb_run.log({"train/loss": train_loss}, step=global_step)
 
             validation_due = (
                 not args.no_val
