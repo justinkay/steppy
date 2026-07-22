@@ -21,7 +21,7 @@ from step_lvm.model import (
 
 
 MODEL_KEYS = ("image_stem", "seq_embedder", "step_lvm_model")
-CHECKPOINT_VERSION = 2
+CHECKPOINT_VERSION = 3
 
 
 class EpochShuffleSampler(Sampler):
@@ -47,6 +47,8 @@ class EpochShuffleSampler(Sampler):
 def build_model_parts(dataset, taxonomy, args, device):
     channels = len(dataset.band_ids) + 1
     height, width = dataset.output_hw
+    if args.decoder == "unet" and args.image_stem != "vitc":
+        raise ValueError("decoder 'unet' requires image_stem 'vitc'")
     if args.image_stem == "vit_patch":
         stem = AlphaEarthViTPatchStem(
             channels, VITC_HIDDEN_DIM, patch_size=args.vit_patch_size
@@ -77,7 +79,9 @@ def build_model_parts(dataset, taxonomy, args, device):
                 n_layers=args.n_layers,
                 mlp_ratio=args.mlp_ratio,
                 mask_hw=(height, width),
-                num_image_tokens=grid_h * grid_w,
+                image_grid_hw=(grid_h, grid_w),
+                decoder=args.decoder,
+                input_channels=channels,
                 dropout=args.dropout,
             ).to(device),
         }
@@ -113,7 +117,14 @@ def forward_batch(
         loss_mask[torch.arange(B, device=device), final_idx] = True
     with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
         image_bchw = rearrange(image, "b t c h w -> (b t) c h w")
-        image_tokens_flat, _ = parts["image_stem"](image_bchw)
+        spatial_inputs = {}
+        if parts["step_lvm_model"].requires_spatial_features:
+            image_tokens_flat, _, image_skips = parts[
+                "image_stem"
+            ].forward_with_skips(image_bchw)
+            spatial_inputs = {"image_skips": image_skips, "image": image_bchw}
+        else:
+            image_tokens_flat, _ = parts["image_stem"](image_bchw)
         image_tokens = rearrange(image_tokens_flat, "(b t) n d -> b t n d", b=B, t=T)
         target_loc_rowmajor = batch["target_loc_rowmajor"].long()
         step_lvm_sequence, _, step_query_positions, _ = parts["seq_embedder"](
@@ -132,6 +143,7 @@ def forward_batch(
             step_query_positions=step_query_positions,
             target_loc_rowmajor=target_loc_rowmajor,
             loss_mask=loss_mask,
+            **spatial_inputs,
         )
 
 

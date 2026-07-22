@@ -27,9 +27,9 @@ The user will be able to choose `--decoder linear` or `--decoder unet`. Both cho
 - [x] (2026-07-22 18:59Z) Re-checked the implementation baseline at `main` commit `649576516ce74852c7f51b8788cf3e8cf63e172b`: staged and unstaged tracked diffs were empty, 451 pre-existing untracked paths were present, the focused attention test passed 1/1, and full discovery passed 5/5. The exact status fingerprint and commands are recorded below; all pre-existing untracked paths remain out of scope.
 - [x] (2026-07-22 19:08Z) Added `LinearCellDecoder`, the fixed-width contextualized query-conditioned U-Net, its five per-resolution FiLM blocks, projected additive skips, and one non-persistent east/north coordinate grid in `step_lvm/decoder.py`; standalone shape and autograd checks reached the query, bottleneck, all three skips, and raw input.
 - [x] (2026-07-22 19:08Z) Reorganized `AlphaEarthViTCStem` by resolution and added `forward_with_skips` while preserving the ordinary two-value `forward` contract and the exact 2,719,680-parameter count; a production-shape probe returned skips at `51 × 51`, `26 × 26`, and `13 × 13`.
-- [ ] Integrate decoder selection into the transformer, model builder, batch forward path, CLI configuration, and new checkpoint format.
+- [x] (2026-07-22 19:14Z) Integrated both decoders after the causal transformer, converged them on one all-timestep heatmap/logit/loss path, wired ViT-C spatial inputs only for U-Net, added the exact patch-stem rejection, exposed `--decoder` with U-Net as default, and incremented checkpoints to version 3.
 - [ ] Add focused unit tests in a new test file without modifying unrelated existing tests.
-- [ ] Run compilation, focused tests, linear-regression tests, and one-step smoke training.
+- [ ] Run compilation, focused tests, linear-regression tests, and one-step smoke training (completed: integrated source compiles, the existing attention test passes, and reduced two-timestep `forward_batch` checks pass for both decoders; remaining: the new focused suite, full regression, and smoke training).
 - [ ] Run all-timescale smoke tests with the U-Net decoder.
 - [ ] Profile the full production batch and sequence shape on an A100 80 GB before starting a long experiment.
 - [ ] Train linear and U-Net models from scratch in distinct run directories and compare existing temporal and held-out-individual validation NLL.
@@ -68,6 +68,12 @@ The user will be able to choose `--decoder linear` or `--decoder unet`. Both cho
 
 - Observation: Production feasibility must be measured rather than inferred from parameter count.
   Evidence: The proposed decoder’s principal feature maps occupy roughly 630 MiB in bfloat16 at `B=4, T=128`, before residual-block intermediates, gradients, convolution workspaces, and optimizer state. Its estimated decoder work is approximately 500 billion multiply-accumulates per full batch.
+
+- Observation: The current process has no CUDA-visible GPU, while the configured Slurm cluster advertises the exact A100 80 GB hardware required by the production gate.
+  Evidence: On host `beery-l40s-1.csail.mit.edu`, PyTorch 2.10.0+cu128 reported `cuda_available=False` and zero devices, and `nvidia-smi` reported no devices. Slurm reported eight `nvidia_a100-sxm4-80gb` GPUs on each of `beery-a100-1` and `beery-a100-2`; one appeared schedulable on `beery-a100-2` during the 2026-07-22 audit. This inventory is not a profiling pass; an actual scheduled full-shape measurement remains required.
+
+- Observation: The smoke dataset and all four timescale raster indices are readable, but direct training CLI invocations need the movebench2 library directory prepended on this host.
+  Evidence: The configured `/archive/vision/beery/movebench/` root, smoke study `Batbayar_26c82518_raw_merged`, taxonomy CSV, and 1h, 12h, 1d, and 7d AlphaEarth index files all exist. Invoking `train.py --help` with only the environment Python failed because system `libstdc++.so.6` lacks `CXXABI_1.3.15`; prepending `/data/vision/beery/scratch/justin/micromamba/envs/movebench2/lib` made the command pass. `launch_slurm.py` already exports this same library path.
 
 - Observation: The current test and validation baselines changed after the initial investigation and are now clean.
   Evidence: On 2026-07-22, `python -m unittest discover -s tests -v` ran five tests and all passed. `validate.py` now imports and calls `forward_batch(..., loss_final_only=True)` directly. The implementation must refresh these baselines again rather than relying on the earlier failure count.
@@ -152,11 +158,15 @@ The user will be able to choose `--decoder linear` or `--decoder unet`. Both cho
   Rationale: The raw bottleneck discards a verified causal spatial pathway. Final-only conditioning weakens the direct history signal. A dot-product head adds an unrequested low-rank compatibility constraint. Broadcast concatenation and decoder attention add substantial activation or architectural cost, while the transformer and FiLM already provide global interaction. Spatial regularizers and auxiliary losses would change the categorical objective and confound the decoder comparison.
   Date/Author: 2026-07-22, user and Codex.
 
+- Decision: Prepend the movebench2 `lib` directory for direct CLI, smoke, and profiling commands on this host.
+  Rationale: This is the environment activation already encoded by `launch_slurm.py` and is required for the installed `pyproj`/`libproj` to load the environment's compatible `libstdc++`; it does not change model behavior.
+  Date/Author: 2026-07-22, Codex.
+
 ## Outcomes & Retrospective
 
 Implementation started on 2026-07-22 after the required repository, plan, source, Git, and test inspections. No production code had been changed at the implementation baseline. Repository investigation, the multi-layer causal audit, primary-source research, and model-design review are complete. The user approved the resulting contextualized-bottleneck, query-conditioned U-Net/FPN design on 2026-07-22.
 
-Milestones 2 and 3 are complete. The ViT-C stem now exposes the approved refined feature pyramid without changing its normal caller contract, and the new decoder module contains only the two public decoders and two private repeated blocks required by the plan. Standalone compilation, shape, parameter, coordinate, state-dictionary, and gradient checks pass; integration into the transformer remains the next milestone.
+Milestones 2 through 6 are complete. The ViT-C stem exposes the approved refined feature pyramid without changing its normal caller contract, and the new decoder module contains only the two public decoders and two private repeated blocks required by the plan. Both decoder choices now run once over all flattened timesteps after the causal transformer and converge on identical `[B,T,H,W]` heatmap, flattened categorical-logit, and masked cross-entropy interfaces. Reduced two-timestep `forward_batch` probes are finite for both branches; the exact unsupported U-Net/patch combination and version-3 constant are verified. The focused tests and smoke/profile gates remain.
 
 The design preserves the temporal model and categorical objective while changing only the route from transformer states and current spatial features to endpoint logits. The modeling choices are now fixed for the first implementation; alternatives listed in the Decision Log are future named ablations rather than stylistic refactors. The largest unresolved risk is runtime and activation memory at `B=4, T=128`. That risk is explicitly gated by full-shape A100 profiling rather than by shrinking the production problem.
 
@@ -404,8 +414,9 @@ Run all commands from:
 
     cd /data/vision/beery/scratch/justin/steppy2
 
-Use the required environment directly:
+Use the required environment directly, with its libraries first on this host:
 
+    export LD_LIBRARY_PATH=/data/vision/beery/scratch/justin/micromamba/envs/movebench2/lib:${LD_LIBRARY_PATH:-}
     /data/vision/beery/scratch/justin/micromamba/envs/movebench2/bin/python
 
 Before editing:
@@ -601,6 +612,15 @@ The current measured baseline is:
     U-Net parameters:      4,279,457
     attention regression:  Ran 1 test in 0.525s, OK
 
+    Milestones 4-6 verification:
+    linear reduced output: [1,2,289] logits and [1,2,17,17] heatmaps
+    U-Net reduced output:  [1,2,289] logits and [1,2,17,17] heatmaps
+    both reduced losses:   finite with one real and one padded timestep
+    flattened heatmaps:    exactly equal to logits in both branches
+    unsupported pairing:   decoder 'unet' requires image_stem 'vitc'
+    checkpoint constant:   3
+    CLI:                   --decoder {linear,unet}
+
     stem tokens:          [1, 49, 768]
     stem feature map:     [1, 768, 7, 7]
     stem parameters:      2,719,680
@@ -691,3 +711,5 @@ Revision note, 2026-07-22: Revised after a complete causal-path audit, primary-s
 Revision note, 2026-07-22 18:59Z: Began implementation by recording the exact pre-edit Git and test baseline required by Milestone 1. The tracked and staged tree was clean at `main` commit `649576516ce74852c7f51b8788cf3e8cf63e172b`; 451 pre-existing untracked paths were fingerprinted and left untouched; the required focused and full test commands passed 1/1 and 5/5 respectively. No production code was changed in this revision.
 
 Revision note, 2026-07-22 19:08Z: Completed and verified Milestones 2 and 3. The ViT-C stem exposes the exact approved skip pyramid while retaining its ordinary return contract and parameter count. The new fixed decoder implements the approved contextualized bottleneck, per-stage FiLM, projected additive skips, aligned east/north coordinates, and categorical heatmap output; direct probes verified shapes, non-persistent coordinate state, exact parameter count, and gradient flow through every input. Transformer/training integration is intentionally left for the next milestone.
+
+Revision note, 2026-07-22 19:14Z: Completed Milestones 4 through 6. Both decoder branches now share one all-timestep post-transformer heatmap/logit/loss contract; U-Net receives the contextualized image grid, exact flattened ViT-C skips, raw map, and query, while linear receives only the query. Model construction, `forward_batch`, U-Net/patch rejection, checkpoint version 3, default configuration, and CLI selection are wired and verified with reduced finite forwards. Resource auditing also confirmed available smoke data, no CUDA in the current process, advertised A100 80 GB Slurm nodes, and the direct-command library-path requirement. Focused tests and runtime gates remain pending.

@@ -24,6 +24,7 @@ TAXONOMY_CSV = Path("taxonomy_mappings.csv")
 
 IMAGE_STEM = "vitc"
 VIT_PATCH_SIZE = 16
+DECODER = "unet"
 N_LAYERS = 4
 N_HEADS = 12
 MLP_RATIO = 4

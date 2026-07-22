@@ -73,6 +73,11 @@ def parse_args():
         choices=("vit_patch", "vitc"),
         default=defaults.IMAGE_STEM,
     )
+    parser.add_argument(
+        "--decoder",
+        choices=("linear", "unet"),
+        default=defaults.DECODER,
+    )
     parser.add_argument("--vit-patch-size", type=int, default=defaults.VIT_PATCH_SIZE)
     parser.add_argument("--n-layers", type=int, default=defaults.N_LAYERS)
     parser.add_argument("--n-heads", type=int, default=defaults.N_HEADS)

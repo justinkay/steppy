@@ -5,6 +5,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
 
+from step_lvm.decoder import LinearCellDecoder, QueryConditionedUNetDecoder
+
 
 # ViT-C-18GF from arXiv:2106.14881 / facebookresearch/pycls, adapted from RGB to 64 channels.
 VITC_MODEL = "18GF"
@@ -341,13 +343,25 @@ class StepLVMAutoregressiveTransformer(nn.Module):
     """Decoder-only transformer for Step-LVM visual sentences."""
 
     def __init__(
-        self, d_model, n_heads, n_layers, mlp_ratio, mask_hw, num_image_tokens, dropout=0.1
+        self,
+        d_model,
+        n_heads,
+        n_layers,
+        mlp_ratio,
+        mask_hw,
+        image_grid_hw,
+        decoder,
+        input_channels,
+        dropout=0.1,
     ):
         super().__init__()
         mask_h, mask_w = mask_hw
         self.mask_h = mask_h
         self.mask_w = mask_w
         self.vocab_size = mask_h * mask_w
+        self.image_h, self.image_w = image_grid_hw
+        self.num_image_tokens = self.image_h * self.image_w
+        self.requires_spatial_features = decoder == "unet"
 
         encoder_layer = QuerySplitTransformerEncoderLayer(
             d_model=d_model,
@@ -357,33 +371,74 @@ class StepLVMAutoregressiveTransformer(nn.Module):
             activation="gelu",
             batch_first=True,
             norm_first=True,
-            num_image_tokens=num_image_tokens,
+            num_image_tokens=self.num_image_tokens,
         )
         self.transformer = nn.TransformerEncoder(
             encoder_layer,
             num_layers=n_layers,
             norm=nn.LayerNorm(d_model),
         )
-        self.loc_head = nn.Linear(d_model, self.vocab_size)
+        if decoder == "linear":
+            self.decoder = LinearCellDecoder(d_model, mask_hw)
+        elif decoder == "unet":
+            self.decoder = QueryConditionedUNetDecoder(
+                d_model, input_channels, mask_hw
+            )
+        else:
+            raise ValueError(f"Unknown decoder: {decoder}")
 
-    def forward(self, sequence, attention_allowed, step_query_positions, target_loc_rowmajor=None, loss_mask=None):
+    def forward(
+        self,
+        sequence,
+        attention_allowed,
+        step_query_positions,
+        target_loc_rowmajor=None,
+        loss_mask=None,
+        image_skips=None,
+        image=None,
+    ):
         attention_blocked = ~attention_allowed
         hidden = self.transformer(sequence, mask=attention_blocked)
+        batch_size = sequence.shape[0]
+        num_timesteps = len(step_query_positions)
         query_hidden = hidden[:, step_query_positions, :]
-        next_step_logits = self.loc_head(query_hidden)
+        query_hidden_flat = rearrange(query_hidden, "b t d -> (b t) d")
 
+        if self.requires_spatial_features:
+            timestep_hidden = hidden[:, 2:].reshape(
+                batch_size,
+                num_timesteps,
+                self.num_image_tokens + 4,
+                -1,
+            )
+            image_hidden = rearrange(
+                timestep_hidden[:, :, 2 : 2 + self.num_image_tokens],
+                "b t (h w) d -> (b t) d h w",
+                h=self.image_h,
+                w=self.image_w,
+            )
+            heatmaps_flat = self.decoder(
+                image_hidden, query_hidden_flat, image_skips, image
+            )
+        else:
+            heatmaps_flat = self.decoder(query_hidden_flat)
+
+        next_step_heatmaps = heatmaps_flat.reshape(
+            batch_size, num_timesteps, self.mask_h, self.mask_w
+        )
+        next_step_logits = next_step_heatmaps.flatten(2)
         out = {
             "hidden": hidden,
             "query_hidden": query_hidden,
             "next_step_logits": next_step_logits,
-            "next_step_heatmaps": next_step_logits.reshape(
-                sequence.shape[0], len(step_query_positions), self.mask_h, self.mask_w
-            ),
+            "next_step_heatmaps": next_step_heatmaps,
         }
 
         if target_loc_rowmajor is not None:
             if target_loc_rowmajor.ndim == 1:
-                target_loc_rowmajor = target_loc_rowmajor[None, :].expand(sequence.shape[0], -1)
+                target_loc_rowmajor = target_loc_rowmajor[None, :].expand(
+                    batch_size, -1
+                )
             target_loc_rowmajor = target_loc_rowmajor.to(sequence.device).long()
             out["target_loc_rowmajor"] = target_loc_rowmajor
             out["loss"] = F.cross_entropy(
