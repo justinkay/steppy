@@ -9,31 +9,51 @@ from einops import rearrange
 # ViT-C-18GF from arXiv:2106.14881 / facebookresearch/pycls, adapted from RGB to 64 channels.
 VITC_MODEL = "18GF"
 VITC_HIDDEN_DIM = 768
-VITC_C3_CHANNELS = [64, 128, 128, 256, 256, 512]
-VITC_C3_STRIDES = [2, 2, 1, 2, 1, 2]
-
 
 
 class AlphaEarthViTCStem(nn.Module):
     def __init__(self, in_channels=64, hidden_dim=768):
         super().__init__()
-        layers = []
-        w_in = in_channels
-        for w_out, stride in zip(VITC_C3_CHANNELS, VITC_C3_STRIDES):
-            layers.extend(
-                [
-                    nn.Conv2d(w_in, w_out, kernel_size=3, stride=stride, padding=1, bias=False),
-                    nn.GroupNorm(32, w_out),
-                    nn.ReLU(inplace=True),
-                ]
-            )
-            w_in = w_out
-        layers.append(nn.Conv2d(w_in, hidden_dim, kernel_size=1, stride=1, bias=True))
-        self.stem = nn.Sequential(*layers)
+        self.stage_2x = nn.Sequential(
+            nn.Conv2d(
+                in_channels, 64, kernel_size=3, stride=2, padding=1, bias=False
+            ),
+            nn.GroupNorm(32, 64),
+            nn.ReLU(inplace=True),
+        )
+        self.stage_4x = nn.Sequential(
+            nn.Conv2d(64, 128, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.GroupNorm(32, 128),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(128, 128, kernel_size=3, stride=1, padding=1, bias=False),
+            nn.GroupNorm(32, 128),
+            nn.ReLU(inplace=True),
+        )
+        self.stage_8x = nn.Sequential(
+            nn.Conv2d(128, 256, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.GroupNorm(32, 256),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(256, 256, kernel_size=3, stride=1, padding=1, bias=False),
+            nn.GroupNorm(32, 256),
+            nn.ReLU(inplace=True),
+        )
+        self.stage_16x = nn.Sequential(
+            nn.Conv2d(256, 512, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.GroupNorm(32, 512),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(512, hidden_dim, kernel_size=1, stride=1, bias=True),
+        )
+
+    def forward_with_skips(self, x):
+        skip_2x = self.stage_2x(x)
+        skip_4x = self.stage_4x(skip_2x)
+        skip_8x = self.stage_8x(skip_4x)
+        feature_map = self.stage_16x(skip_8x)
+        image_tokens = rearrange(feature_map, "bt d h w -> bt (h w) d")
+        return image_tokens, feature_map, (skip_2x, skip_4x, skip_8x)
 
     def forward(self, x):
-        feature_map = self.stem(x)
-        image_tokens = rearrange(feature_map, "bt d h w -> bt (h w) d")
+        image_tokens, feature_map, _ = self.forward_with_skips(x)
         return image_tokens, feature_map
 
 

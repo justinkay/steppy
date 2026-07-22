@@ -25,8 +25,8 @@ The user will be able to choose `--decoder linear` or `--decoder unet`. Both cho
 - [x] (2026-07-22 15:28Z) Received user approval for the final contextualized-bottleneck, per-stage FiLM, additive-skip, coordinate-aware design and for placing both decoder implementations in `step_lvm/decoder.py`.
 - [x] (2026-07-22 15:28Z) Refreshed the repository baseline: no tracked source diff remained after Git refreshed its index, validation now uses `forward_batch(..., loss_final_only=True)`, and all five current tests pass.
 - [x] (2026-07-22 18:59Z) Re-checked the implementation baseline at `main` commit `649576516ce74852c7f51b8788cf3e8cf63e172b`: staged and unstaged tracked diffs were empty, 451 pre-existing untracked paths were present, the focused attention test passed 1/1, and full discovery passed 5/5. The exact status fingerprint and commands are recorded below; all pre-existing untracked paths remain out of scope.
-- [ ] Add the minimal linear and query-conditioned spatial decoders in one new production module.
-- [ ] Expose the required ViT-C skip features without changing the ordinary stem output contract.
+- [x] (2026-07-22 19:08Z) Added `LinearCellDecoder`, the fixed-width contextualized query-conditioned U-Net, its five per-resolution FiLM blocks, projected additive skips, and one non-persistent east/north coordinate grid in `step_lvm/decoder.py`; standalone shape and autograd checks reached the query, bottleneck, all three skips, and raw input.
+- [x] (2026-07-22 19:08Z) Reorganized `AlphaEarthViTCStem` by resolution and added `forward_with_skips` while preserving the ordinary two-value `forward` contract and the exact 2,719,680-parameter count; a production-shape probe returned skips at `51 × 51`, `26 × 26`, and `13 × 13`.
 - [ ] Integrate decoder selection into the transformer, model builder, batch forward path, CLI configuration, and new checkpoint format.
 - [ ] Add focused unit tests in a new test file without modifying unrelated existing tests.
 - [ ] Run compilation, focused tests, linear-regression tests, and one-step smoke training.
@@ -62,6 +62,9 @@ The user will be able to choose `--decoder linear` or `--decoder unet`. Both cho
 
 - Observation: Replacing the classifier need not increase parameter count.
   Evidence: The current stem has 2,719,680 parameters and the current linear output head has 7,844,569. The proposed fixed-width decoder is approximately 4.28 million parameters, making the estimated complete U-Net model about 43.6 million parameters versus 47.2 million currently. This does not imply lower runtime: dense high-resolution convolutions are substantially more expensive than the current linear head.
+
+- Observation: The implemented decoder matches the planned parameter estimate and all approved inputs are differentiable in a direct probe.
+  Evidence: `QueryConditionedUNetDecoder(768, 65, (101, 101))` has 4,279,457 parameters. A reduced `17 × 17` squared-logit backward pass produced nonzero gradients for the query, contextualized bottleneck, each of the three encoder skips, and the raw image. The registered coordinate buffer was absent from `state_dict`, and its center, west, and north values were exactly `(0,0)`, `(-1,0)`, and `(0,1)`.
 
 - Observation: Production feasibility must be measured rather than inferred from parameter count.
   Evidence: The proposed decoder’s principal feature maps occupy roughly 630 MiB in bfloat16 at `B=4, T=128`, before residual-block intermediates, gradients, convolution workspaces, and optimizer state. Its estimated decoder work is approximately 500 billion multiply-accumulates per full batch.
@@ -152,6 +155,8 @@ The user will be able to choose `--decoder linear` or `--decoder unet`. Both cho
 ## Outcomes & Retrospective
 
 Implementation started on 2026-07-22 after the required repository, plan, source, Git, and test inspections. No production code had been changed at the implementation baseline. Repository investigation, the multi-layer causal audit, primary-source research, and model-design review are complete. The user approved the resulting contextualized-bottleneck, query-conditioned U-Net/FPN design on 2026-07-22.
+
+Milestones 2 and 3 are complete. The ViT-C stem now exposes the approved refined feature pyramid without changing its normal caller contract, and the new decoder module contains only the two public decoders and two private repeated blocks required by the plan. Standalone compilation, shape, parameter, coordinate, state-dictionary, and gradient checks pass; integration into the transformer remains the next milestone.
 
 The design preserves the temporal model and categorical objective while changing only the route from transformer states and current spatial features to endpoint logits. The modeling choices are now fixed for the first implementation; alternatives listed in the Decision Log are future named ablations rather than stylistic refactors. The largest unresolved risk is runtime and activation memory at `B=4, T=128`. That risk is explicitly gated by full-shape A100 profiling rather than by shrinking the production problem.
 
@@ -587,6 +592,15 @@ The current measured baseline is:
     focused baseline:      Ran 1 test in 0.483s, OK
     full baseline:         Ran 5 tests in 0.644s, OK
 
+    Milestones 2-3 verification:
+    stem skips:            [1,64,51,51], [1,128,26,26], [1,256,13,13]
+    ordinary stem parity:  token and feature outputs exactly equal
+    stem parameters:       2,719,680
+    U-Net output probe:    [2,1,17,17]
+    U-Net input gradients: query, bottleneck, three skips, raw image all nonzero
+    U-Net parameters:      4,279,457
+    attention regression:  Ran 1 test in 0.525s, OK
+
     stem tokens:          [1, 49, 768]
     stem feature map:     [1, 768, 7, 7]
     stem parameters:      2,719,680
@@ -675,3 +689,5 @@ Revision note, 2026-07-21: Initial plan created after confirming that the shared
 Revision note, 2026-07-22: Revised after a complete causal-path audit, primary-source review, and user approval. Corrected the false claim that final image tokens are history-free; retained the contextualized `7 × 7` transformer grid, per-resolution FiLM, additive projected skips, and east/north coordinates; moved both linear and U-Net decoder implementations into `step_lvm/decoder.py`; added U-Net, TransUNet, DPT, FPN, FiLM, guided-diffusion, and CoordConv references; recorded rejected model alternatives; and refreshed the clean five-test and completed-validation baselines. No production code was changed.
 
 Revision note, 2026-07-22 18:59Z: Began implementation by recording the exact pre-edit Git and test baseline required by Milestone 1. The tracked and staged tree was clean at `main` commit `649576516ce74852c7f51b8788cf3e8cf63e172b`; 451 pre-existing untracked paths were fingerprinted and left untouched; the required focused and full test commands passed 1/1 and 5/5 respectively. No production code was changed in this revision.
+
+Revision note, 2026-07-22 19:08Z: Completed and verified Milestones 2 and 3. The ViT-C stem exposes the exact approved skip pyramid while retaining its ordinary return contract and parameter count. The new fixed decoder implements the approved contextualized bottleneck, per-stage FiLM, projected additive skips, aligned east/north coordinates, and categorical heatmap output; direct probes verified shapes, non-persistent coordinate state, exact parameter count, and gradient flow through every input. Transformer/training integration is intentionally left for the next milestone.
