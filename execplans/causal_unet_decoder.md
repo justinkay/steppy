@@ -29,10 +29,10 @@ The user will be able to choose `--decoder linear` or `--decoder unet`. Both cho
 - [x] (2026-07-22 19:08Z) Reorganized `AlphaEarthViTCStem` by resolution and added `forward_with_skips` while preserving the ordinary two-value `forward` contract and the exact 2,719,680-parameter count; a production-shape probe returned skips at `51 × 51`, `26 × 26`, and `13 × 13`.
 - [x] (2026-07-22 19:14Z) Integrated both decoders after the causal transformer, converged them on one all-timestep heatmap/logit/loss path, wired ViT-C spatial inputs only for U-Net, added the exact patch-stem rejection, exposed `--decoder` with U-Net as default, and incremented checkpoints to version 3.
 - [x] (2026-07-22 19:23Z) Added exactly the eight approved `unittest` behaviors in the new `tests/test_unet_decoder.py`; no existing test file was modified. The focused suite passes 8/8, including two-layer causal blocking and prior-target conditioning probes.
-- [ ] Run compilation, focused tests, linear-regression tests, and one-step smoke training (completed: exact compilation passed, focused decoder tests passed 8/8, existing attention regression passed 1/1, and full discovery passed 13/13; remaining: one-step linear/U-Net smoke and U-Net resume).
-- [ ] Run all-timescale smoke tests with the U-Net decoder.
-- [ ] Profile the full production batch and sequence shape on an A100 80 GB before starting a long experiment.
-- [ ] Train linear and U-Net models from scratch in distinct run directories and compare existing temporal and held-out-individual validation NLL.
+- [x] (2026-07-22 19:32Z) Ran exact compilation, focused 8/8 tests, existing 1/1 attention regression, full 13/13 discovery, finite one-step linear and U-Net smokes, and a U-Net checkpoint resume from step 1 through step 2 with decoder selection and checkpoint version 3 preserved.
+- [x] (2026-07-22 19:32Z) Ran fresh one-step U-Net smokes for 1h, 12h, 1d, and 7d at the permitted smoke shape `batch_size=1`, `sequence_len=2`; every run saved a version-3 checkpoint and reported finite loss.
+- [x] (2026-07-22 19:32Z) Profiled both decoders on an A100-SXM4-80GB at the unchanged production shape `B=4,T=128` with bfloat16 forward, backward, and AdamW step after warm-up; both produced all 512 maps with finite loss and gradients and fit in memory.
+- [ ] Train linear and U-Net models from scratch in distinct run directories and compare existing temporal and held-out-individual validation NLL. This remains the explicitly eventual long-running experiment; no long training run was submitted by this implementation task.
 
 ## Surprises & Discoveries
 
@@ -70,10 +70,16 @@ The user will be able to choose `--decoder linear` or `--decoder unet`. Both cho
   Evidence: The proposed decoder’s principal feature maps occupy roughly 630 MiB in bfloat16 at `B=4, T=128`, before residual-block intermediates, gradients, convolution workspaces, and optimizer state. Its estimated decoder work is approximately 500 billion multiply-accumulates per full batch.
 
 - Observation: The current process has no CUDA-visible GPU, while the configured Slurm cluster advertises the exact A100 80 GB hardware required by the production gate.
-  Evidence: On host `beery-l40s-1.csail.mit.edu`, PyTorch 2.10.0+cu128 reported `cuda_available=False` and zero devices, and `nvidia-smi` reported no devices. Slurm reported eight `nvidia_a100-sxm4-80gb` GPUs on each of `beery-a100-1` and `beery-a100-2`; one appeared schedulable on `beery-a100-2` during the 2026-07-22 audit. This inventory is not a profiling pass; an actual scheduled full-shape measurement remains required.
+  Evidence: On host `beery-l40s-1.csail.mit.edu`, PyTorch 2.10.0+cu128 reported `cuda_available=False` and zero devices, and `nvidia-smi` reported no devices. The corrected Slurm job `1144817` then completed with exit `0:0` on `beery-a100-1`, reporting an `NVIDIA A100-SXM4-80GB` with 79.2507 GiB. At `B=4,T=128`, linear peaked at 11.2836 GiB with a 0.2095-second median step, while U-Net peaked at 22.8268 GiB with a 0.5072-second median step. Both had finite loss and gradients and produced all 512 heatmaps.
+
+- Observation: The first A100 submission did not execute the profiler, but the corrected resubmission completed normally.
+  Evidence: Job `1144813` exited at Python parse time because literal diff `+` markers remained in the inline script, so it provided no model evidence. The exact payload was corrected before job `1144817`; that job completed in 80 seconds and produced both warm-up-plus-three-measurement results.
 
 - Observation: The smoke dataset and all four timescale raster indices are readable, but direct training CLI invocations need the movebench2 library directory prepended on this host.
   Evidence: The configured `/archive/vision/beery/movebench/` root, smoke study `Batbayar_26c82518_raw_merged`, taxonomy CSV, and 1h, 12h, 1d, and 7d AlphaEarth index files all exist. Invoking `train.py --help` with only the environment Python failed because system `libstdc++.so.6` lacks `CXXABI_1.3.15`; prepending `/data/vision/beery/scratch/justin/micromamba/envs/movebench2/lib` made the command pass. `launch_slurm.py` already exports this same library path.
+
+- Observation: Every real-data smoke and the version-3 U-Net resume completed on CPU with finite loss.
+  Evidence: Linear 1h loss was 9.195381; U-Net losses were 9.478197 at 1h, 9.767063 at 12h, 9.557610 at 1d, and 9.126407 at 7d. Each fresh run used configuration `batch_size=1`, `sequence_len=2`, saved a version-3 step-1 checkpoint, and preserved `decoder=unet` where selected. Resuming the U-Net 1h checkpoint wrote step 2 successfully. The sampled 7d batch contained one real timestep, consistent with the previously measured sparse 7d sequence occupancy; padded/all-timestep behavior is covered independently by the focused tests.
 
 - Observation: The current test and validation baselines changed after the initial investigation and are now clean.
   Evidence: On 2026-07-22, `python -m unittest discover -s tests -v` ran five tests and all passed. `validate.py` now imports and calls `forward_batch(..., loss_final_only=True)` directly. The implementation must refresh these baselines again rather than relying on the earlier failure count.
@@ -165,15 +171,23 @@ The user will be able to choose `--decoder linear` or `--decoder unet`. Both cho
   Rationale: This is the environment activation already encoded by `launch_slurm.py` and is required for the installed `pyproj`/`libproj` to load the environment's compatible `libstdc++`; it does not change model behavior.
   Date/Author: 2026-07-22, Codex.
 
+- Decision: Use an all-real synthetic production-shape batch for the isolated A100 memory and step-time gate after separately completing real-data smokes.
+  Rationale: Resource feasibility depends on exact tensor and model shapes, not map values. The profiling batch retained all production dimensions—`B=4`, `T=128`, 64 AlphaEarth channels plus validity, `101 × 101`, four transformer layers—and marked all 512 timesteps real. This avoids making data loading part of the GPU timing while the real data path is demonstrated independently at every timescale.
+  Date/Author: 2026-07-22, Codex.
+
+- Decision: Leave the plan's controlled linear-versus-U-Net long training comparison for the eventual experiment rather than submit it as part of implementation verification.
+  Rationale: All implementation acceptance criteria, including the A100 gate that must precede a long run, are demonstrated. The plan explicitly labels full training as the eventual experiment; launching two costly experiments is a separate operational action, not required to prove the implementation works.
+  Date/Author: 2026-07-22, Codex.
+
 ## Outcomes & Retrospective
 
-Implementation started on 2026-07-22 after the required repository, plan, source, Git, and test inspections. No production code had been changed at the implementation baseline. Repository investigation, the multi-layer causal audit, primary-source research, and model-design review are complete. The user approved the resulting contextualized-bottleneck, query-conditioned U-Net/FPN design on 2026-07-22.
+Implementation and every implementation acceptance criterion are complete. Fresh models can select the preserved linear categorical decoder or the approved contextualized query-conditioned U-Net. The U-Net consumes the post-transformer `7 × 7` image grid, all three refined ViT-C skips, the raw 65-channel map, deterministic east/north coordinates, and per-resolution query FiLM, then emits one categorical `101 × 101` map for every timestep. The common loss still supervises every real timestep and excludes padding.
 
-Milestones 2 through 7 are complete. The ViT-C stem exposes the approved refined feature pyramid without changing its normal caller contract, and the new decoder module contains only the two public decoders and two private repeated blocks required by the plan. Both decoder choices run once over all flattened timesteps after the causal transformer and converge on identical `[B,T,H,W]` heatmap, flattened categorical-logit, and masked cross-entropy interfaces. The exact eight-test focused suite and all pre-existing tests pass, directly demonstrating all-timestep output, flattening and categorical loss, gradient flow, coordinates, causal blocking, prior-choice conditioning, linear preservation, unsupported pairing, and version-2 rejection. Smoke, resume, all-timescale, and production A100 profiling gates remain.
+The exact eight-test focused suite passes, the one-test attention regression passes, and full discovery passes all thirteen tests. Linear and U-Net real-data smokes are finite; version-3 U-Net checkpoint resume reaches step 2; and fresh U-Net smokes succeed at 1h, 12h, 1d, and 7d. Version 2 is explicitly rejected and U-Net with the patch stem fails with the prescribed message.
 
-The design preserves the temporal model and categorical objective while changing only the route from transformer states and current spatial features to endpoint logits. The modeling choices are now fixed for the first implementation; alternatives listed in the Decision Log are future named ablations rather than stylistic refactors. The largest unresolved risk is runtime and activation memory at `B=4, T=128`. That risk is explicitly gated by full-shape A100 profiling rather than by shrinking the production problem.
+The production memory risk is resolved for the approved fixed widths. On an A100-SXM4-80GB, the unchanged `B=4,T=128` U-Net run produced all 512 maps with finite forward/backward results, peaked at 22.8268 GiB allocated, and had a 0.5072-second median step after warm-up. Linear peaked at 11.2836 GiB and had a 0.2095-second median step. No production dimension was reduced.
 
-The repository baseline currently has five passing tests, and validation directly uses the common `forward_batch` path with final-only loss selection. These facts must be refreshed immediately before implementation because this is a living worktree.
+The only remaining Progress item is the explicitly eventual controlled accuracy experiment: train both choices from scratch and compare temporal and held-out-individual validation NLL. No acceptance gap or implementation blocker remains.
 
 ## Context and Orientation
 
@@ -633,6 +647,23 @@ The current measured baseline is:
     causal history:        later image grid, query, and logits all changed
     existing tests edited: none
 
+    Milestone 8 smoke and resume verification:
+    linear 1h step 1:      loss 9.195381, checkpoint v3
+    U-Net 1h step 1:      loss 9.478197, checkpoint v3
+    U-Net resume:          loaded step 1 and saved step 2
+    U-Net 12h step 1:     loss 9.767063, checkpoint v3
+    U-Net 1d step 1:      loss 9.557610, checkpoint v3
+    U-Net 7d step 1:      loss 9.126407, checkpoint v3
+
+    A100 profile job:      1144817, COMPLETED, exit 0:0
+    GPU:                   NVIDIA A100-SXM4-80GB, 79.2507 GiB
+    shape:                 B=4, T=128, 512 maps, bfloat16 autocast
+    measured steps:        one warm-up, then three timed fwd/bwd/AdamW steps
+    linear output:         [4,128,101,101], finite loss and gradients
+    linear peak/median:    11.2836 GiB / 0.2095 s
+    U-Net output:          [4,128,101,101], finite loss and gradients
+    U-Net peak/median:     22.8268 GiB / 0.5072 s
+
     stem tokens:          [1, 49, 768]
     stem feature map:     [1, 768, 7, 7]
     stem parameters:      2,719,680
@@ -640,7 +671,7 @@ The current measured baseline is:
     current full model:   approximately 47.17 million parameters
     proposed full model:  approximately 43.60 million parameters
 
-These parameter numbers are design evidence, not a performance claim. Dense convolutional runtime and activation memory must be profiled separately.
+The parameter numbers remain design evidence rather than an accuracy claim. Dense convolutional runtime and activation memory are now measured above at the unchanged production batch and sequence shape.
 
 ## Interfaces and Dependencies
 
@@ -727,3 +758,5 @@ Revision note, 2026-07-22 19:08Z: Completed and verified Milestones 2 and 3. The
 Revision note, 2026-07-22 19:14Z: Completed Milestones 4 through 6. Both decoder branches now share one all-timestep post-transformer heatmap/logit/loss contract; U-Net receives the contextualized image grid, exact flattened ViT-C skips, raw map, and query, while linear receives only the query. Model construction, `forward_batch`, U-Net/patch rejection, checkpoint version 3, default configuration, and CLI selection are wired and verified with reduced finite forwards. Resource auditing also confirmed available smoke data, no CUDA in the current process, advertised A100 80 GB Slurm nodes, and the direct-command library-path requirement. Focused tests and runtime gates remain pending.
 
 Revision note, 2026-07-22 19:23Z: Completed Milestone 7 by adding exactly eight focused tests in one new file without touching any pre-existing test. The focused 8-test suite, existing 1-test attention regression, exact compile command, and full 13-test discovery all pass. The tests directly cover the production pyramid, all-timestep `B=2,T=3` U-Net contract, every spatial and FiLM gradient path, coordinate orientation, masked categorical loss, both causal directions, the linear branch, unsupported U-Net/patch construction, and version-2 checkpoint rejection. Runtime gates remain pending.
+
+Revision note, 2026-07-22 19:32Z: Completed Milestone 8 and all implementation acceptance gates. Linear and U-Net real-data smokes produced finite losses and version-3 checkpoints; U-Net resumed from step 1 through step 2; fresh U-Net smokes succeeded at all four timescales. Corrected Slurm job `1144817` completed on an A100-SXM4-80GB at the unchanged `B=4,T=128` shape with all 512 timesteps real: linear used 11.2836 GiB and 0.2095-second median steps, while U-Net used 22.8268 GiB and 0.5072-second median steps, with finite loss and gradients for both. The first job `1144813` failed at script parse time and supplied no evidence. The only unfinished Progress item is the explicitly eventual controlled long-training comparison; no implementation acceptance criterion remains pending.
