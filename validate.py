@@ -15,13 +15,16 @@ from step_lvm.data import (
 from step_lvm.taxonomy import TaxonomyVocabulary
 from step_lvm.training import (
     build_model_parts,
-    evaluate,
+    forward_batch,
     load_checkpoint,
     replace_hardlink,
     restore_checkpoint,
     write_json,
 )
-from step_lvm.wandb_logging import log_validation_result
+from step_lvm.wandb_logging import (
+    collect_validation_previews,
+    log_validation_result,
+)
 
 
 def parse_args():
@@ -64,6 +67,7 @@ def main():
     parts = None
     losses = {}
     num_examples = {}
+    previews = {}
 
     for split in args.validation_splits:
         context_splits = [args.train_split, split]
@@ -72,6 +76,7 @@ def main():
             parts = build_model_parts(dataset, taxonomy, args, device)
             restore_checkpoint(checkpoint, parts)
             del checkpoint
+            parts.eval()
         if args.val_examples:
             generator = torch.Generator().manual_seed(0)
             count = min(args.val_examples, len(dataset))
@@ -89,7 +94,21 @@ def main():
             loader_kwargs["prefetch_factor"] = args.prefetch_factor
             loader_kwargs["persistent_workers"] = False
         loader = DataLoader(dataset, **loader_kwargs)
-        losses[split] = evaluate(parts, loader, device, use_amp=True)
+        total_loss = 0.0
+        total_examples = 0
+        split_previews = []
+        with torch.no_grad():
+            for batch in loader:
+                n = int(batch["x"].shape[0])
+                out = forward_batch(
+                    parts, batch, device, use_amp=True, loss_final_only=True
+                )
+                total_loss += float(out["loss"].detach().cpu()) * n
+                total_examples += n
+                if config.get("wandb_project"):
+                    collect_validation_previews(split_previews, batch, out)
+        losses[split] = total_loss / max(total_examples, 1)
+        previews[split] = split_previews
         del loader, dataset
 
     result = {
@@ -100,7 +119,9 @@ def main():
     }
     write_json(validation_dir / f"step_{step}.json", result)
     update_best(validation_dir, checkpoints_dir)
-    log_validation_result(config, result, validation_dir / "wandb.lock")
+    log_validation_result(
+        config, result, validation_dir / "wandb.lock", previews
+    )
     print(result)
 
 

@@ -135,19 +135,6 @@ def forward_batch(
         )
 
 
-def evaluate(parts, loader, device, *, use_amp=False):
-    parts.eval()
-    total_loss = 0.0
-    total_examples = 0
-    with torch.no_grad():
-        for batch in loader:
-            n = int(batch["x"].shape[0])
-            out = forward_batch(parts, batch, device, use_amp=use_amp, loss_final_only=True)
-            total_loss += float(out["loss"].detach().cpu()) * n
-            total_examples += n
-    return total_loss / max(total_examples, 1)
-
-
 @contextmanager
 def atomic_file(path, **kwargs):
     path = Path(path)
