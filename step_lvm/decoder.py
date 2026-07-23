@@ -1,3 +1,5 @@
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -12,6 +14,136 @@ class LinearCellDecoder(nn.Module):
     def forward(self, query_hidden):
         logits = self.classifier(query_hidden)
         return logits.reshape(query_hidden.shape[0], 1, *self.output_hw)
+
+
+class MovementKernelDecoder(nn.Module):
+    def __init__(self, d_model, output_hw, num_filters=4):
+        super().__init__()
+        self.output_hw = tuple(output_hw)
+        self.num_filters = int(num_filters)
+        self.parameter_head = nn.Linear(d_model, 5 * self.num_filters)
+
+        height, width = self.output_hw
+        north = (height - 1) / 2 - torch.arange(height, dtype=torch.float32)
+        east = torch.arange(width, dtype=torch.float32) - (width - 1) / 2
+        north, east = torch.meshgrid(north, east, indexing="ij")
+        east_offsets = torch.tensor([-0.25, -0.25, 0.25, 0.25])
+        north_offsets = torch.tensor([-0.25, 0.25, -0.25, 0.25])
+        subcell_east = east[None] + east_offsets[:, None, None]
+        subcell_north = north[None] + north_offsets[:, None, None]
+        self.register_buffer(
+            "subcell_radius",
+            torch.sqrt(subcell_east.square() + subcell_north.square()),
+            persistent=False,
+        )
+        self.register_buffer(
+            "subcell_bearing",
+            torch.atan2(subcell_east, subcell_north),
+            persistent=False,
+        )
+
+        if self.num_filters == 1:
+            mean_lengths = torch.ones(1)
+        else:
+            max_mean = (min(height, width) - 1) / 4
+            mean_lengths = torch.logspace(
+                0,
+                math.log10(max_mean),
+                self.num_filters,
+            )
+        bias = torch.stack(
+            [
+                torch.zeros(self.num_filters),
+                torch.log(torch.expm1(mean_lengths - 1e-4)),
+                torch.full(
+                    (self.num_filters,),
+                    math.log(math.expm1(2.0 - 1e-4)),
+                ),
+                torch.zeros(self.num_filters),
+                torch.full(
+                    (self.num_filters,),
+                    math.log(math.expm1(1.0)),
+                ),
+            ],
+            dim=1,
+        )
+        nn.init.normal_(self.parameter_head.weight, std=0.01)
+        with torch.no_grad():
+            self.parameter_head.bias.copy_(bias.flatten())
+
+    def _transform_parameters(self, query_hidden):
+        raw = self.parameter_head(query_hidden.float()).reshape(
+            -1,
+            self.num_filters,
+            5,
+        )
+        return (
+            F.log_softmax(raw[..., 0], dim=-1),
+            F.softplus(raw[..., 1]) + 1e-4,
+            F.softplus(raw[..., 2]) + 1e-4,
+            raw[..., 3],
+            F.softplus(raw[..., 4]),
+        )
+
+    def forward(self, query_hidden, movement_features):
+        with torch.autocast(
+            device_type=query_hidden.device.type,
+            enabled=False,
+        ):
+            (
+                log_mixture,
+                gamma_mean,
+                gamma_shape,
+                mean_turn,
+                concentration,
+            ) = self._transform_parameters(query_hidden.float())
+            start_bearing = torch.atan2(
+                movement_features[..., 0].float(),
+                movement_features[..., 1].float(),
+            )
+
+            radius = self.subcell_radius[None, None]
+            bearing = self.subcell_bearing[None, None]
+            scale = gamma_mean / gamma_shape
+            shape = gamma_shape[..., None, None, None]
+            scale = scale[..., None, None, None]
+            log_radius = radius.log()
+            log_gamma = (
+                (shape - 1) * log_radius
+                - radius / scale
+                - torch.lgamma(shape)
+                - shape * scale.log()
+            )
+
+            turn = (
+                bearing
+                - start_bearing[:, None, None, None, None]
+                - mean_turn[..., None, None, None]
+            )
+            concentration = concentration[..., None, None, None]
+            log_i0 = (
+                torch.special.i0e(concentration).log()
+                + concentration.abs()
+            )
+            log_von_mises = (
+                concentration * turn.cos()
+                - math.log(2 * math.pi)
+                - log_i0
+            )
+            log_density = log_gamma + log_von_mises - log_radius
+            log_subcells = torch.logsumexp(
+                log_mixture[..., None, None, None] + log_density,
+                dim=1,
+            )
+            log_cells = (
+                torch.logsumexp(log_subcells, dim=1)
+                - math.log(4)
+            )
+            log_cells = log_cells - torch.logsumexp(
+                log_cells.flatten(1),
+                dim=1,
+            )[:, None, None]
+            return log_cells[:, None]
 
 
 class _ConditionedResidualBlock(nn.Module):

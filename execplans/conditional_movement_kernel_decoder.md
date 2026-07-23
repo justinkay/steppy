@@ -27,7 +27,7 @@ Both commands will produce the existing categorical output shapes `[B, T, 10,201
 - [x] (2026-07-22 21:07Z) Resolved scope with the user: condition all kernel parameters, remove the proposed habitat-summary encoder, retain matched transformer capacity, and design only trajectory and spatial encoder modes.
 - [x] (2026-07-23 00:37Z) Reconfirmed the exact pre-edit baseline: branch `main`, commit `096e1fbaf0ad23cfea241a4d3f196f966c61b39e`, no tracked or staged changes, the relevant pre-existing untracked plan/test paths listed in `Artifacts and Notes`, and 13 tests passing in 1.691 seconds.
 - [x] (2026-07-23 00:44Z) Added the independent MoveBench/SciPy one-component cell-probability oracle test; before production implementation it fails for the intended reason, because `MovementKernelDecoder` does not yet exist.
-- [ ] Implement and numerically validate the standalone conditional Gamma-von Mises movement decoder.
+- [x] (2026-07-23 01:03Z) Implemented the standalone float32 conditional Gamma-von Mises movement decoder with non-persistent 2 by 2 quadrature geometry; all four focused mathematical, orientation, normalization, permutation, and gradient tests pass.
 - [x] (2026-07-23 00:52Z) Moved the existing image stems, taxon/token embedding, and mask construction into `step_lvm/encoder.py`; added concrete spatial and zero-image trajectory encoders; preserved spatial linear and U-Net behavior in 11 focused regressions and direct finite forward probes.
 - [x] (2026-07-23 00:57Z) Added shared AEQD target geometry, target-only trajectory items, conditional collation, encoder-specific cache version 9, and trajectory-safe validation; proved exact target parity and zero raster loads in focused tests.
 - [ ] Integrate encoder and decoder selection, checkpoint version 4, CLI configuration, validation, and logging.
@@ -54,7 +54,7 @@ Both commands will produce the existing categorical output shapes `[B, T, 10,201
   Evidence: The query attends to row/column-positioned current image tokens and past history. It can therefore change mixture weights, length modes, and preferred turning directions based on the map as a whole. A small set of smooth kernels still cannot reproduce arbitrary patch boundaries or multiple irregular habitat regions as faithfully as the U-Net.
 
 - Observation: The installed MoveBench source provides a valuable independent numerical oracle but is not suitable as the trainable implementation.
-  Evidence: `movebench.bench.executors.ssf_grid._parametric_raw_cell_mass` uses NumPy and SciPy, two-dimensional subcell quadrature, the polar-to-Cartesian Jacobian, and grid mass accounting. The production decoder must use differentiable PyTorch, but a fixed-parameter test can compare its probabilities to this implementation.
+  Evidence: `movebench.bench.executors.ssf_grid._parametric_raw_cell_mass` uses NumPy and SciPy, two-dimensional subcell quadrature, the polar-to-Cartesian Jacobian, and grid mass accounting. The differentiable PyTorch decoder now agrees with its normalized fixed-parameter probabilities to maximum absolute error `5.96046448e-08` and maximum relative error `1.06854554e-06`.
 
 - Observation: Existing checkpoints do not provide a useful compatibility constraint for this reorganization.
   Evidence: The representative `runs/slurm/steppy2_12h/checkpoints/last.pt` is checkpoint version 2, while the current loader already accepts only version 3. The new unified encoder module will change state-dictionary namespaces again, so this plan uses version 4 without a migration shim.
@@ -116,6 +116,10 @@ Both commands will produce the existing categorical output shapes `[B, T, 10,201
   Rationale: Saving the new `encoder` namespace under version 3 would mislabel an incompatible checkpoint, while retaining the old model-key tuple would break every checkpoint save between milestones. Moving the already-approved version bump with the namespace change keeps every committed production state internally coherent.
   Date/Author: 2026-07-23, Codex.
 
+- Decision: Tighten the numerical oracle comparison to `rtol=2e-6` and `atol=1e-8`.
+  Rationale: The initial prescribed `rtol=1e-4`, `atol=1e-7` comparison passed with `5.96e-08` maximum absolute and `1.07e-06` maximum relative error. The tighter values retain a small float32-versus-float64 margin while making the regression more sensitive, as required by the plan.
+  Date/Author: 2026-07-23, Codex.
+
 - Decision: Preserve `spatial` plus `unet` as the fresh-run default and require explicit flags for new experiments.
   Rationale: The new implementation should not silently change the current production default. Add `ENCODER = "spatial"` and `NUM_FILTERS = 4`, leaving `DECODER = "unet"` unchanged.
   Date/Author: 2026-07-22, Codex.
@@ -134,7 +138,7 @@ Both commands will produce the existing categorical output shapes `[B, T, 10,201
 
 ## Outcomes & Retrospective
 
-Milestones 1 through 3 are complete. The independent numerical oracle is in place, encoder responsibilities now live in `step_lvm/encoder.py`, and trajectory datasets omit environmental tensors and raster reads while preserving spatial dataset membership and targets. The existing spatial sequence, attention, linear decoder, and U-Net behavior remain green.
+Milestones 1 through 4 are complete. The conditional movement decoder is implemented and independently validated, encoder responsibilities live in `step_lvm/encoder.py`, and trajectory datasets omit environmental tensors and raster reads while preserving spatial dataset membership and targets. The existing spatial sequence, attention, linear decoder, and U-Net behavior remain green.
 
 Immediately before implementation, the approved baseline was independently reconfirmed against the unchanged commit and complete current test suite. No production source had been edited at that point; only this living-plan baseline record was added.
 
@@ -143,6 +147,8 @@ Milestone 1 established the independent numerical oracle in `tests/test_movement
 Milestone 2 preserved the controlled comparison: both encoders use the same sequence builder and transformer width, while trajectory mode has no image tokens and uses ordinary dense masked attention. Existing spatial regression tests all pass, and direct wrapper-level probes produced finite linear and U-Net losses.
 
 Milestone 3 moved target computation behind shared AEQD geometry and made raster materialization conditional on encoder mode. High-latitude and antimeridian fixtures produce the same row-major target through both paths, a complete trajectory item performs no raster call, and the broader 14-test non-movement suite remains green.
+
+Milestone 4 produced a 15,380-parameter production movement head whose normalized PyTorch cell probabilities match the independent SciPy quadrature, rotate north/east with the supplied bearing, keep the center finite and positive, remain invariant to component permutation, and propagate finite nonzero gradients through every predicted parameter group.
 
 At completion, this section must report at least: the final test count; real-data smoke results for every timescale and encoder; exact A100 memory and timing for `B=4, T=128`; checkpoint save/resume evidence; whether the numerical oracle agreed within tolerance; and any observed center-cell, component-collapse, or mixed-precision issue. It must distinguish implementation verification from the later long-training scientific comparison.
 
@@ -497,6 +503,21 @@ Milestone 3's target-only data evidence was:
     trajectory LayerIO.load_layer calls: 0
     broader non-movement regressions: 14 tests passed in 1.613s
 
+Milestone 4's standalone decoder evidence was:
+
+    env LD_LIBRARY_PATH=/data/vision/beery/scratch/justin/micromamba/envs/movebench2/lib PYTHONDONTWRITEBYTECODE=1 /data/vision/beery/scratch/justin/micromamba/envs/movebench2/bin/python -m unittest tests.test_movement_decoder -v
+
+    Ran 4 tests in 0.049s
+    OK
+    maximum absolute SciPy oracle error: 5.96046448e-08
+    maximum relative SciPy oracle error: 1.06854554e-06
+    committed oracle tolerances: rtol=2e-6, atol=1e-8
+    MovementKernelDecoder(768, (101, 101), 4) parameters: 15,380
+    persistent state keys: parameter_head.weight, parameter_head.bias
+    output under bfloat16 autocast: float32, finite, normalized
+    component permutation and all five parameter-group gradient checks: passed
+    complete discovery after Milestone 4: 18 tests passed in 1.634s
+
 The current production geometry and empirical target summary are:
 
     output grid: 101 x 101
@@ -611,3 +632,5 @@ Revision note, 2026-07-23 Milestone 1: Added the fixed-parameter MoveBench/SciPy
 Revision note, 2026-07-23 Milestone 2: Moved encoder construction to `step_lvm/encoder.py`, introduced the zero-image trajectory path and ordinary transformer layer for that path, updated the spatial wrapper and imports, moved checkpoint namespace/version together, and recorded passing spatial regressions and direct forward evidence.
 
 Revision note, 2026-07-23 Milestone 3: Factored one AEQD geometry path for spatial and target-only chips, made environment loading and collation conditional, versioned and keyed dataset caches by encoder, made validation scalar-only when rasters are absent, and recorded exact target parity plus zero-raster-read evidence.
+
+Revision note, 2026-07-23 Milestone 4: Implemented the single-head conditional Gamma-von Mises mixture with four-point cell quadrature, the polar Jacobian, stable float32 log densities, non-persistent geometry, prescribed initialization, and normalized grid output; tightened and passed the independent oracle plus orientation, center, permutation, and gradient tests.

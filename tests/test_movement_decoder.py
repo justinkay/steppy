@@ -13,6 +13,23 @@ def inverse_softplus(value):
     return math.log(math.expm1(value))
 
 
+def set_parameters(decoder, components):
+    bias = []
+    for logit, mean, shape, mean_turn, concentration in components:
+        bias.extend(
+            [
+                logit,
+                inverse_softplus(mean - 1e-4),
+                inverse_softplus(shape - 1e-4),
+                mean_turn,
+                inverse_softplus(concentration),
+            ]
+        )
+    with torch.no_grad():
+        decoder.parameter_head.weight.zero_()
+        decoder.parameter_head.bias.copy_(torch.tensor(bias))
+
+
 class MovementKernelDecoderTest(unittest.TestCase):
     def test_matches_movebench_scipy_cell_probabilities(self):
         output_hw = (9, 9)
@@ -24,19 +41,26 @@ class MovementKernelDecoderTest(unittest.TestCase):
         concentration = 1.7
 
         decoder = MovementKernelDecoder(d_model, output_hw, num_filters=1).eval()
-        with torch.no_grad():
-            decoder.parameter_head.weight.zero_()
-            decoder.parameter_head.bias.copy_(
-                torch.tensor(
-                    [
-                        0.0,
-                        inverse_softplus(gamma_mean - 1e-4),
-                        inverse_softplus(gamma_shape - 1e-4),
-                        mean_turn,
-                        inverse_softplus(concentration),
-                    ]
+        set_parameters(
+            decoder,
+            [
+                (
+                    0.0,
+                    gamma_mean,
+                    gamma_shape,
+                    mean_turn,
+                    concentration,
                 )
+            ],
+        )
+        with torch.no_grad():
+            _, mean, shape, turn, kappa = decoder._transform_parameters(
+                torch.zeros(1, d_model)
             )
+        torch.testing.assert_close(mean[0, 0], torch.tensor(gamma_mean))
+        torch.testing.assert_close(shape[0, 0], torch.tensor(gamma_shape))
+        torch.testing.assert_close(turn[0, 0], torch.tensor(mean_turn))
+        torch.testing.assert_close(kappa[0, 0], torch.tensor(concentration))
 
         movement_features = torch.tensor(
             [[math.sin(start_bearing), math.cos(start_bearing), 0.0, 0.0]]
@@ -54,7 +78,99 @@ class MovementKernelDecoderTest(unittest.TestCase):
             },
         )
         expected = torch.from_numpy(reference[0] / reference[0].sum()).float()
-        torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-7)
+        torch.testing.assert_close(actual, expected, rtol=2e-6, atol=1e-8)
+
+    def test_orientation_center_and_normalization(self):
+        decoder = MovementKernelDecoder(2, (21, 21), num_filters=1).eval()
+        set_parameters(decoder, [(0.0, 5.0, 6.0, 0.0, 15.0)])
+        query = torch.zeros(1, 2)
+
+        def probabilities(start_bearing):
+            movement = torch.tensor(
+                [
+                    [
+                        math.sin(start_bearing),
+                        math.cos(start_bearing),
+                        0.0,
+                        0.0,
+                    ]
+                ]
+            )
+            with torch.no_grad(), torch.autocast(
+                "cpu",
+                dtype=torch.bfloat16,
+            ):
+                log_probs = decoder(query, movement)
+            self.assertEqual(log_probs.dtype, torch.float32)
+            self.assertTrue(torch.isfinite(log_probs).all())
+            return log_probs.exp()[0, 0]
+
+        north = probabilities(0.0)
+        east = probabilities(math.pi / 2)
+        north_peak = divmod(int(north.argmax()), north.shape[1])
+        east_peak = divmod(int(east.argmax()), east.shape[1])
+
+        self.assertLess(north_peak[0], 10)
+        self.assertLessEqual(abs(north_peak[1] - 10), 1)
+        self.assertGreater(east_peak[1], 10)
+        self.assertLessEqual(abs(east_peak[0] - 10), 1)
+        self.assertGreater(float(north[10, 10]), 0)
+        torch.testing.assert_close(north.sum(), torch.tensor(1.0))
+        torch.testing.assert_close(east.sum(), torch.tensor(1.0))
+
+    def test_component_permutation_is_invariant(self):
+        torch.manual_seed(0)
+        decoder = MovementKernelDecoder(4, (9, 9), num_filters=3).eval()
+        query = torch.randn(2, 4)
+        movement = torch.tensor(
+            [
+                [0.0, 1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+            ]
+        )
+        with torch.no_grad():
+            expected = decoder(query, movement)
+            permutation = torch.tensor([2, 0, 1])
+            decoder.parameter_head.weight.copy_(
+                decoder.parameter_head.weight.reshape(3, 5, 4)[
+                    permutation
+                ].reshape(15, 4)
+            )
+            decoder.parameter_head.bias.copy_(
+                decoder.parameter_head.bias.reshape(3, 5)[
+                    permutation
+                ].reshape(15)
+            )
+            actual = decoder(query, movement)
+
+        torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-7)
+
+    def test_gradients_reach_every_parameter_group(self):
+        torch.manual_seed(0)
+        decoder = MovementKernelDecoder(4, (9, 9), num_filters=2)
+        query = torch.randn(1, 4, requires_grad=True)
+        movement = torch.tensor(
+            [[math.sin(0.2), math.cos(0.2), 0.0, 0.0]]
+        )
+
+        loss = -decoder(query, movement)[0, 0, 2, 7]
+        loss.backward()
+
+        self.assertTrue(torch.isfinite(query.grad).all())
+        self.assertGreater(float(query.grad.abs().sum()), 0)
+        weight_grad = decoder.parameter_head.weight.grad.reshape(2, 5, 4)
+        bias_grad = decoder.parameter_head.bias.grad.reshape(2, 5)
+        self.assertTrue(torch.isfinite(weight_grad).all())
+        self.assertTrue(torch.isfinite(bias_grad).all())
+        for parameter_index in range(5):
+            self.assertGreater(
+                float(weight_grad[:, parameter_index].abs().sum()),
+                0,
+            )
+            self.assertGreater(
+                float(bias_grad[:, parameter_index].abs().sum()),
+                0,
+            )
 
 
 if __name__ == "__main__":
