@@ -26,6 +26,7 @@ ENCODER = "spatial"
 IMAGE_STEM = "vitc"
 VIT_PATCH_SIZE = 16
 DECODER = "unet"
+NUM_FILTERS = 4
 N_LAYERS = 4
 N_HEADS = 12
 MLP_RATIO = 4

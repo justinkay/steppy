@@ -3,7 +3,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
 
-from step_lvm.decoder import LinearCellDecoder, QueryConditionedUNetDecoder
+from step_lvm.decoder import (
+    LinearCellDecoder,
+    MovementKernelDecoder,
+    QueryConditionedUNetDecoder,
+)
 
 
 class QuerySplitTransformerEncoderLayer(nn.TransformerEncoderLayer):
@@ -87,8 +91,11 @@ class StepLVMAutoregressiveTransformer(nn.Module):
         decoder,
         input_channels,
         dropout=0.1,
+        num_filters=4,
     ):
         super().__init__()
+        if num_filters < 1:
+            raise ValueError("num_filters must be positive")
         mask_h, mask_w = mask_hw
         self.mask_h = mask_h
         self.mask_w = mask_w
@@ -96,6 +103,7 @@ class StepLVMAutoregressiveTransformer(nn.Module):
         self.image_h, self.image_w = image_grid_hw
         self.num_image_tokens = self.image_h * self.image_w
         self.requires_spatial_features = decoder == "unet"
+        self.requires_movement_features = decoder == "movement"
 
         if self.num_image_tokens:
             encoder_layer = QuerySplitTransformerEncoderLayer(
@@ -125,6 +133,12 @@ class StepLVMAutoregressiveTransformer(nn.Module):
         )
         if decoder == "linear":
             self.decoder = LinearCellDecoder(d_model, mask_hw)
+        elif decoder == "movement":
+            self.decoder = MovementKernelDecoder(
+                d_model,
+                mask_hw,
+                num_filters=num_filters,
+            )
         elif decoder == "unet":
             self.decoder = QueryConditionedUNetDecoder(
                 d_model, input_channels, mask_hw
@@ -141,6 +155,7 @@ class StepLVMAutoregressiveTransformer(nn.Module):
         loss_mask=None,
         image_skips=None,
         image=None,
+        movement_features=None,
     ):
         attention_blocked = ~attention_allowed
         hidden = self.transformer(sequence, mask=attention_blocked)
@@ -164,6 +179,11 @@ class StepLVMAutoregressiveTransformer(nn.Module):
             )
             heatmaps_flat = self.decoder(
                 image_hidden, query_hidden_flat, image_skips, image
+            )
+        elif self.requires_movement_features:
+            heatmaps_flat = self.decoder(
+                query_hidden_flat,
+                rearrange(movement_features, "b t d -> (b t) d"),
             )
         else:
             heatmaps_flat = self.decoder(query_hidden_flat)

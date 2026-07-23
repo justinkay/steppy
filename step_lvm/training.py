@@ -107,6 +107,7 @@ def build_model_parts(dataset, taxonomy, args, device):
                 decoder=args.decoder,
                 input_channels=channels,
                 dropout=args.dropout,
+                num_filters=args.num_filters,
             ).to(device),
         }
     )
@@ -154,18 +155,22 @@ def forward_batch(
             parts["encoder"].num_image_tokens,
             device,
         )
-        spatial_inputs = {
+        decoder_inputs = {
             key: encoder_out[key]
             for key in ("image_skips", "image")
             if key in encoder_out
         }
+        if parts["step_lvm_model"].requires_movement_features:
+            decoder_inputs["movement_features"] = batch[
+                "movement_features"
+            ]
         return parts["step_lvm_model"](
             sequence=encoder_out["sequence"],
             attention_allowed=attention_allowed,
             step_query_positions=encoder_out["step_query_positions"],
             target_loc_rowmajor=batch["target_loc_rowmajor"].long(),
             loss_mask=loss_mask,
-            **spatial_inputs,
+            **decoder_inputs,
         )
 
 

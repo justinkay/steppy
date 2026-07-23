@@ -30,8 +30,8 @@ Both commands will produce the existing categorical output shapes `[B, T, 10,201
 - [x] (2026-07-23 01:03Z) Implemented the standalone float32 conditional Gamma-von Mises movement decoder with non-persistent 2 by 2 quadrature geometry; all four focused mathematical, orientation, normalization, permutation, and gradient tests pass.
 - [x] (2026-07-23 00:52Z) Moved the existing image stems, taxon/token embedding, and mask construction into `step_lvm/encoder.py`; added concrete spatial and zero-image trajectory encoders; preserved spatial linear and U-Net behavior in 11 focused regressions and direct finite forward probes.
 - [x] (2026-07-23 00:57Z) Added shared AEQD target geometry, target-only trajectory items, conditional collation, encoder-specific cache version 9, and trajectory-safe validation; proved exact target parity and zero raster loads in focused tests.
-- [ ] Integrate encoder and decoder selection, checkpoint version 4, CLI configuration, validation, and logging.
-- [ ] Add the focused mathematical, causal, data, compatibility, and regression tests described below; run the complete suite.
+- [x] (2026-07-23 01:14Z) Integrated movement decoding with both encoders, raw bearing features, positive filter-count validation, the final CLI/default surface, and version-4 model/optimizer restore for trajectory and spatial movement.
+- [x] (2026-07-23 01:14Z) Added all ten planned focused test methods, bringing discovery from the 13-test baseline to 23 tests; the complete suite passes.
 - [ ] Run real-data smoke tests for both encoders at all supported timescales and verify finite loss, checkpoint save, resume, and validation behavior.
 - [ ] Measure exact production-shape `B=4, T=128` forward/backward memory and time on an A100 for both movement-decoder encoder modes.
 - [ ] Record final evidence, decisions, surprises, and retrospective in this living plan.
@@ -138,7 +138,7 @@ Both commands will produce the existing categorical output shapes `[B, T, 10,201
 
 ## Outcomes & Retrospective
 
-Milestones 1 through 4 are complete. The conditional movement decoder is implemented and independently validated, encoder responsibilities live in `step_lvm/encoder.py`, and trajectory datasets omit environmental tensors and raster reads while preserving spatial dataset membership and targets. The existing spatial sequence, attention, linear decoder, and U-Net behavior remain green.
+Milestones 1 through 5 are complete. The conditional movement decoder is independently validated and integrated with both encoders, trajectory datasets omit environmental tensors and raster reads while preserving spatial dataset membership and targets, the final CLI and checkpoint contracts are active, and all 23 tests pass. The existing spatial sequence, attention, linear decoder, and U-Net behavior remain green.
 
 Immediately before implementation, the approved baseline was independently reconfirmed against the unchanged commit and complete current test suite. No production source had been edited at that point; only this living-plan baseline record was added.
 
@@ -149,6 +149,8 @@ Milestone 2 preserved the controlled comparison: both encoders use the same sequ
 Milestone 3 moved target computation behind shared AEQD geometry and made raster materialization conditional on encoder mode. High-latitude and antimeridian fixtures produce the same row-major target through both paths, a complete trajectory item performs no raster call, and the broader 14-test non-movement suite remains green.
 
 Milestone 4 produced a 15,380-parameter production movement head whose normalized PyTorch cell probabilities match the independent SciPy quadrature, rotate north/east with the supplied bearing, keep the center finite and positive, remain invariant to component permutation, and propagate finite nonzero gradients through every predicted parameter group.
+
+Milestone 5 connected raw start-bearing features to every causal query in the same flattened timestep order, demonstrated the complete compatibility matrix, preserved trajectory and spatial causality, and round-tripped version-4 encoder/model plus AdamW state for both movement configurations. The CLI exposes exactly the approved encoder, decoder, and filter-count choices.
 
 At completion, this section must report at least: the final test count; real-data smoke results for every timescale and encoder; exact A100 memory and timing for `B=4, T=128`; checkpoint save/resume evidence; whether the numerical oracle agreed within tolerance; and any observed center-cell, component-collapse, or mixed-precision issue. It must distinguish implementation verification from the later long-training scientific comparison.
 
@@ -518,6 +520,22 @@ Milestone 4's standalone decoder evidence was:
     component permutation and all five parameter-group gradient checks: passed
     complete discovery after Milestone 4: 18 tests passed in 1.634s
 
+Milestone 5's integration and checkpoint evidence was:
+
+    env LD_LIBRARY_PATH=/data/vision/beery/scratch/justin/micromamba/envs/movebench2/lib PYTHONDONTWRITEBYTECODE=1 /data/vision/beery/scratch/justin/micromamba/envs/movebench2/bin/python -m unittest tests.test_encoders -v
+
+    Ran 5 tests in 1.940s
+    OK
+    supported: trajectory linear/movement; spatial linear/movement/unet; spatial vit_patch movement
+    rejected: trajectory unet; spatial vit_patch unet; num_filters=0
+    version-4 trajectory/spatial movement model and AdamW restore: passed
+
+    env LD_LIBRARY_PATH=/data/vision/beery/scratch/justin/micromamba/envs/movebench2/lib PYTHONDONTWRITEBYTECODE=1 /data/vision/beery/scratch/justin/micromamba/envs/movebench2/bin/python -m unittest discover -s tests -v
+
+    Ran 23 tests in 2.313s
+    OK
+    train.py --help: --encoder {trajectory,spatial}, --decoder {linear,unet,movement}, --num-filters
+
 The current production geometry and empirical target summary are:
 
     output grid: 101 x 101
@@ -634,3 +652,5 @@ Revision note, 2026-07-23 Milestone 2: Moved encoder construction to `step_lvm/e
 Revision note, 2026-07-23 Milestone 3: Factored one AEQD geometry path for spatial and target-only chips, made environment loading and collation conditional, versioned and keyed dataset caches by encoder, made validation scalar-only when rasters are absent, and recorded exact target parity plus zero-raster-read evidence.
 
 Revision note, 2026-07-23 Milestone 4: Implemented the single-head conditional Gamma-von Mises mixture with four-point cell quadrature, the polar Jacobian, stable float32 log densities, non-persistent geometry, prescribed initialization, and normalized grid output; tightened and passed the independent oracle plus orientation, center, permutation, and gradient tests.
+
+Revision note, 2026-07-23 Milestone 5: Integrated the movement head with both concrete encoders and raw bearing features, completed the CLI/default and positive-filter validation surfaces, verified all supported and rejected combinations, added exact trajectory causality tests, and demonstrated optimizer-inclusive version-4 save/restore for both movement encoders with a 23-test green suite.

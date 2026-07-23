@@ -80,9 +80,10 @@ def parse_args():
     )
     parser.add_argument(
         "--decoder",
-        choices=("linear", "unet"),
+        choices=("linear", "unet", "movement"),
         default=defaults.DECODER,
     )
+    parser.add_argument("--num-filters", type=int, default=defaults.NUM_FILTERS)
     parser.add_argument("--vit-patch-size", type=int, default=defaults.VIT_PATCH_SIZE)
     parser.add_argument("--n-layers", type=int, default=defaults.N_LAYERS)
     parser.add_argument("--n-heads", type=int, default=defaults.N_HEADS)
