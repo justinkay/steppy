@@ -7,21 +7,22 @@ from functools import lru_cache
 from pathlib import Path
 
 import torch
-from einops import rearrange
 from torch.utils.data import Sampler
 
-from step_lvm.model import (
+from step_lvm.encoder import (
     AlphaEarthViTCStem,
     AlphaEarthViTPatchStem,
-    StepLVMAutoregressiveTransformer,
+    SpatialEncoder,
     StepLVMSpacetimeEmbedding,
+    TrajectoryEncoder,
     VITC_HIDDEN_DIM,
     make_step_lvm_attention_mask,
 )
+from step_lvm.model import StepLVMAutoregressiveTransformer
 
 
-MODEL_KEYS = ("image_stem", "seq_embedder", "step_lvm_model")
-CHECKPOINT_VERSION = 3
+MODEL_KEYS = ("encoder", "step_lvm_model")
+CHECKPOINT_VERSION = 4
 
 
 class EpochShuffleSampler(Sampler):
@@ -47,32 +48,55 @@ class EpochShuffleSampler(Sampler):
 def build_model_parts(dataset, taxonomy, args, device):
     channels = len(dataset.band_ids) + 1
     height, width = dataset.output_hw
-    if args.decoder == "unet" and args.image_stem != "vitc":
-        raise ValueError("decoder 'unet' requires image_stem 'vitc'")
-    if args.image_stem == "vit_patch":
-        stem = AlphaEarthViTPatchStem(
-            channels, VITC_HIDDEN_DIM, patch_size=args.vit_patch_size
+    if args.encoder not in ("trajectory", "spatial"):
+        raise ValueError(f"Unknown encoder: {args.encoder}")
+    if args.decoder == "unet" and args.encoder != "spatial":
+        raise ValueError("decoder 'unet' requires encoder 'spatial'")
+
+    if args.encoder == "spatial":
+        if args.decoder == "unet" and args.image_stem != "vitc":
+            raise ValueError("decoder 'unet' requires image_stem 'vitc'")
+        if args.image_stem == "vit_patch":
+            stem = AlphaEarthViTPatchStem(
+                channels,
+                VITC_HIDDEN_DIM,
+                patch_size=args.vit_patch_size,
+            )
+        elif args.image_stem == "vitc":
+            stem = AlphaEarthViTCStem(channels, VITC_HIDDEN_DIM)
+        else:
+            raise ValueError(f"Unknown image_stem: {args.image_stem}")
+
+        stem = stem.to(device).eval()
+        with torch.no_grad():
+            _, feature_map = stem(
+                torch.zeros(1, channels, height, width, device=device)
+            )
+        _, hidden_dim, grid_h, grid_w = feature_map.shape
+        sequence_builder = StepLVMSpacetimeEmbedding(
+            d_model=hidden_dim,
+            image_grid_hw=(grid_h, grid_w),
+            mask_hw=(height, width),
+            max_timesteps=args.sequence_len,
+            num_taxonomy_nodes=taxonomy.num_nodes,
         )
-    elif args.image_stem == "vitc":
-        stem = AlphaEarthViTCStem(channels, VITC_HIDDEN_DIM)
+        encoder = SpatialEncoder(stem, sequence_builder)
     else:
-        raise ValueError(f"Unknown image_stem: {args.image_stem}")
-
-    stem = stem.to(device).eval()
-    with torch.no_grad():
-        _, feature_map = stem(torch.zeros(1, channels, height, width, device=device))
-    _, hidden_dim, grid_h, grid_w = feature_map.shape
-
-    return torch.nn.ModuleDict(
-        {
-            "image_stem": stem,
-            "seq_embedder": StepLVMSpacetimeEmbedding(
+        hidden_dim = VITC_HIDDEN_DIM
+        grid_h, grid_w = 0, 0
+        encoder = TrajectoryEncoder(
+            StepLVMSpacetimeEmbedding(
                 d_model=hidden_dim,
                 image_grid_hw=(grid_h, grid_w),
                 mask_hw=(height, width),
                 max_timesteps=args.sequence_len,
                 num_taxonomy_nodes=taxonomy.num_nodes,
-            ).to(device),
+            )
+        )
+
+    return torch.nn.ModuleDict(
+        {
+            "encoder": encoder.to(device),
             "step_lvm_model": StepLVMAutoregressiveTransformer(
                 d_model=hidden_dim,
                 n_heads=args.n_heads,
@@ -107,41 +131,39 @@ def forward_batch(
         key: value.to(device, non_blocking=True) if torch.is_tensor(value) else value
         for key, value in batch.items()
     }
-    image = torch.cat([batch["x"], batch["map_valid"].to(batch["x"].dtype)], dim=2)
-    B, T, _, _, _ = image.shape
+    B, T = batch["real_mask"].shape
     real_mask = batch["real_mask"].bool()
     loss_mask = real_mask
     if loss_final_only:
         loss_mask = torch.zeros_like(real_mask)
         final_idx = real_mask.sum(dim=1).long() - 1
         loss_mask[torch.arange(B, device=device), final_idx] = True
-    with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-        image_bchw = rearrange(image, "b t c h w -> (b t) c h w")
-        spatial_inputs = {}
-        if parts["step_lvm_model"].requires_spatial_features:
-            image_tokens_flat, _, image_skips = parts[
-                "image_stem"
-            ].forward_with_skips(image_bchw)
-            spatial_inputs = {"image_skips": image_skips, "image": image_bchw}
-        else:
-            image_tokens_flat, _ = parts["image_stem"](image_bchw)
-        image_tokens = rearrange(image_tokens_flat, "(b t) n d -> b t n d", b=B, t=T)
-        target_loc_rowmajor = batch["target_loc_rowmajor"].long()
-        step_lvm_sequence, _, step_query_positions, _ = parts["seq_embedder"](
-            image_tokens,
-            target_loc_rowmajor,
-            time_features=batch["time_features"],
-            movement_features=batch["movement_features"],
-            step_duration_features=batch["step_duration_features"],
-            scale_features=batch["scale_features"],
-            taxon_node_ids=batch["taxon_node_ids"],
+    with torch.autocast(
+        device_type=device.type,
+        dtype=amp_dtype,
+        enabled=use_amp,
+    ):
+        encoder_out = parts["encoder"](
+            batch,
+            return_spatial_features=parts[
+                "step_lvm_model"
+            ].requires_spatial_features,
         )
-        attention_allowed = cached_attention_mask(T, image_tokens.shape[2], device)
+        attention_allowed = cached_attention_mask(
+            T,
+            parts["encoder"].num_image_tokens,
+            device,
+        )
+        spatial_inputs = {
+            key: encoder_out[key]
+            for key in ("image_skips", "image")
+            if key in encoder_out
+        }
         return parts["step_lvm_model"](
-            sequence=step_lvm_sequence,
+            sequence=encoder_out["sequence"],
             attention_allowed=attention_allowed,
-            step_query_positions=step_query_positions,
-            target_loc_rowmajor=target_loc_rowmajor,
+            step_query_positions=encoder_out["step_query_positions"],
+            target_loc_rowmajor=batch["target_loc_rowmajor"].long(),
             loss_mask=loss_mask,
             **spatial_inputs,
         )

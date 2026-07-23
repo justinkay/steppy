@@ -22,6 +22,7 @@ PREFETCH_FACTOR = 2
 SEED = 0
 TAXONOMY_CSV = Path("taxonomy_mappings.csv")
 
+ENCODER = "spatial"
 IMAGE_STEM = "vitc"
 VIT_PATCH_SIZE = 16
 DECODER = "unet"

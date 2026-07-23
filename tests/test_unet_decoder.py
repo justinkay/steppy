@@ -6,12 +6,12 @@ import torch
 import torch.nn.functional as F
 
 from step_lvm.decoder import LinearCellDecoder, QueryConditionedUNetDecoder
-from step_lvm.model import (
+from step_lvm.encoder import (
     AlphaEarthViTCStem,
-    StepLVMAutoregressiveTransformer,
     StepLVMSpacetimeEmbedding,
     make_step_lvm_attention_mask,
 )
+from step_lvm.model import StepLVMAutoregressiveTransformer
 from step_lvm.training import build_model_parts, load_checkpoint
 
 
@@ -314,7 +314,11 @@ class UNetDecoderTest(unittest.TestCase):
         self.assertEqual(out["next_step_heatmaps"].shape, (1, 2, 5, 5))
 
         dataset = SimpleNamespace(band_ids=["band"], output_hw=(16, 16))
-        args = SimpleNamespace(decoder="unet", image_stem="vit_patch")
+        args = SimpleNamespace(
+            decoder="unet",
+            encoder="spatial",
+            image_stem="vit_patch",
+        )
         with self.assertRaisesRegex(
             ValueError, "decoder 'unet' requires image_stem 'vitc'"
         ):

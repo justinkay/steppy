@@ -69,6 +69,11 @@ def parse_args():
     parser.add_argument("--no-val", action="store_true")
     parser.add_argument("--lr", type=float, default=defaults.LR)
     parser.add_argument(
+        "--encoder",
+        choices=("trajectory", "spatial"),
+        default=defaults.ENCODER,
+    )
+    parser.add_argument(
         "--image-stem",
         choices=("vit_patch", "vitc"),
         default=defaults.IMAGE_STEM,

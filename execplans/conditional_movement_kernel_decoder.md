@@ -28,7 +28,7 @@ Both commands will produce the existing categorical output shapes `[B, T, 10,201
 - [x] (2026-07-23 00:37Z) Reconfirmed the exact pre-edit baseline: branch `main`, commit `096e1fbaf0ad23cfea241a4d3f196f966c61b39e`, no tracked or staged changes, the relevant pre-existing untracked plan/test paths listed in `Artifacts and Notes`, and 13 tests passing in 1.691 seconds.
 - [x] (2026-07-23 00:44Z) Added the independent MoveBench/SciPy one-component cell-probability oracle test; before production implementation it fails for the intended reason, because `MovementKernelDecoder` does not yet exist.
 - [ ] Implement and numerically validate the standalone conditional Gamma-von Mises movement decoder.
-- [ ] Move encoder concerns to `step_lvm/encoder.py` while proving the existing spatial path is behaviorally unchanged.
+- [x] (2026-07-23 00:52Z) Moved the existing image stems, taxon/token embedding, and mask construction into `step_lvm/encoder.py`; added concrete spatial and zero-image trajectory encoders; preserved spatial linear and U-Net behavior in 11 focused regressions and direct finite forward probes.
 - [ ] Add the trajectory-only data and encoder path with no environmental raster reads.
 - [ ] Integrate encoder and decoder selection, checkpoint version 4, CLI configuration, validation, and logging.
 - [ ] Add the focused mathematical, causal, data, compatibility, and regression tests described below; run the complete suite.
@@ -112,6 +112,10 @@ Both commands will produce the existing categorical output shapes `[B, T, 10,201
   Rationale: A unified encoder key cleanly supports an encoder with or without an image stem. Dummy modules and variable checkpoint key lists would complicate the normal path solely for compatibility that the current repository already does not provide.
   Date/Author: 2026-07-22, Codex.
 
+- Decision: Increment the checkpoint format to 4 in the same milestone that changes `MODEL_KEYS`, rather than deferring the version constant until decoder integration.
+  Rationale: Saving the new `encoder` namespace under version 3 would mislabel an incompatible checkpoint, while retaining the old model-key tuple would break every checkpoint save between milestones. Moving the already-approved version bump with the namespace change keeps every committed production state internally coherent.
+  Date/Author: 2026-07-23, Codex.
+
 - Decision: Preserve `spatial` plus `unet` as the fresh-run default and require explicit flags for new experiments.
   Rationale: The new implementation should not silently change the current production default. Add `ENCODER = "spatial"` and `NUM_FILTERS = 4`, leaving `DECODER = "unet"` unchanged.
   Date/Author: 2026-07-22, Codex.
@@ -130,11 +134,13 @@ Both commands will produce the existing categorical output shapes `[B, T, 10,201
 
 ## Outcomes & Retrospective
 
-No production implementation has begun. The completed work is the repository audit, mathematical design, literature review, scope alignment, and this implementation-ready plan. Update this section after each milestone with what was demonstrated, any divergence from the specified interfaces, and whether the trajectory-versus-spatial comparison remains controlled.
+Milestones 1 and 2 are complete. The independent numerical oracle is in place, and encoder responsibilities now live in `step_lvm/encoder.py` behind concrete spatial and trajectory modules. The existing spatial sequence, attention, linear decoder, and U-Net behavior remain green.
 
 Immediately before implementation, the approved baseline was independently reconfirmed against the unchanged commit and complete current test suite. No production source had been edited at that point; only this living-plan baseline record was added.
 
 Milestone 1 established the independent numerical oracle in `tests/test_movement_decoder.py`. Its public decoder import currently fails, proving that the acceptance test precedes the implementation rather than merely describing existing behavior.
+
+Milestone 2 preserved the controlled comparison: both encoders use the same sequence builder and transformer width, while trajectory mode has no image tokens and uses ordinary dense masked attention. Existing spatial regression tests all pass, and direct wrapper-level probes produced finite linear and U-Net losses.
 
 At completion, this section must report at least: the final test count; real-data smoke results for every timescale and encoder; exact A100 memory and timing for `B=4, T=128`; checkpoint save/resume evidence; whether the numerical oracle agreed within tolerance; and any observed center-cell, component-collapse, or mixed-precision issue. It must distinguish implementation verification from the later long-training scientific comparison.
 
@@ -469,6 +475,16 @@ Milestone 1's pre-implementation oracle command and expected failure were:
     Ran 1 test in 0.000s
     FAILED (errors=1)
 
+Milestone 2's spatial regression and wrapper-level results were:
+
+    env LD_LIBRARY_PATH=/data/vision/beery/scratch/justin/micromamba/envs/movebench2/lib PYTHONDONTWRITEBYTECODE=1 /data/vision/beery/scratch/justin/micromamba/envs/movebench2/bin/python -m compileall -q step_lvm train.py validate.py launch_slurm.py tests
+    env LD_LIBRARY_PATH=/data/vision/beery/scratch/justin/micromamba/envs/movebench2/lib PYTHONDONTWRITEBYTECODE=1 /data/vision/beery/scratch/justin/micromamba/envs/movebench2/bin/python -m unittest tests.test_model tests.test_unet_decoder tests.test_data -v
+
+    Ran 11 tests in 1.565s
+    OK
+    spatial linear: (1, 2, 289), finite_loss=True
+    spatial unet: (1, 2, 289), finite_loss=True
+
 The current production geometry and empirical target summary are:
 
     output grid: 101 x 101
@@ -579,3 +595,5 @@ Revision note, 2026-07-22 review pass: Clarified the conditional independence in
 Revision note, 2026-07-23 implementation start: Re-read the repository instructions, `PLANS.md`, the complete approved plan, current production source, and all current tests; recorded the exact clean tracked/staged Git state, relevant user-owned untracked paths, and the independently rerun 13-test baseline before any production edit. No production code was changed.
 
 Revision note, 2026-07-23 Milestone 1: Added the fixed-parameter MoveBench/SciPy oracle test and recorded its intended pre-implementation import failure. Production code remains unchanged.
+
+Revision note, 2026-07-23 Milestone 2: Moved encoder construction to `step_lvm/encoder.py`, introduced the zero-image trajectory path and ordinary transformer layer for that path, updated the spatial wrapper and imports, moved checkpoint namespace/version together, and recorded passing spatial regressions and direct forward evidence.
