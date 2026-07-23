@@ -32,9 +32,9 @@ Both commands will produce the existing categorical output shapes `[B, T, 10,201
 - [x] (2026-07-23 00:57Z) Added shared AEQD target geometry, target-only trajectory items, conditional collation, encoder-specific cache version 9, and trajectory-safe validation; proved exact target parity and zero raster loads in focused tests.
 - [x] (2026-07-23 01:14Z) Integrated movement decoding with both encoders, raw bearing features, positive filter-count validation, the final CLI/default surface, and version-4 model/optimizer restore for trajectory and spatial movement.
 - [x] (2026-07-23 01:14Z) Added all ten planned focused test methods, bringing discovery from the 13-test baseline to 23 tests; the complete suite passes.
-- [ ] Run real-data smoke tests for both encoders at all supported timescales and verify finite loss, checkpoint save, resume, and validation behavior.
-- [ ] Measure exact production-shape `B=4, T=128` forward/backward memory and time on an A100 for both movement-decoder encoder modes.
-- [ ] Record final evidence, decisions, surprises, and retrospective in this living plan.
+- [x] (2026-07-23 01:30Z) Ran all eight real-data movement smokes at 1h, 12h, 1d, and 7d; every run had finite step-1 loss and version-4 checkpoints, and trajectory plus spatial 1h checkpoints resumed through step 2.
+- [x] (2026-07-23 01:30Z) Ran CUDA validation for one checkpoint from each encoder and exact production-shape A100 training probes at `B=4, T=128`; both modes had finite losses and gradients and stayed below 80 GB.
+- [x] (2026-07-23 01:30Z) Recorded final local, smoke, validation, profiling, checkpoint, Git, and independent read-only audit evidence in this living plan. Every implementation acceptance criterion is demonstrated; the later matched scientific comparison remains separate.
 
 ## Surprises & Discoveries
 
@@ -61,6 +61,12 @@ Both commands will produce the existing categorical output shapes `[B, T, 10,201
 
 - Observation: The current production spatial U-Net already has a measured resource baseline.
   Evidence: The earlier exact-shape A100 measurement at `B=4, T=128` used 22.8268 GiB and a 0.5072-second median training step for U-Net, versus 11.2836 GiB and 0.2095 seconds for the linear decoder. The movement decoder is much smaller in parameter count, but its `[BT, K, 4, H, W]` quadrature tensor still requires measurement rather than assumption.
+
+- Observation: The movement-density intermediates fit comfortably on the requested production A100 without an equivalent-calculation optimization.
+  Evidence: Slurm job `1147950` ran exact `B=4, T=128, H=W=101, d_model=768`, four-layer, 12-head, `K=4` forward/backward/AdamW probes on an NVIDIA A100-SXM4-80GB. Trajectory movement peaked at 3.0989 GiB with a 0.0459-second median step, and spatial movement peaked at 11.9118 GiB with a 0.1638-second median step; both losses and all gradients were finite.
+
+- Observation: The local execution host exposed no CUDA device, but the repository's existing Slurm path supplied the required hardware rather than leaving the gate pending.
+  Evidence: The submitted A100 job completed with exit code 0, and the same allocation successfully wrote finite trajectory and spatial validation JSONs. No production shape, study, batch size, sequence length, or data volume was reduced for profiling.
 
 ## Decision Log
 
@@ -138,11 +144,11 @@ Both commands will produce the existing categorical output shapes `[B, T, 10,201
 
 ## Outcomes & Retrospective
 
-Milestones 1 through 5 are complete. The conditional movement decoder is independently validated and integrated with both encoders, trajectory datasets omit environmental tensors and raster reads while preserving spatial dataset membership and targets, the final CLI and checkpoint contracts are active, and all 23 tests pass. The existing spatial sequence, attention, linear decoder, and U-Net behavior remain green.
+All six milestones and every implementation acceptance criterion are complete. The conditional movement decoder is independently validated and integrated with both encoders, trajectory datasets omit environmental tensors and raster reads while preserving spatial dataset membership and targets, the final CLI and checkpoint contracts are active, and all 23 tests pass. The existing spatial sequence, attention, linear decoder, U-Net, projection, loss, and W&B behavior remain green.
 
 Immediately before implementation, the approved baseline was independently reconfirmed against the unchanged commit and complete current test suite. No production source had been edited at that point; only this living-plan baseline record was added.
 
-Milestone 1 established the independent numerical oracle in `tests/test_movement_decoder.py`. Its public decoder import currently fails, proving that the acceptance test precedes the implementation rather than merely describing existing behavior.
+Milestone 1 established the independent numerical oracle in `tests/test_movement_decoder.py`. Its public decoder import failed before the implementation, proving that the acceptance test preceded the implementation rather than merely describing existing behavior.
 
 Milestone 2 preserved the controlled comparison: both encoders use the same sequence builder and transformer width, while trajectory mode has no image tokens and uses ordinary dense masked attention. Existing spatial regression tests all pass, and direct wrapper-level probes produced finite linear and U-Net losses.
 
@@ -152,23 +158,27 @@ Milestone 4 produced a 15,380-parameter production movement head whose normalize
 
 Milestone 5 connected raw start-bearing features to every causal query in the same flattened timestep order, demonstrated the complete compatibility matrix, preserved trajectory and spatial causality, and round-tripped version-4 encoder/model plus AdamW state for both movement configurations. The CLI exposes exactly the approved encoder, decoder, and filter-count choices.
 
-At completion, this section must report at least: the final test count; real-data smoke results for every timescale and encoder; exact A100 memory and timing for `B=4, T=128`; checkpoint save/resume evidence; whether the numerical oracle agreed within tolerance; and any observed center-cell, component-collapse, or mixed-precision issue. It must distinguish implementation verification from the later long-training scientific comparison.
+Milestone 6 completed all eight real-data smokes. Trajectory/spatial step-1 losses were 2.3816829/2.4726539 at 1h, 4.0650063/4.5571041 at 12h, 2.3861053/2.4773617 at 1d, and 2.1566560/2.2955101 at 7d. Every run wrote `step_1.pt` and `last.pt`; one trajectory and one spatial checkpoint resumed to step 2 with checkpoint version 4 and unchanged configuration. CUDA validation produced finite temporal, individual, and mean losses for both encoders without requiring a trajectory raster preview.
+
+The exact A100 production probes completed below 80 GB with finite forward and backward values: trajectory movement used 3.0989 GiB and 0.0459 seconds per median measured step, while spatial movement used 11.9118 GiB and 0.1638 seconds. The independent numerical oracle agreed at maximum absolute error `5.96046448e-08` and maximum relative error `1.06854554e-06`, inside the committed `rtol=2e-6`, `atol=1e-8` tolerance. Center-cell outputs and bfloat16-autocast execution were finite and normalized. One-step smokes cannot diagnose long-training component collapse, and none is claimed.
+
+Three delegated read-only audits found no concrete defect in the causal/modeling path, target-only data and validation path, or final resource/test evidence. No audit modified files or Git state. The later matched full-training and held-out scientific comparison is intentionally not part of implementation acceptance, and no claim of environmental benefit is made here.
 
 ## Context and Orientation
 
 ### Current pipeline
 
-`step_lvm/data.py` builds windows of movement steps across MoveBench studies. Each step has a start position, endpoint, timestamp, taxon, individual, start bearing, length metadata, and a 101 by 101 prediction grid. For the current spatial path it also loads 64 AlphaEarth embedding bands, replaces invalid values by zero, and adds a one-channel validity mask during training.
+`step_lvm/data.py` builds windows of movement steps across MoveBench studies. Each step has a start position, endpoint, timestamp, taxon, individual, start bearing, length metadata, and a 101 by 101 prediction grid. One shared geometry path produces spatial and trajectory targets. Spatial items also load 64 AlphaEarth embedding bands and a validity mask; trajectory items omit those tensors and perform no raster read.
 
 The prediction grid is centered on the step start in a local azimuthal-equidistant coordinate reference system. Column increases eastward, row increases southward, and cell `(50, 50)` is the origin. The current `scale_features` value is `log(meters_per_pixel)`. The categorical target is the row-major index `row * 101 + column` of the endpoint.
 
-`step_lvm/model.py` currently mixes four concerns. `AlphaEarthViTCStem` and `AlphaEarthViTPatchStem` turn rasters into image tokens. `HierarchicalTaxonEmbedding` and `StepLVMSpacetimeEmbedding` assemble the causal sequence. `QuerySplitTransformerEncoderLayer` executes the optimized attention. `StepLVMAutoregressiveTransformer` gathers every step-query state and invokes a decoder.
+`step_lvm/encoder.py` owns both AlphaEarth stems, taxon and spacetime embedding, attention-mask construction, and the concrete spatial and zero-image trajectory encoders. `step_lvm/model.py` owns transformer execution, gathers every step-query state, and invokes the configured decoder. Spatial sequences retain query-split transformer layers; zero-image trajectory sequences use ordinary masked transformer layers with the same width, depth, heads, and feed-forward settings.
 
 The current token sequence starts with `[TAXON, SCALE]`. Each timestep then contributes `[TIME, MOVE, IMAGE..., STEP_QUERY, NEXT_LOC]`. `MOVE` contains `sin(start_bearing)`, `cos(start_bearing)`, `log1p(previous_step_length_m)`, and a gap indicator. `NEXT_LOC` contains the observed endpoint token and actual-duration feature. The attention mask lets `STEP_QUERY_t` read the prefix, previous timestep blocks, and current observed inputs, but not `NEXT_LOC_t` or any future token. Thus current and future targets cannot leak into a prediction, while an earlier observed choice can affect later predictions.
 
-`step_lvm/decoder.py` contains `LinearCellDecoder` and `QueryConditionedUNetDecoder`. Both return `[BT, 1, H, W]`. The transformer reshapes that to `[B, T, H, W]`, flattens it to `[B, T, H*W]`, and uses the same masked categorical cross entropy.
+`step_lvm/decoder.py` contains `LinearCellDecoder`, `QueryConditionedUNetDecoder`, and `MovementKernelDecoder`. All return `[BT, 1, H, W]`; the movement decoder returns normalized float32 log cell probabilities. The transformer reshapes the selected output to `[B, T, H, W]`, flattens it to `[B, T, H*W]`, and uses the same masked categorical cross entropy.
 
-`step_lvm/training.py` constructs a `ModuleDict` with `image_stem`, `seq_embedder`, and `step_lvm_model`; moves batches to the device; builds raster tokens; caches attention masks; and saves exact-version checkpoints. `train.py` defines the CLI and training loop. `validate.py` rebuilds the configured dataset and model and scores only the final real timestep of each window. `step_lvm/wandb_logging.py` assumes a raster is present when collecting image previews.
+`step_lvm/training.py` constructs a `ModuleDict` with `encoder` and `step_lvm_model`, moves batches to the device, caches attention masks, and saves exact-version checkpoints. `train.py` defines the encoder/decoder/filter CLI and training loop. `validate.py` rebuilds the configured dataset and model, scores only the final real timestep of each window, derives batch size without `x`, and collects W&B raster previews only when environmental tensors exist.
 
 ### The new movement probability
 
@@ -536,6 +546,54 @@ Milestone 5's integration and checkpoint evidence was:
     OK
     train.py --help: --encoder {trajectory,spatial}, --decoder {linear,unet,movement}, --num-filters
 
+Milestone 6's final local verification commands and results were:
+
+    env LD_LIBRARY_PATH=/data/vision/beery/scratch/justin/micromamba/envs/movebench2/lib PYTHONDONTWRITEBYTECODE=1 /data/vision/beery/scratch/justin/micromamba/envs/movebench2/bin/python -m compileall -q step_lvm train.py validate.py launch_slurm.py tests
+    env LD_LIBRARY_PATH=/data/vision/beery/scratch/justin/micromamba/envs/movebench2/lib PYTHONDONTWRITEBYTECODE=1 /data/vision/beery/scratch/justin/micromamba/envs/movebench2/bin/python -m unittest tests.test_movement_decoder tests.test_encoders tests.test_data tests.test_model tests.test_unet_decoder -v
+    env LD_LIBRARY_PATH=/data/vision/beery/scratch/justin/micromamba/envs/movebench2/lib PYTHONDONTWRITEBYTECODE=1 MPLCONFIGDIR=/tmp/steppy2-final-mpl /data/vision/beery/scratch/justin/micromamba/envs/movebench2/bin/python -m unittest discover -s tests -v
+    env LD_LIBRARY_PATH=/data/vision/beery/scratch/justin/micromamba/envs/movebench2/lib PYTHONDONTWRITEBYTECODE=1 /data/vision/beery/scratch/justin/micromamba/envs/movebench2/bin/python train.py --help
+
+    compileall: exit 0, no output
+    focused suite: 21 tests passed in 2.289s
+    complete discovery: 23 tests passed in 2.290s
+    CLI contract: present with the approved choices and defaults
+
+A delegated auditor independently reran complete discovery with the same movebench2 Python, `PYTHONDONTWRITEBYTECODE=1`, and `MPLCONFIGDIR=/tmp/steppy2-verification-mpl`: 23 tests passed in 2.389 seconds. A separate causal audit reran 23 tests successfully in 2.731 seconds. Only the pre-existing `norm_first=True` nested-tensor warning appeared.
+
+The real-data smoke parent was `/tmp/steppy2-movement-smoke.6rSEQe`. The exact command pair was run for each `TIMESCALE` in `1h 12h 1d 7d`:
+
+    env LD_LIBRARY_PATH=/data/vision/beery/scratch/justin/micromamba/envs/movebench2/lib /data/vision/beery/scratch/justin/micromamba/envs/movebench2/bin/python train.py --smoke --no-val --wandb-project "" --timescale TIMESCALE --encoder trajectory --decoder movement --num-filters 4 --run-dir /tmp/steppy2-movement-smoke.6rSEQe/trajectory_TIMESCALE
+    env LD_LIBRARY_PATH=/data/vision/beery/scratch/justin/micromamba/envs/movebench2/lib /data/vision/beery/scratch/justin/micromamba/envs/movebench2/bin/python train.py --smoke --no-val --wandb-project "" --timescale TIMESCALE --encoder spatial --decoder movement --num-filters 4 --run-dir /tmp/steppy2-movement-smoke.6rSEQe/spatial_TIMESCALE
+
+    timescale    trajectory step-1 loss    spatial step-1 loss
+    1h           2.381682872772217          2.472653865814209
+    12h          4.065006256103516          4.557104110717773
+    1d           2.3861052989959717         2.4773616790771484
+    7d           2.15665602684021           2.2955100536346436
+
+All eight commands exited 0 and wrote `checkpoints/step_1.pt` plus `checkpoints/last.pt`. Each checkpoint is version 4 with `encoder`, `step_lvm_model`, and optimizer state; paired trajectory/spatial dataset sizes match at each timescale. The 7d smoke fixture supplied one real timestep in its sampled window. This was the plan-authorized smoke path, not a production-shape profile.
+
+Resume used:
+
+    env LD_LIBRARY_PATH=/data/vision/beery/scratch/justin/micromamba/envs/movebench2/lib /data/vision/beery/scratch/justin/micromamba/envs/movebench2/bin/python train.py --resume /tmp/steppy2-movement-smoke.6rSEQe/trajectory_1h/checkpoints/last.pt --max-steps 2
+    env LD_LIBRARY_PATH=/data/vision/beery/scratch/justin/micromamba/envs/movebench2/lib /data/vision/beery/scratch/justin/micromamba/envs/movebench2/bin/python train.py --resume /tmp/steppy2-movement-smoke.6rSEQe/spatial_1h/checkpoints/last.pt --max-steps 2
+
+Both commands exited 0, wrote `step_2.pt`, advanced optimizer state from step 1 to 2, and left `last.pt` hard-linked to step 2. Checkpoint version 4 and the original encoder, movement decoder, and four-filter configuration were preserved; only the requested resume/max-step run fields changed.
+
+CUDA validation used one copied step-1 checkpoint from each 1h smoke:
+
+    /data/vision/beery/scratch/justin/micromamba/envs/movebench2/bin/python validate.py --checkpoint /data/vision/beery/scratch/justin/steppy2/.cache/step_lvm_cuda_validation/trajectory_1h/checkpoints/step_1.pt
+    /data/vision/beery/scratch/justin/micromamba/envs/movebench2/bin/python validate.py --checkpoint /data/vision/beery/scratch/justin/steppy2/.cache/step_lvm_cuda_validation/spatial_1h/checkpoints/step_1.pt
+
+Both commands exited 0 and wrote `validation/step_1.json`. Trajectory losses were `test_temporal=4.6691542863845825`, `test_individual=2.5035048127174377`, and mean `3.58632954955101`; spatial losses were `test_temporal=5.125871777534485`, `test_individual=2.7697619795799255`, and mean `3.947816878557205`. Each split scored two smoke examples. W&B was disabled; scalar validation was independent of previews, and the trajectory path requested no raster preview.
+
+Slurm job `1147950` (`steppy2-movement-profile`) completed with exit code 0 in 1 minute 51 seconds on `NVIDIA A100-SXM4-80GB` (79.3 GiB, PyTorch 2.10.0+cu128). Its output is `.cache/step_lvm_profiles/conditional-movement-1147950.out`. The submitted temporary probe constructed both encoders at exact `B=4, T=128, H=W=101, d_model=768`, four layers, 12 heads, and `K=4`; marked all 512 timesteps real; and synchronized one warm-up plus three measured forward/backward/AdamW steps. The retained output prints:
+
+    encoder=trajectory decoder=movement batch=4 timesteps=128 finite_loss=True finite_gradients=True peak_gib=3.0989 median_step_s=0.0459
+    encoder=spatial decoder=movement batch=4 timesteps=128 finite_loss=True finite_gradients=True peak_gib=11.9118 median_step_s=0.1638
+
+The retained log does not itself print every construction dimension or iteration count, so the exact submitted construction is recorded above for provenance. The local host had no CUDA device; both production profiling and validation ran on the A100 allocation. No production dimension or dataset was reduced to pass the resource gate.
+
 The current production geometry and empirical target summary are:
 
     output grid: 101 x 101
@@ -554,7 +612,7 @@ The primary literature informing the design is embedded in `Context and Orientat
 
 Its private SciPy routine is a test oracle only. Production code remains in this repository and uses PyTorch.
 
-During implementation, append concise evidence here: final parameter count for `MovementKernelDecoder`; one oracle comparison maximum error; focused and full test transcripts; all-timescale smoke losses; version-4 resume output; validation JSON excerpts; and exact A100 job IDs, GPU model, peak memory, and median step time.
+Final evidence above includes the parameter count, oracle error, focused and full tests, all-timescale smoke losses, version-4 resume, CUDA validation JSON values, and exact A100 job, GPU, memory, and timing results.
 
 ## Interfaces and Dependencies
 
@@ -654,3 +712,5 @@ Revision note, 2026-07-23 Milestone 3: Factored one AEQD geometry path for spati
 Revision note, 2026-07-23 Milestone 4: Implemented the single-head conditional Gamma-von Mises mixture with four-point cell quadrature, the polar Jacobian, stable float32 log densities, non-persistent geometry, prescribed initialization, and normalized grid output; tightened and passed the independent oracle plus orientation, center, permutation, and gradient tests.
 
 Revision note, 2026-07-23 Milestone 5: Integrated the movement head with both concrete encoders and raw bearing features, completed the CLI/default and positive-filter validation surfaces, verified all supported and rejected combinations, added exact trajectory causality tests, and demonstrated optimizer-inclusive version-4 save/restore for both movement encoders with a 23-test green suite.
+
+Revision note, 2026-07-23 Milestone 6 and completion: Ran all eight real-data smokes, resumed both encoder modes, validated both on CUDA, measured exact production-shape forward/backward/optimizer memory and timing on an A100, reran focused and full tests, corrected stale context, incorporated three independent read-only audits, and recorded every acceptance result. All implementation gates passed; the matched long-training scientific comparison remains future work rather than an implementation claim.
