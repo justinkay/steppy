@@ -29,7 +29,7 @@ Both commands will produce the existing categorical output shapes `[B, T, 10,201
 - [x] (2026-07-23 00:44Z) Added the independent MoveBench/SciPy one-component cell-probability oracle test; before production implementation it fails for the intended reason, because `MovementKernelDecoder` does not yet exist.
 - [ ] Implement and numerically validate the standalone conditional Gamma-von Mises movement decoder.
 - [x] (2026-07-23 00:52Z) Moved the existing image stems, taxon/token embedding, and mask construction into `step_lvm/encoder.py`; added concrete spatial and zero-image trajectory encoders; preserved spatial linear and U-Net behavior in 11 focused regressions and direct finite forward probes.
-- [ ] Add the trajectory-only data and encoder path with no environmental raster reads.
+- [x] (2026-07-23 00:57Z) Added shared AEQD target geometry, target-only trajectory items, conditional collation, encoder-specific cache version 9, and trajectory-safe validation; proved exact target parity and zero raster loads in focused tests.
 - [ ] Integrate encoder and decoder selection, checkpoint version 4, CLI configuration, validation, and logging.
 - [ ] Add the focused mathematical, causal, data, compatibility, and regression tests described below; run the complete suite.
 - [ ] Run real-data smoke tests for both encoders at all supported timescales and verify finite loss, checkpoint save, resume, and validation behavior.
@@ -44,8 +44,8 @@ Both commands will produce the existing categorical output shapes `[B, T, 10,201
 - Observation: The center cell is both important and numerically special.
   Evidence: Existing repository analysis over the training windows found about 29% of valid targets in the center cell and a median target radius of about 2.24 pixels. Evaluating the polar density exactly at `r=0` would be undefined, whereas four subcell centers place all evaluations at positive radius and assign finite mass to the center cell.
 
-- Observation: A trajectory-only encoder currently would not be trajectory-only at the data boundary.
-  Evidence: `AllStudyStepSequenceDataset.__getitem__` always calls `ChipDataset.__getitem__`, which loads and reprojects every AlphaEarth raster before producing the target. Merely discarding the image tokens in `forward_batch` would preserve almost all raster I/O and memory cost and would not demonstrate a clean non-environmental baseline.
+- Observation: Making the encoder trajectory-only required a data-boundary branch, not merely discarding image tokens in `forward_batch`.
+  Evidence: The pre-implementation `AllStudyStepSequenceDataset.__getitem__` always loaded and reprojected AlphaEarth. The new unit test configures `LayerIO.load_layer` to raise, then successfully materializes and collates a trajectory item whose high-latitude target and all non-raster metadata exactly match the spatial item.
 
 - Observation: The current causal layout already contains the needed movement history.
   Evidence: Each timestep is `[TIME, MOVE, image tokens, STEP_QUERY, NEXT_LOC]`. The current query cannot attend to its own `NEXT_LOC`, while later queries can attend to earlier `NEXT_LOC` tokens. The target token also carries actual step duration, and `MOVE` carries start bearing, previous length, and a discontinuity feature.
@@ -134,13 +134,15 @@ Both commands will produce the existing categorical output shapes `[B, T, 10,201
 
 ## Outcomes & Retrospective
 
-Milestones 1 and 2 are complete. The independent numerical oracle is in place, and encoder responsibilities now live in `step_lvm/encoder.py` behind concrete spatial and trajectory modules. The existing spatial sequence, attention, linear decoder, and U-Net behavior remain green.
+Milestones 1 through 3 are complete. The independent numerical oracle is in place, encoder responsibilities now live in `step_lvm/encoder.py`, and trajectory datasets omit environmental tensors and raster reads while preserving spatial dataset membership and targets. The existing spatial sequence, attention, linear decoder, and U-Net behavior remain green.
 
 Immediately before implementation, the approved baseline was independently reconfirmed against the unchanged commit and complete current test suite. No production source had been edited at that point; only this living-plan baseline record was added.
 
 Milestone 1 established the independent numerical oracle in `tests/test_movement_decoder.py`. Its public decoder import currently fails, proving that the acceptance test precedes the implementation rather than merely describing existing behavior.
 
 Milestone 2 preserved the controlled comparison: both encoders use the same sequence builder and transformer width, while trajectory mode has no image tokens and uses ordinary dense masked attention. Existing spatial regression tests all pass, and direct wrapper-level probes produced finite linear and U-Net losses.
+
+Milestone 3 moved target computation behind shared AEQD geometry and made raster materialization conditional on encoder mode. High-latitude and antimeridian fixtures produce the same row-major target through both paths, a complete trajectory item performs no raster call, and the broader 14-test non-movement suite remains green.
 
 At completion, this section must report at least: the final test count; real-data smoke results for every timescale and encoder; exact A100 memory and timing for `B=4, T=128`; checkpoint save/resume evidence; whether the numerical oracle agreed within tolerance; and any observed center-cell, component-collapse, or mixed-precision issue. It must distinguish implementation verification from the later long-training scientific comparison.
 
@@ -485,6 +487,16 @@ Milestone 2's spatial regression and wrapper-level results were:
     spatial linear: (1, 2, 289), finite_loss=True
     spatial unet: (1, 2, 289), finite_loss=True
 
+Milestone 3's target-only data evidence was:
+
+    env LD_LIBRARY_PATH=/data/vision/beery/scratch/justin/micromamba/envs/movebench2/lib PYTHONDONTWRITEBYTECODE=1 /data/vision/beery/scratch/justin/micromamba/envs/movebench2/bin/python -m unittest tests.test_data -v
+
+    Ran 3 tests in 0.072s
+    OK
+    high-latitude and antimeridian target_rowmajor: 5145
+    trajectory LayerIO.load_layer calls: 0
+    broader non-movement regressions: 14 tests passed in 1.613s
+
 The current production geometry and empirical target summary are:
 
     output grid: 101 x 101
@@ -597,3 +609,5 @@ Revision note, 2026-07-23 implementation start: Re-read the repository instructi
 Revision note, 2026-07-23 Milestone 1: Added the fixed-parameter MoveBench/SciPy oracle test and recorded its intended pre-implementation import failure. Production code remains unchanged.
 
 Revision note, 2026-07-23 Milestone 2: Moved encoder construction to `step_lvm/encoder.py`, introduced the zero-image trajectory path and ordinary transformer layer for that path, updated the spatial wrapper and imports, moved checkpoint namespace/version together, and recorded passing spatial regressions and direct forward evidence.
+
+Revision note, 2026-07-23 Milestone 3: Factored one AEQD geometry path for spatial and target-only chips, made environment loading and collation conditional, versioned and keyed dataset caches by encoder, made validation scalar-only when rasters are absent, and recorded exact target parity plus zero-raster-read evidence.

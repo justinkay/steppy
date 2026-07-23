@@ -36,13 +36,13 @@ from movebench.trajectories import INDIVIDUAL_COL, POINT_ID_COL
 TAXON_COL = "individual-taxon-canonical-name"
 EARTH_RADIUS_M = 6_371_000.0
 
-DATASET_CACHE_VERSION = 8
+DATASET_CACHE_VERSION = 9
 
 
 class ChipDataset(MoveBenchChipDataset):
     """Load Step-LVM chips on a start-centered physical-distance grid."""
 
-    def __getitem__(self, idx):
+    def _step_geometry(self, idx):
         step = self.step_starts_df.iloc[int(idx)]
         height, width = self.output_hw
         pixel_size_m = self.pixel_size_m
@@ -52,7 +52,11 @@ class ChipDataset(MoveBenchChipDataset):
             f"+lon_0={float(step['start_lon']):.17g} +R={EARTH_RADIUS_M:.17g} "
             "+units=m +no_defs +type=crs"
         )
-        to_target = Transformer.from_crs("EPSG:4326", target_crs, always_xy=True)
+        to_target = Transformer.from_crs(
+            "EPSG:4326",
+            target_crs,
+            always_xy=True,
+        )
         left, bottom, right, top = to_target.transform_bounds(
             -edge_m,
             -edge_m,
@@ -70,8 +74,41 @@ class ChipDataset(MoveBenchChipDataset):
             ]
         )
         dst_transform = from_bounds(
-            -edge_m, -edge_m, edge_m, edge_m, width, height
+            -edge_m,
+            -edge_m,
+            edge_m,
+            edge_m,
+            width,
+            height,
         )
+        x_m, y_m = to_target.transform(
+            float(step["end_lon"]),
+            float(step["end_lat"]),
+        )
+        row, col = rowcol(dst_transform, x_m, y_m)
+        return (
+            step,
+            target_crs,
+            source_bounds,
+            dst_transform,
+            int(row),
+            int(col),
+        )
+
+    def target_rowmajor(self, idx):
+        *_, row, col = self._step_geometry(idx)
+        return row * self.output_hw[1] + col
+
+    def __getitem__(self, idx):
+        (
+            step,
+            target_crs,
+            source_bounds,
+            dst_transform,
+            row,
+            col,
+        ) = self._step_geometry(idx)
+        height, width = self.output_hw
 
         values = None
         for bounds in source_bounds:
@@ -97,12 +134,8 @@ class ChipDataset(MoveBenchChipDataset):
         env = torch.from_numpy(values.astype(np.float32, copy=False))
         valid = torch.isfinite(env)
         env = torch.where(valid, env, torch.zeros_like(env))
-        x_m, y_m = to_target.transform(
-            float(step["end_lon"]), float(step["end_lat"])
-        )
-        row, col = rowcol(final_transform, x_m, y_m)
         target = torch.zeros((height, width), dtype=torch.float32)
-        target[int(row), int(col)] = 1.0
+        target[row, col] = 1.0
         return env, valid, target, final_transform, str(final_crs)
 
 
@@ -185,8 +218,10 @@ class AllStudyStepSequenceDataset(Dataset):
         sequence_len,
         output_hw,
         taxonomy: TaxonomyVocabulary,
+        include_environment,
         context_splits=None,
     ):
+        self.include_environment = bool(include_environment)
         self.target_split = str(split)
         self.context_splits = list(dict.fromkeys([str(x) for x in (context_splits or [split])]))
         if self.target_split not in self.context_splits:
@@ -311,10 +346,32 @@ class AllStudyStepSequenceDataset(Dataset):
             record = self.prev_records[record]
         window.reverse()
         n = len(window)
-        rows = [self.chips[record.chip_idx][record.row_idx] for record in window]
-        env = torch.stack([row[0] for row in rows])
-        env_valid = torch.stack([row[1] for row in rows]).all(dim=1, keepdim=True)
-        y = torch.stack([row[2] for row in rows])
+        if self.include_environment:
+            rows = [
+                self.chips[record.chip_idx][record.row_idx]
+                for record in window
+            ]
+            env = torch.stack([row[0] for row in rows])
+            env_valid = torch.stack([row[1] for row in rows]).all(
+                dim=1,
+                keepdim=True,
+            )
+            target_loc_rowmajor = (
+                torch.stack([row[2] for row in rows])
+                .reshape(n, -1)
+                .argmax(dim=1)
+                .long()
+            )
+        else:
+            target_loc_rowmajor = torch.tensor(
+                [
+                    self.chips[record.chip_idx].target_rowmajor(
+                        record.row_idx
+                    )
+                    for record in window
+                ],
+                dtype=torch.long,
+            )
 
         time = torch.zeros((n, 4), dtype=torch.float32)
         movement_features = torch.zeros((n, 4), dtype=torch.float32)
@@ -362,11 +419,8 @@ class AllStudyStepSequenceDataset(Dataset):
             taxon_name.append(meta["taxon_name"][row_idx])
 
         real_mask = torch.ones((n,), dtype=torch.bool)
-        target_loc_rowmajor = y.reshape(n, -1).argmax(dim=1).long()
 
-        return {
-            "x": env.contiguous(),
-            "map_valid": env_valid.contiguous(),
+        item = {
             "target_loc_rowmajor": target_loc_rowmajor,
             "real_mask": real_mask,
             "time_features": time,
@@ -383,6 +437,10 @@ class AllStudyStepSequenceDataset(Dataset):
             "taxon_name": taxon_name,
             "band_ids": list(self.band_ids),
         }
+        if self.include_environment:
+            item["x"] = env.contiguous()
+            item["map_valid"] = env_valid.contiguous()
+        return item
 
 
 def load_dataset(args, taxonomy, split, context_splits):
@@ -391,6 +449,7 @@ def load_dataset(args, taxonomy, split, context_splits):
     if args.dataset_cache_dir is not None:
         payload = {
             "version": DATASET_CACHE_VERSION,
+            "encoder": args.encoder,
             "studies": list(resolve_study_selection(args.studies)),
             "timescale": args.timescale,
             "split": split,
@@ -413,6 +472,7 @@ def load_dataset(args, taxonomy, split, context_splits):
         sequence_len=args.sequence_len,
         output_hw=OUTPUT_HW,
         taxonomy=taxonomy,
+        include_environment=args.encoder == "spatial",
     )
     if cache_path is not None:
         atomic_torch_save(cache_path, dataset)
@@ -422,14 +482,14 @@ def load_dataset(args, taxonomy, split, context_splits):
 
 def collate_step_sequences(items):
     time_keys = [
-        "x",
-        "map_valid",
         "target_loc_rowmajor",
         "real_mask",
         "time_features",
         "movement_features",
         "step_duration_features",
     ]
+    if "x" in items[0]:
+        time_keys = ["x", "map_valid", *time_keys]
     batch = {
         key: pad_sequence([item[key] for item in items], batch_first=True)
         for key in time_keys

@@ -99,13 +99,13 @@ def main():
         split_previews = []
         with torch.no_grad():
             for batch in loader:
-                n = int(batch["x"].shape[0])
+                n = int(batch["real_mask"].shape[0])
                 out = forward_batch(
                     parts, batch, device, use_amp=True, loss_final_only=True
                 )
                 total_loss += float(out["loss"].detach().cpu()) * n
                 total_examples += n
-                if config.get("wandb_project"):
+                if config.get("wandb_project") and "x" in batch:
                     collect_validation_previews(split_previews, batch, out)
         losses[split] = total_loss / max(total_examples, 1)
         previews[split] = split_previews
