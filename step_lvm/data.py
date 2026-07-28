@@ -36,11 +36,13 @@ from movebench.trajectories import INDIVIDUAL_COL, POINT_ID_COL
 TAXON_COL = "individual-taxon-canonical-name"
 EARTH_RADIUS_M = 6_371_000.0
 
-DATASET_CACHE_VERSION = 9
+DATASET_CACHE_VERSION = 10
 
 
 class ChipDataset(MoveBenchChipDataset):
-    """Load Step-LVM chips on a start-centered physical-distance grid."""
+    """Patch for coordinate reference system mismatch in MoveBench - correctly account for 
+    distortion at higher latitudes. TODO: Fix this upstream in MoveBench.
+    """
 
     def _step_geometry(self, idx):
         step = self.step_starts_df.iloc[int(idx)]
@@ -150,8 +152,14 @@ class StepRecord:
     burst_id: int
 
 
-def time_features(timestamps):
+def time_features(timestamps, longitudes):
     ts = pd.to_datetime(timestamps, utc=True, errors="raise")
+
+    # convert to mean solar time (local time) rather than UTC
+    ts += pd.to_timedelta(
+        np.asarray(longitudes, dtype=np.float64) / 15.0,
+        unit="h",
+    )
     doy = ts.dt.dayofyear.to_numpy(dtype=np.float64)
     hour_frac = (
         ts.dt.hour.to_numpy(dtype=np.float64)
@@ -294,7 +302,9 @@ class AllStudyStepSequenceDataset(Dataset):
                     {
                         "study_id": study_id,
                         "step_time_ns": step_time_ns,
-                        "time_features": time_features(steps["timestamp"]),
+                        "time_features": time_features(
+                            steps["timestamp"], steps["start_lon"]
+                        ),
                         "taxon_node_ids": torch.stack(node_rows),
                         "individual_id": steps[INDIVIDUAL_COL].astype(str).tolist(),
                         "taxon_name": steps["taxon_name"].tolist(),

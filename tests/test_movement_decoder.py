@@ -54,8 +54,9 @@ class MovementKernelDecoderTest(unittest.TestCase):
             ],
         )
         with torch.no_grad():
+            logits = decoder.parameter_head(torch.zeros(1, d_model))
             _, mean, shape, turn, kappa = decoder._transform_parameters(
-                torch.zeros(1, d_model)
+                logits
             )
         torch.testing.assert_close(mean[0, 0], torch.tensor(gamma_mean))
         torch.testing.assert_close(shape[0, 0], torch.tensor(gamma_shape))
@@ -171,6 +172,21 @@ class MovementKernelDecoderTest(unittest.TestCase):
                 float(bias_grad[:, parameter_index].abs().sum()),
                 0,
             )
+
+    def test_near_zero_concentration_gradient_is_finite(self):
+        decoder = MovementKernelDecoder(1, (9, 9), num_filters=1)
+        with torch.no_grad():
+            decoder.parameter_head.weight.zero_()
+            decoder.parameter_head.bias[4] = -20.0
+
+        log_probs = decoder(
+            torch.ones(1, 1),
+            torch.tensor([[0.0, 1.0, 0.0, 0.0]]),
+        )
+        (-log_probs[0, 0, 2, 4]).backward()
+
+        self.assertTrue(torch.isfinite(log_probs).all())
+        self.assertTrue(torch.isfinite(decoder.parameter_head.bias.grad).all())
 
 
 if __name__ == "__main__":

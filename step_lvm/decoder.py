@@ -7,6 +7,11 @@ import torch.nn.functional as F
 
 class LinearCellDecoder(nn.Module):
     def __init__(self, d_model, output_hw):
+        """
+        Args:
+            d_model: hidden dim of model/encoder
+            output_hw: logits output size (e.g. (101,101))
+        """
         super().__init__()
         self.output_hw = tuple(output_hw)
         self.classifier = nn.Linear(d_model, self.output_hw[0] * self.output_hw[1])
@@ -18,11 +23,21 @@ class LinearCellDecoder(nn.Module):
 
 class MovementKernelDecoder(nn.Module):
     def __init__(self, d_model, output_hw, num_filters=4):
+        """
+        Args:
+            d_model: hidden dim of model/encoder
+            output_hw: logits output size (e.g. (101,101))
+        """
         super().__init__()
         self.output_hw = tuple(output_hw)
         self.num_filters = int(num_filters)
-        self.parameter_head = nn.Linear(d_model, 5 * self.num_filters)
 
+        # 5 params per gamma/vonmises filter:
+        # (mixture weight, gamma mean, gamma shape, von mises mean, von mises concentration)
+        self.parameter_head = nn.Linear(d_model, 5 * self.num_filters) 
+
+        # compute polar coordinates for 4 samples inside each grid cell
+        # this helps estimate probability density later
         height, width = self.output_hw
         north = (height - 1) / 2 - torch.arange(height, dtype=torch.float32)
         east = torch.arange(width, dtype=torch.float32) - (width - 1) / 2
@@ -42,6 +57,7 @@ class MovementKernelDecoder(nn.Module):
             persistent=False,
         )
 
+        # initialize filters - step lengths logarithmically spaced (in px space)
         if self.num_filters == 1:
             mean_lengths = torch.ones(1)
         else:
@@ -51,16 +67,18 @@ class MovementKernelDecoder(nn.Module):
                 math.log10(max_mean),
                 self.num_filters,
             )
+
+        # initialize the bias for the different components of each filter to sensible priors
         bias = torch.stack(
             [
-                torch.zeros(self.num_filters),
-                torch.log(torch.expm1(mean_lengths - 1e-4)),
-                torch.full(
+                torch.zeros(self.num_filters),                  # mixture weight - prior is uniform
+                torch.log(torch.expm1(mean_lengths - 1e-4)),    # gamma means - init to log-spaced step lengths computed above 
+                torch.full(                                     # gamma shape = 2.0
                     (self.num_filters,),
                     math.log(math.expm1(2.0 - 1e-4)),
                 ),
-                torch.zeros(self.num_filters),
-                torch.full(
+                torch.zeros(self.num_filters),                  # von mises direction - straight ahead
+                torch.full(                                     # von mises concentration = 1.0
                     (self.num_filters,),
                     math.log(math.expm1(1.0)),
                 ),
@@ -71,8 +89,11 @@ class MovementKernelDecoder(nn.Module):
         with torch.no_grad():
             self.parameter_head.bias.copy_(bias.flatten())
 
-    def _transform_parameters(self, query_hidden):
-        raw = self.parameter_head(query_hidden.float()).reshape(
+    def _transform_parameters(self, logits):
+        """
+        Transform logits to filter (gamma/vonmises) parameter values.
+        """
+        raw = logits.reshape(
             -1,
             self.num_filters,
             5,
@@ -90,47 +111,46 @@ class MovementKernelDecoder(nn.Module):
             device_type=query_hidden.device.type,
             enabled=False,
         ):
+            logits = self.parameter_head(query_hidden.float())
             (
                 log_mixture,
                 gamma_mean,
                 gamma_shape,
                 mean_turn,
                 concentration,
-            ) = self._transform_parameters(query_hidden.float())
+            ) = self._transform_parameters(logits)
             start_bearing = torch.atan2(
                 movement_features[..., 0].float(),
                 movement_features[..., 1].float(),
             )
 
+            # filter values -> probability distribution over output grid
             radius = self.subcell_radius[None, None]
             bearing = self.subcell_bearing[None, None]
-            scale = gamma_mean / gamma_shape
             shape = gamma_shape[..., None, None, None]
-            scale = scale[..., None, None, None]
-            log_radius = radius.log()
-            log_gamma = (
-                (shape - 1) * log_radius
-                - radius / scale
-                - torch.lgamma(shape)
-                - shape * scale.log()
-            )
-
-            turn = (
-                bearing
-                - start_bearing[:, None, None, None, None]
-                - mean_turn[..., None, None, None]
-            )
+            rate = (gamma_shape / gamma_mean)[..., None, None, None]
+            direction = (start_bearing[:, None] + mean_turn)[..., None, None, None]
             concentration = concentration[..., None, None, None]
+
+            # don't use torch.distributions.VonMises - NaN gradient issue near 0
             log_i0 = (
                 torch.special.i0e(concentration).log()
                 + concentration.abs()
             )
             log_von_mises = (
-                concentration * turn.cos()
+                concentration * (bearing - direction).cos()
                 - math.log(2 * math.pi)
                 - log_i0
             )
-            log_density = log_gamma + log_von_mises - log_radius
+            log_density = (
+                torch.distributions.Gamma(
+                    shape,
+                    rate,
+                    validate_args=False,
+                ).log_prob(radius)
+                + log_von_mises
+                - radius.log()
+            )
             log_subcells = torch.logsumexp(
                 log_mixture[..., None, None, None] + log_density,
                 dim=1,
@@ -139,11 +159,10 @@ class MovementKernelDecoder(nn.Module):
                 torch.logsumexp(log_subcells, dim=1)
                 - math.log(4)
             )
-            log_cells = log_cells - torch.logsumexp(
+            return F.log_softmax(
                 log_cells.flatten(1),
                 dim=1,
-            )[:, None, None]
-            return log_cells[:, None]
+            ).reshape(-1, 1, *self.output_hw)
 
 
 class _ConditionedResidualBlock(nn.Module):

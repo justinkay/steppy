@@ -14,10 +14,29 @@ from step_lvm.data import (
     ChipDataset,
     StepRecord,
     collate_step_sequences,
+    time_features,
 )
 
 
 EARTH_RADIUS_M = 6_371_000.0
+
+
+class TimeFeaturesTest(unittest.TestCase):
+    def test_uses_local_mean_solar_time(self):
+        features = time_features(
+            pd.Series([pd.Timestamp("2020-01-01 23:00:00")]),
+            pd.Series([30.0]),
+        )
+        expected = torch.tensor(
+            [
+                np.sin(2.0 * np.pi / 24.0),
+                np.cos(2.0 * np.pi / 24.0),
+                np.sin(4.0 * np.pi / 365.25),
+                np.cos(4.0 * np.pi / 365.25),
+            ],
+            dtype=torch.float32,
+        )
+        torch.testing.assert_close(features[0], expected)
 
 
 def make_chip_dataset(start_lon, start_lat, end_lon, end_lat, load_layer):
