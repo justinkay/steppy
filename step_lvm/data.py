@@ -30,13 +30,25 @@ from movebench.layers import REGISTRY
 from movebench.layers.config import load_layers_config
 from movebench.rasters import reproject_to_meters
 from movebench.study import resolve_study_selection
-from movebench.trajectories import INDIVIDUAL_COL, POINT_ID_COL
+from movebench.trajectories import (
+    INDIVIDUAL_COL,
+    LAT_COL,
+    LON_COL,
+    POINT_ID_COL,
+    SET_COL,
+    TIME_COL,
+    bearing_rad,
+    fit_interval_gap_cutoffs,
+    haversine_distance_m,
+    load_trajectories_csv,
+    prepare_interval_step_starts,
+)
 
 
 TAXON_COL = "individual-taxon-canonical-name"
 EARTH_RADIUS_M = 6_371_000.0
 
-DATASET_CACHE_VERSION = 10
+DATASET_CACHE_VERSION = 11
 
 
 class ChipDataset(MoveBenchChipDataset):
@@ -179,6 +191,130 @@ def time_features(timestamps, longitudes):
     )
 
 
+def _incoming_movement_metadata(
+    prepared,
+    steps,
+    *,
+    step_time_s,
+    max_step_length_m,
+):
+    steps = steps.reset_index(drop=True)
+    n = len(steps)
+    incoming_valid = np.zeros(n, dtype=bool)
+    incoming_interval_feature = np.zeros(n, dtype=np.float32)
+    previous_step_length_m = np.zeros(n, dtype=np.float32)
+    start_bearing = np.zeros(n, dtype=np.float32)
+    turn_angle_rad = np.zeros(n, dtype=np.float32)
+
+    starts = prepared.set_index(POINT_ID_COL).loc[
+        steps["point_id_start"].to_numpy()
+    ]
+    start_burst = starts["burst_id"].to_numpy(dtype=np.int64, copy=False)
+    step_times = (
+        pd.to_datetime(steps["timestamp"])
+        .to_numpy(dtype="datetime64[ns]", copy=False)
+        .astype(np.int64, copy=False)
+    )
+    horizon_ns = int(step_time_s) * 1_000_000_000
+
+    for individual, indices in steps.groupby(INDIVIDUAL_COL, sort=False).groups.items():
+        indices = np.asarray(indices, dtype=np.int64)
+        trajectory = prepared.loc[
+            prepared[INDIVIDUAL_COL] == individual
+        ].sort_values([TIME_COL, POINT_ID_COL])
+        raw_times = (
+            trajectory[TIME_COL]
+            .to_numpy(dtype="datetime64[ns]", copy=False)
+            .astype(np.int64, copy=False)
+        )
+        targets = step_times[indices] - horizon_ns
+        insert = np.searchsorted(raw_times, targets, side="left")
+        left = insert - 1
+        right = insert
+        left_valid = left >= 0
+        right_valid = right < len(raw_times)
+        right_rows = np.flatnonzero(right_valid)
+        right_valid[right_rows] &= (
+            raw_times[right[right_rows]] < step_times[indices[right_rows]]
+        )
+
+        max_error = np.iinfo(np.int64).max
+        left_error = np.full(len(indices), max_error, dtype=np.int64)
+        right_error = np.full(len(indices), max_error, dtype=np.int64)
+        left_error[left_valid] = np.abs(
+            raw_times[left[left_valid]] - targets[left_valid]
+        )
+        right_error[right_valid] = np.abs(
+            raw_times[right[right_valid]] - targets[right_valid]
+        )
+        chosen = np.full(len(indices), -1, dtype=np.int64)
+        chosen[left_valid] = left[left_valid]
+        choose_right = right_valid & (right_error <= left_error)
+        chosen[choose_right] = right[choose_right]
+
+        found = chosen >= 0
+        if not found.any():
+            continue
+        output_indices = indices[found]
+        candidates = trajectory.iloc[chosen[found]]
+        intervals_s = (
+            step_times[output_indices] - raw_times[chosen[found]]
+        ) / 1_000_000_000.0
+        incoming_interval_feature[output_indices] = np.log(
+            intervals_s / float(step_time_s)
+        )
+
+        selected = steps.iloc[output_indices]
+        lengths = haversine_distance_m(
+            candidates[LAT_COL].to_numpy(dtype=np.float64, copy=False),
+            candidates[LON_COL].to_numpy(dtype=np.float64, copy=False),
+            selected["start_lat"].to_numpy(dtype=np.float64, copy=False),
+            selected["start_lon"].to_numpy(dtype=np.float64, copy=False),
+        )
+        incoming_bearings = bearing_rad(
+            candidates[LAT_COL].to_numpy(dtype=np.float64, copy=False),
+            candidates[LON_COL].to_numpy(dtype=np.float64, copy=False),
+            selected["start_lat"].to_numpy(dtype=np.float64, copy=False),
+            selected["start_lon"].to_numpy(dtype=np.float64, copy=False),
+        )
+        outgoing_bearings = bearing_rad(
+            selected["start_lat"].to_numpy(dtype=np.float64, copy=False),
+            selected["start_lon"].to_numpy(dtype=np.float64, copy=False),
+            selected["end_lat"].to_numpy(dtype=np.float64, copy=False),
+            selected["end_lon"].to_numpy(dtype=np.float64, copy=False),
+        )
+        turns = (outgoing_bearings - incoming_bearings + np.pi) % (
+            2.0 * np.pi
+        ) - np.pi
+        valid = (
+            candidates["burst_id"].to_numpy(dtype=np.int64, copy=False)
+            == start_burst[output_indices]
+        ) & (
+            np.abs(intervals_s - float(step_time_s))
+            <= float(step_time_s) / 2.0
+        )
+        valid &= (
+            np.isfinite(lengths)
+            & (lengths > 0.0)
+            & (lengths <= float(max_step_length_m))
+            & np.isfinite(incoming_bearings)
+            & np.isfinite(outgoing_bearings)
+        )
+        valid_indices = output_indices[valid]
+        incoming_valid[valid_indices] = True
+        previous_step_length_m[valid_indices] = lengths[valid]
+        start_bearing[valid_indices] = incoming_bearings[valid]
+        turn_angle_rad[valid_indices] = turns[valid]
+
+    return {
+        "incoming_valid": torch.from_numpy(incoming_valid),
+        "incoming_interval_feature": torch.from_numpy(incoming_interval_feature),
+        "previous_step_length_m": torch.from_numpy(previous_step_length_m),
+        "start_bearing": torch.from_numpy(start_bearing),
+        "turn_angle_rad": torch.from_numpy(turn_angle_rad),
+    }
+
+
 def predecessors_for_records(records, *, step_time_ns):
     """Return each record's exact or latest completed predecessor."""
     ordered = sorted(records, key=lambda r: (r.timestamp_ns, r.point_id_start))
@@ -247,7 +383,8 @@ class AllStudyStepSequenceDataset(Dataset):
         for study_id in resolve_study_selection(studies):
             study = Study(study_id)
             timescale = bench_config.resolve_timescale(timescale_key, study_id=study_id)
-            step_time_ns = int(timescale["step_time_s"]) * 1_000_000_000
+            step_time_s = int(timescale["step_time_s"])
+            step_time_ns = step_time_s * 1_000_000_000
             base_config = load_layers_config(paths.repo_root() / str(timescale["layers_config"]))
             alphaearth_config = replace(base_config, layers=["alphaearth_embeddings"])
             plan = REGISTRY.resolve(alphaearth_config)
@@ -255,6 +392,21 @@ class AllStudyStepSequenceDataset(Dataset):
             if not any(tile_dir.glob("index*.json")):
                 self.skipped.append((study_id, f"missing alphaearth_embeddings tile index: {tile_dir}"))
                 continue
+            trajectories = load_trajectories_csv(study.trajectories_path)
+            gap_q = float(plan.step_spec.gap_q)
+            gap_cutoffs = fit_interval_gap_cutoffs(
+                trajectories.loc[trajectories[SET_COL] == "train"],
+                gap_q=gap_q,
+            )
+            prepared = prepare_interval_step_starts(
+                trajectories.loc[
+                    trajectories[SET_COL].isin(self.context_splits)
+                ].copy(),
+                step_time_s=step_time_s,
+                gap_q=gap_q,
+                gap_cutoffs=gap_cutoffs,
+            )
+
             records_by_group = {}
             target_records = set()
 
@@ -300,6 +452,12 @@ class AllStudyStepSequenceDataset(Dataset):
                 self.chips.append(chips)
                 self.meta.append(
                     {
+                        **_incoming_movement_metadata(
+                            prepared,
+                            steps,
+                            step_time_s=step_time_s,
+                            max_step_length_m=chips.step_buffer_m,
+                        ),
                         "study_id": study_id,
                         "step_time_ns": step_time_ns,
                         "time_features": time_features(
@@ -384,7 +542,8 @@ class AllStudyStepSequenceDataset(Dataset):
             )
 
         time = torch.zeros((n, 4), dtype=torch.float32)
-        movement_features = torch.zeros((n, 4), dtype=torch.float32)
+        movement_features = torch.zeros((n, 5), dtype=torch.float32)
+        next_location_features = torch.zeros((n, 3), dtype=torch.float32)
         step_duration_features = torch.zeros((n, 1), dtype=torch.float32)
         first_record = window[0]
         first_meta = self.meta[first_record.chip_idx]
@@ -396,28 +555,25 @@ class AllStudyStepSequenceDataset(Dataset):
             meta = self.meta[record.chip_idx]
             row_idx = int(record.row_idx)
             step_row = self.chips[record.chip_idx].step_starts_df.iloc[row_idx]
-            prev_record = window[t - 1] if t else None
-            if prev_record is None:
-                prev_length_m = 0.0
-                gap_feature = 1.0
-            elif prev_record.timestamp_end_ns == record.timestamp_ns:
-                prev_row = self.chips[prev_record.chip_idx].step_starts_df.iloc[
-                    int(prev_record.row_idx)
-                ]
-                prev_length_m = float(prev_row["step_length_m"])
-                gap_feature = 0.0
-            else:
-                prev_length_m = 0.0
-                gap_feature = 1.0 + math.log1p(
-                    (record.timestamp_ns - prev_record.timestamp_end_ns)
-                    / meta["step_time_ns"]
-                )
+            incoming_valid = bool(meta["incoming_valid"][row_idx])
+            start_bearing = float(meta["start_bearing"][row_idx])
+            turn_angle = float(meta["turn_angle_rad"][row_idx])
+            previous_length = float(meta["previous_step_length_m"][row_idx])
             movement_features[t] = torch.tensor(
                 [
-                    math.sin(float(step_row["start_bearing"])),
-                    math.cos(float(step_row["start_bearing"])),
-                    math.log1p(prev_length_m),
-                    gap_feature,
+                    math.sin(start_bearing) if incoming_valid else 0.0,
+                    math.cos(start_bearing) if incoming_valid else 0.0,
+                    math.log1p(previous_length) if incoming_valid else 0.0,
+                    float(incoming_valid),
+                    float(meta["incoming_interval_feature"][row_idx]),
+                ],
+                dtype=torch.float32,
+            )
+            next_location_features[t] = torch.tensor(
+                [
+                    math.log1p(float(step_row["step_length_m"])),
+                    math.sin(turn_angle) if incoming_valid else 0.0,
+                    math.cos(turn_angle) if incoming_valid else 0.0,
                 ],
                 dtype=torch.float32,
             )
@@ -434,6 +590,7 @@ class AllStudyStepSequenceDataset(Dataset):
             "target_loc_rowmajor": target_loc_rowmajor,
             "real_mask": real_mask,
             "time_features": time,
+            "next_location_features": next_location_features,
             "movement_features": movement_features,
             "step_duration_features": step_duration_features,
             "scale_features": torch.tensor(
@@ -496,6 +653,7 @@ def collate_step_sequences(items):
         "real_mask",
         "time_features",
         "movement_features",
+        "next_location_features",
         "step_duration_features",
     ]
     if "x" in items[0]:

@@ -113,7 +113,7 @@ class HierarchicalTaxonEmbedding(nn.Module):
         return self.proj(taxon_vec)
 
 
-class StepLVMSpacetimeEmbedding(nn.Module):
+class SpacetimeEmbedding(nn.Module):
     """Embed [TAXON, SCALE] prefix plus per-step observed/query/target blocks."""
 
     TAXON = 0
@@ -131,6 +131,7 @@ class StepLVMSpacetimeEmbedding(nn.Module):
         mask_hw,
         max_timesteps,
         num_taxonomy_nodes,
+        next_location_encoding,
     ):
         super().__init__()
         image_h, image_w = image_grid_hw
@@ -142,6 +143,7 @@ class StepLVMSpacetimeEmbedding(nn.Module):
         self.mask_w = mask_w
         self.d_model = d_model
         self.prefix_len = 2
+        self.next_location_encoding = next_location_encoding
 
         self.type_embed = nn.Embedding(7, d_model)
         self.position_embed = nn.Embedding(max_timesteps, d_model)
@@ -152,15 +154,18 @@ class StepLVMSpacetimeEmbedding(nn.Module):
         )
         self.scale_proj = nn.Linear(1, d_model)
         self.time_proj = nn.Linear(4, d_model)
-        self.move_proj = nn.Linear(4, d_model)
+        self.move_proj = nn.Linear(5, d_model)
         self.step_duration_proj = nn.Linear(1, d_model, bias=False)
 
         if image_h * image_w:
             self.img_row_embed = nn.Embedding(image_h, d_model)
             self.img_col_embed = nn.Embedding(image_w, d_model)
-        self.loc_token_embed = nn.Embedding(mask_h * mask_w, d_model)
-        self.loc_row_embed = nn.Embedding(mask_h, d_model)
-        self.loc_col_embed = nn.Embedding(mask_w, d_model)
+        if next_location_encoding == "movement":
+            self.next_location_proj = nn.Linear(3, d_model)
+        else:
+            self.loc_token_embed = nn.Embedding(mask_h * mask_w, d_model)
+            self.loc_row_embed = nn.Embedding(mask_h, d_model)
+            self.loc_col_embed = nn.Embedding(mask_w, d_model)
         self.step_query_embed = nn.Parameter(torch.zeros(d_model))
 
     def forward(
@@ -171,6 +176,7 @@ class StepLVMSpacetimeEmbedding(nn.Module):
         time_features,
         movement_features,
         step_duration_features,
+        next_location_features,
         scale_features,
         taxon_node_ids,
     ):
@@ -243,12 +249,20 @@ class StepLVMSpacetimeEmbedding(nn.Module):
             + token_time
         )
 
-        loc_rows = target_loc_rowmajor // self.mask_w
-        loc_cols = target_loc_rowmajor % self.mask_w
+        if self.next_location_encoding == "movement":
+            geometry = self.next_location_proj(
+                next_location_features.to(device).float()
+            )[:, :, None, :]
+        else:
+            loc_rows = target_loc_rowmajor // self.mask_w
+            loc_cols = target_loc_rowmajor % self.mask_w
+            geometry = (
+                self.loc_token_embed(target_loc_rowmajor)[:, :, None, :]
+                + self.loc_row_embed(loc_rows)[:, :, None, :]
+                + self.loc_col_embed(loc_cols)[:, :, None, :]
+            )
         next_loc_embeds = (
-            self.loc_token_embed(target_loc_rowmajor)[:, :, None, :]
-            + self.loc_row_embed(loc_rows)[:, :, None, :]
-            + self.loc_col_embed(loc_cols)[:, :, None, :]
+            geometry
             + self.step_duration_proj(
                 step_duration_features.to(device).float()
             )[:, :, None, :]
@@ -291,7 +305,7 @@ class StepLVMSpacetimeEmbedding(nn.Module):
         )
 
 
-def make_step_lvm_attention_mask(
+def make_attention_mask(
     num_timesteps,
     num_image_tokens,
     device,
@@ -348,6 +362,7 @@ def _sequence_inputs(batch):
         "time_features": batch["time_features"],
         "movement_features": batch["movement_features"],
         "step_duration_features": batch["step_duration_features"],
+        "next_location_features": batch["next_location_features"],
         "scale_features": batch["scale_features"],
         "taxon_node_ids": batch["taxon_node_ids"],
     }

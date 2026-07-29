@@ -8,12 +8,21 @@ from pyproj import Geod, Transformer
 from rasterio.transform import from_bounds, xy
 
 from movebench.rasters import Raster
+from movebench.trajectories import (
+    INDIVIDUAL_COL,
+    LAT_COL,
+    LON_COL,
+    POINT_ID_COL,
+    TIME_COL,
+    bearing_rad,
+)
 
 from step_lvm.data import (
     AllStudyStepSequenceDataset,
     ChipDataset,
     StepRecord,
     collate_step_sequences,
+    _incoming_movement_metadata,
     time_features,
 )
 
@@ -82,6 +91,11 @@ def make_sequence_dataset(chip, include_environment):
     dataset.chips = [chip]
     dataset.meta = [
         {
+            "incoming_valid": torch.zeros(1, dtype=torch.bool),
+            "incoming_interval_feature": torch.zeros(1),
+            "previous_step_length_m": torch.zeros(1),
+            "start_bearing": torch.zeros(1),
+            "turn_angle_rad": torch.zeros(1),
             "study_id": "study",
             "step_time_ns": step_time_ns,
             "time_features": torch.zeros(1, 4),
@@ -92,6 +106,180 @@ def make_sequence_dataset(chip, include_environment):
     ]
     dataset.band_ids = ["alphaearth_embeddings.A00"]
     return dataset
+
+
+class IncomingMovementTest(unittest.TestCase):
+    def test_direct_backward_geometry_timing_and_validity(self):
+        base = pd.Timestamp("2020-01-01")
+        rows = [
+            ("direct", 1, 0, 0.0, 0.0, 1),
+            ("direct", 2, 50, -0.001, 0.001, 1),
+            ("direct", 3, 60, 0.0, 0.001, 1),
+            ("off", 10, 0, 0.0, 0.0, 1),
+            ("off", 11, 70, 0.0, 0.001, 1),
+            ("long", 20, 0, 0.0, 0.0, 1),
+            ("long", 21, 780, 0.0, 0.001, 2),
+            ("out", 30, 0, 0.0, 0.0, 1),
+            ("out", 31, 120, 0.0, 0.001, 1),
+            ("none", 40, 0, 0.0, 0.0, 1),
+            ("far", 50, 0, 0.0, 0.0, 1),
+            ("far", 51, 60, 0.0, 0.02, 1),
+            ("tie", 60, 0, 0.0, -0.001, 1),
+            ("tie", 61, 20, -0.001, 0.0, 1),
+            ("tie", 62, 70, 0.0, 0.0, 1),
+        ]
+        prepared = pd.DataFrame(
+            rows,
+            columns=[
+                INDIVIDUAL_COL,
+                POINT_ID_COL,
+                "minutes",
+                LON_COL,
+                LAT_COL,
+                "burst_id",
+            ],
+        )
+        prepared[TIME_COL] = base + pd.to_timedelta(
+            prepared.pop("minutes"), unit="m"
+        )
+        start_ids = [3, 11, 21, 31, 40, 51, 62]
+        starts = prepared.set_index(POINT_ID_COL).loc[start_ids]
+        steps = pd.DataFrame(
+            {
+                INDIVIDUAL_COL: starts[INDIVIDUAL_COL].to_numpy(),
+                "point_id_start": start_ids,
+                "timestamp": starts[TIME_COL].to_numpy(),
+                "start_lon": starts[LON_COL].to_numpy(),
+                "start_lat": starts[LAT_COL].to_numpy(),
+                "end_lon": starts[LON_COL].to_numpy() + 0.001,
+                "end_lat": starts[LAT_COL].to_numpy(),
+                "step_length_m": np.full(len(starts), 100.0),
+            }
+        )
+
+        metadata = _incoming_movement_metadata(
+            prepared,
+            steps,
+            step_time_s=3600,
+            max_step_length_m=1_000.0,
+        )
+
+        np.testing.assert_array_equal(
+            metadata["incoming_valid"].numpy(),
+            [True, True, False, False, False, False, True],
+        )
+        torch.testing.assert_close(
+            metadata["incoming_interval_feature"],
+            torch.tensor(
+                [0.0, np.log(7 / 6), np.log(13), np.log(2), 0.0, 0.0, np.log(5 / 6)],
+                dtype=torch.float32,
+            ),
+        )
+        invalid = torch.tensor([2, 3, 4, 5])
+        for key in (
+            "previous_step_length_m",
+            "start_bearing",
+            "turn_angle_rad",
+        ):
+            self.assertTrue(
+                torch.equal(metadata[key][invalid], torch.zeros(4))
+            )
+
+        self.assertAlmostEqual(float(metadata["start_bearing"][0]), 0.0, places=5)
+        self.assertAlmostEqual(
+            float(metadata["turn_angle_rad"][0]), np.pi / 2, places=4
+        )
+        self.assertAlmostEqual(
+            float(metadata["start_bearing"][-1]), np.pi / 2, places=5
+        )
+        raw_immediate_bearing = float(
+            bearing_rad(
+                np.array([0.001]),
+                np.array([-0.001]),
+                np.array([0.001]),
+                np.array([0.0]),
+            )[0]
+        )
+        delta = (raw_immediate_bearing - metadata["start_bearing"][0] + np.pi) % (
+            2 * np.pi
+        ) - np.pi
+        self.assertAlmostEqual(abs(float(delta)), np.pi / 2, places=5)
+        self.assertNotIn(1, steps["point_id_start"].tolist())
+        for value in metadata.values():
+            if torch.is_floating_point(value):
+                self.assertTrue(torch.isfinite(value).all())
+
+    def test_record_features_do_not_depend_on_window_position(self):
+        base = pd.Timestamp("2020-01-01")
+        step_time_ns = 3_600_000_000_000
+        records = [
+            StepRecord(
+                chip_idx=0,
+                row_idx=0,
+                point_id_start=1,
+                point_id_end=2,
+                timestamp_ns=int(base.value),
+                timestamp_end_ns=int(base.value) + step_time_ns,
+                burst_id=1,
+            ),
+            StepRecord(
+                chip_idx=0,
+                row_idx=1,
+                point_id_start=2,
+                point_id_end=3,
+                timestamp_ns=int(base.value) + step_time_ns,
+                timestamp_end_ns=int(base.value) + 2 * step_time_ns,
+                burst_id=1,
+            ),
+        ]
+        chip = MagicMock()
+        chip.target_rowmajor.side_effect = lambda row_idx: row_idx
+        chip.step_starts_df = pd.DataFrame(
+            {"step_length_m": [10.0, 20.0]}
+        )
+        chip.pixel_size_m = 100.0
+        dataset = object.__new__(AllStudyStepSequenceDataset)
+        dataset.include_environment = False
+        dataset.windows = [records[1]]
+        dataset.prev_records = {
+            records[0]: None,
+            records[1]: records[0],
+        }
+        dataset.chips = [chip]
+        dataset.meta = [
+            {
+                "incoming_valid": torch.tensor([True, True]),
+                "incoming_interval_feature": torch.tensor([0.0, np.log(1.1)]),
+                "previous_step_length_m": torch.tensor([5.0, 7.0]),
+                "start_bearing": torch.tensor([0.1, 0.2]),
+                "turn_angle_rad": torch.tensor([0.3, 0.4]),
+                "study_id": "study",
+                "step_time_ns": step_time_ns,
+                "time_features": torch.arange(8, dtype=torch.float32).reshape(
+                    2, 4
+                ),
+                "taxon_node_ids": torch.zeros(2, 7, dtype=torch.long),
+                "individual_id": ["individual", "individual"],
+                "taxon_name": ["taxon", "taxon"],
+            }
+        ]
+        dataset.band_ids = ["band"]
+
+        dataset.sequence_len = 1
+        as_first = dataset[0]
+        dataset.sequence_len = 2
+        as_interior = dataset[0]
+
+        for key in (
+            "movement_features",
+            "next_location_features",
+            "time_features",
+            "step_duration_features",
+            "target_loc_rowmajor",
+        ):
+            torch.testing.assert_close(
+                as_first[key][0], as_interior[key][-1]
+            )
 
 
 class ChipDatasetProjectionTest(unittest.TestCase):
@@ -205,6 +393,12 @@ class ChipDatasetProjectionTest(unittest.TestCase):
         self.assertNotIn("x", batch)
         self.assertNotIn("map_valid", batch)
         self.assertEqual(batch["target_loc_rowmajor"].shape, (1, 1))
+        self.assertEqual(batch["movement_features"].shape, (1, 1, 5))
+        self.assertEqual(batch["next_location_features"].shape, (1, 1, 3))
+        self.assertTrue(torch.isfinite(batch["movement_features"]).all())
+        self.assertTrue(
+            torch.isfinite(batch["next_location_features"]).all()
+        )
 
 
 if __name__ == "__main__":

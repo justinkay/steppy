@@ -3,7 +3,7 @@ import unittest
 import torch
 import torch.nn as nn
 
-from step_lvm.encoder import make_step_lvm_attention_mask
+from step_lvm.encoder import make_attention_mask
 from step_lvm.model import QuerySplitTransformerEncoderLayer
 
 
@@ -52,7 +52,7 @@ class QuerySplitAttentionTest(unittest.TestCase):
                 seq_len = 2 + num_timesteps * (num_image_tokens + 4)
                 dense_input = torch.randn(2, seq_len, d_model, requires_grad=True)
                 split_input = dense_input.detach().clone().requires_grad_()
-                blocked = ~make_step_lvm_attention_mask(
+                blocked = ~make_attention_mask(
                     num_timesteps, num_image_tokens, dense_input.device
                 )
 

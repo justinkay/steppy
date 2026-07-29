@@ -6,8 +6,8 @@ import torch
 
 from step_lvm.encoder import (
     TrajectoryEncoder,
-    StepLVMSpacetimeEmbedding,
-    make_step_lvm_attention_mask,
+    SpacetimeEmbedding,
+    make_attention_mask,
 )
 from step_lvm.model import StepLVMAutoregressiveTransformer
 from step_lvm.training import (
@@ -33,6 +33,7 @@ def make_args(
     decoder,
     *,
     image_stem="vitc",
+    next_location_encoding="movement",
     num_filters=2,
     sequence_len=2,
 ):
@@ -40,6 +41,7 @@ def make_args(
         encoder=encoder,
         decoder=decoder,
         image_stem=image_stem,
+        next_location_encoding=next_location_encoding,
         vit_patch_size=16,
         num_filters=num_filters,
         sequence_len=sequence_len,
@@ -52,8 +54,11 @@ def make_args(
 
 def make_batch(output_hw, *, include_environment, batch_size=1, timesteps=2):
     height, width = output_hw
-    movement = torch.zeros(batch_size, timesteps, 4)
+    movement = torch.zeros(batch_size, timesteps, 5)
     movement[..., 1] = 1
+    movement[..., 3] = 1
+    next_location = torch.zeros(batch_size, timesteps, 3)
+    next_location[..., 2] = 1
     batch = {
         "target_loc_rowmajor": (
             torch.arange(batch_size * timesteps).reshape(
@@ -69,6 +74,7 @@ def make_batch(output_hw, *, include_environment, batch_size=1, timesteps=2):
         ),
         "time_features": torch.zeros(batch_size, timesteps, 4),
         "movement_features": movement,
+        "next_location_features": next_location,
         "step_duration_features": torch.zeros(
             batch_size,
             timesteps,
@@ -100,14 +106,17 @@ def make_batch(output_hw, *, include_environment, batch_size=1, timesteps=2):
     return batch
 
 
-def make_trajectory_encoder(d_model=32, timesteps=3):
+def make_trajectory_encoder(
+    d_model=32, timesteps=3, next_location_encoding="movement"
+):
     return TrajectoryEncoder(
-        StepLVMSpacetimeEmbedding(
+        SpacetimeEmbedding(
             d_model=d_model,
             image_grid_hw=(0, 0),
             mask_hw=(17, 17),
             max_timesteps=timesteps,
             num_taxonomy_nodes=8,
+            next_location_encoding=next_location_encoding,
         )
     ).eval()
 
@@ -122,6 +131,7 @@ class EncoderIntegrationTest(unittest.TestCase):
         )
 
         out = encoder(batch)
+        state = encoder.state_dict()
 
         self.assertEqual(out["sequence"].shape, (1, 14, 32))
         torch.testing.assert_close(
@@ -131,16 +141,43 @@ class EncoderIntegrationTest(unittest.TestCase):
         self.assertEqual(encoder.num_image_tokens, 0)
         self.assertNotIn(
             "sequence_builder.img_row_embed.weight",
-            encoder.state_dict(),
+            state,
         )
         self.assertNotIn(
             "sequence_builder.img_col_embed.weight",
-            encoder.state_dict(),
+            state,
+        )
+        self.assertIn("sequence_builder.next_location_proj.weight", state)
+        for table in ("loc_token", "loc_row", "loc_col"):
+            self.assertNotIn(f"sequence_builder.{table}_embed.weight", state)
+
+    def test_categorical_trajectory_sequence_layout(self):
+        encoder = make_trajectory_encoder(
+            next_location_encoding="categorical"
+        )
+        batch = make_batch(
+            (17, 17),
+            include_environment=False,
+            timesteps=3,
         )
 
-    def test_trajectory_causality(self):
+        out = encoder(batch)
+        state = encoder.state_dict()
+
+        self.assertEqual(out["sequence"].shape, (1, 14, 32))
+        torch.testing.assert_close(
+            out["step_query_positions"],
+            torch.tensor([4, 8, 12]),
+        )
+        self.assertNotIn("sequence_builder.next_location_proj.weight", state)
+        for table in ("loc_token", "loc_row", "loc_col"):
+            self.assertIn(f"sequence_builder.{table}_embed.weight", state)
+
+    def _assert_trajectory_causality(self, encoding):
         torch.manual_seed(0)
-        encoder = make_trajectory_encoder()
+        encoder = make_trajectory_encoder(
+            next_location_encoding=encoding
+        )
         model = StepLVMAutoregressiveTransformer(
             d_model=32,
             n_heads=4,
@@ -153,7 +190,7 @@ class EncoderIntegrationTest(unittest.TestCase):
             dropout=0.0,
             num_filters=2,
         ).eval()
-        attention_allowed = make_step_lvm_attention_mask(
+        attention_allowed = make_attention_mask(
             3,
             0,
             torch.device("cpu"),
@@ -165,7 +202,12 @@ class EncoderIntegrationTest(unittest.TestCase):
                 include_environment=False,
                 timesteps=3,
             )
-            batch["target_loc_rowmajor"] = targets
+            if encoding == "categorical":
+                batch["target_loc_rowmajor"] = targets
+            else:
+                batch["next_location_features"] = (
+                    targets.float().unsqueeze(-1).expand(-1, -1, 3)
+                )
             encoded = encoder(batch)
             return model(
                 encoded["sequence"],
@@ -220,6 +262,11 @@ class EncoderIntegrationTest(unittest.TestCase):
             0,
         )
 
+    def test_trajectory_causality(self):
+        for encoding in ("movement", "categorical"):
+            with self.subTest(encoding=encoding):
+                self._assert_trajectory_causality(encoding)
+
     def test_movement_forward_batch_trains_every_timestep(self):
         dataset = SimpleNamespace(
             band_ids=["band"],
@@ -255,18 +302,48 @@ class EncoderIntegrationTest(unittest.TestCase):
         self.assertTrue(torch.isfinite(gradient).all())
         self.assertGreater(float(gradient.abs().sum()), 0)
 
+    def test_invalid_incoming_geometry_is_finite(self):
+        dataset = SimpleNamespace(band_ids=["band"], output_hw=(9, 9))
+        parts = build_model_parts(
+            dataset,
+            FakeTaxonomy(),
+            make_args("trajectory", "movement"),
+            torch.device("cpu"),
+        )
+        batch = make_batch(
+            (9, 9), include_environment=False, timesteps=2
+        )
+        batch["movement_features"].zero_()
+        batch["movement_features"][..., 4] = torch.log(
+            torch.tensor(13.0)
+        )
+        batch["next_location_features"].zero_()
+        batch["next_location_features"][..., 0] = torch.log1p(
+            torch.tensor(5.0)
+        )
+
+        out = forward_batch(parts, batch, torch.device("cpu"))
+
+        self.assertTrue(torch.isfinite(out["next_step_logits"]).all())
+        self.assertTrue(torch.isfinite(out["loss"]))
+
     def test_encoder_decoder_compatibility_matrix(self):
         taxonomy = FakeTaxonomy()
         configurations = [
-            ("trajectory", "linear", "vitc", (17, 17)),
-            ("trajectory", "movement", "vitc", (17, 17)),
-            ("spatial", "linear", "vitc", (17, 17)),
-            ("spatial", "movement", "vitc", (17, 17)),
-            ("spatial", "movement", "vit_patch", (16, 16)),
-            ("spatial", "unet", "vitc", (17, 17)),
+            (encoding, *configuration)
+            for encoding in ("movement", "categorical")
+            for configuration in (
+                ("trajectory", "linear", "vitc", (17, 17)),
+                ("trajectory", "movement", "vitc", (17, 17)),
+                ("spatial", "linear", "vitc", (17, 17)),
+                ("spatial", "movement", "vitc", (17, 17)),
+                ("spatial", "movement", "vit_patch", (16, 16)),
+                ("spatial", "unet", "vitc", (17, 17)),
+            )
         ]
-        for encoder, decoder, image_stem, output_hw in configurations:
+        for encoding, encoder, decoder, image_stem, output_hw in configurations:
             with self.subTest(
+                encoding=encoding,
                 encoder=encoder,
                 decoder=decoder,
                 image_stem=image_stem,
@@ -282,6 +359,7 @@ class EncoderIntegrationTest(unittest.TestCase):
                         encoder,
                         decoder,
                         image_stem=image_stem,
+                        next_location_encoding=encoding,
                     ),
                     torch.device("cpu"),
                 )
@@ -343,14 +421,67 @@ class EncoderIntegrationTest(unittest.TestCase):
                 torch.device("cpu"),
             )
 
-    def test_version4_checkpoint_round_trips_both_movement_encoders(self):
+    def test_categorical_linear_weights_are_tied(self):
+        dataset = SimpleNamespace(band_ids=["band"], output_hw=(101, 101))
+        parts = build_model_parts(
+            dataset,
+            FakeTaxonomy(),
+            make_args(
+                "trajectory",
+                "linear",
+                next_location_encoding="categorical",
+            ),
+            torch.device("cpu"),
+        )
+        shared = parts["encoder"].sequence_builder.loc_token_embed.weight
+        classifier = parts[
+            "step_lvm_model"
+        ].decoder.classifier.weight
+
+        self.assertIs(classifier, shared)
+        self.assertEqual(classifier.data_ptr(), shared.data_ptr())
+        parameters = list(parts.parameters())
+        self.assertEqual(sum(value is shared for value in parameters), 1)
+        self.assertEqual(shared.numel(), 7_834_368)
+        unique_count = sum(value.numel() for value in parameters)
+        hypothetical_untied_count = unique_count + shared.numel()
+        self.assertEqual(
+            hypothetical_untied_count - unique_count,
+            7_834_368,
+        )
+
+        optimizer = torch.optim.AdamW(parts.parameters(), lr=1e-3)
+        optimizer_parameters = [
+            value
+            for group in optimizer.param_groups
+            for value in group["params"]
+        ]
+        self.assertEqual(
+            sum(value is shared for value in optimizer_parameters), 1
+        )
+        batch = make_batch(
+            (101, 101), include_environment=False, timesteps=2
+        )
+        before = shared.detach().clone()
+        out = forward_batch(parts, batch, torch.device("cpu"))
+        out["loss"].backward()
+        self.assertTrue(torch.isfinite(shared.grad).all())
+        self.assertGreater(float(shared.grad.abs().sum()), 0)
+        optimizer.step()
+        self.assertFalse(torch.equal(shared, before))
+
+    def test_version5_checkpoint_round_trips_both_encodings(self):
         taxonomy = FakeTaxonomy()
-        self.assertEqual(CHECKPOINT_VERSION, 4)
+        self.assertEqual(CHECKPOINT_VERSION, 5)
         self.assertEqual(MODEL_KEYS, ("encoder", "step_lvm_model"))
 
         with tempfile.TemporaryDirectory() as directory:
-            for encoder in ("trajectory", "spatial"):
-                with self.subTest(encoder=encoder):
+            for encoding, decoder in (
+                ("movement", "movement"),
+                ("categorical", "linear"),
+            ):
+                with self.subTest(encoding=encoding, decoder=decoder):
+                    encoder = "trajectory"
                     torch.manual_seed(0)
                     dataset = SimpleNamespace(
                         band_ids=["band"],
@@ -358,12 +489,13 @@ class EncoderIntegrationTest(unittest.TestCase):
                     )
                     args = make_args(
                         encoder,
-                        "movement",
+                        decoder,
                         sequence_len=1,
+                        next_location_encoding=encoding,
                     )
                     batch = make_batch(
                         (17, 17),
-                        include_environment=encoder == "spatial",
+                        include_environment=False,
                         timesteps=1,
                     )
                     parts = build_model_parts(
@@ -372,6 +504,12 @@ class EncoderIntegrationTest(unittest.TestCase):
                         args,
                         torch.device("cpu"),
                     )
+                    if encoding == "categorical":
+                        self.assertIs(
+                            parts["encoder"].sequence_builder.loc_token_embed.weight,
+                            parts["step_lvm_model"].decoder.classifier.weight,
+                        )
+
                     optimizer = torch.optim.AdamW(
                         parts.parameters(),
                         lr=1e-3,
@@ -391,12 +529,11 @@ class EncoderIntegrationTest(unittest.TestCase):
                             torch.device("cpu"),
                         )["next_step_logits"]
 
-                    checkpoint_path = (
-                        f"{directory}/{encoder}_movement.pt"
-                    )
+                    checkpoint_path = f"{directory}/{encoding}_{decoder}.pt"
                     config = {
                         "encoder": encoder,
-                        "decoder": "movement",
+                        "decoder": decoder,
+                        "next_location_encoding": encoding,
                         "num_filters": 2,
                     }
                     save_checkpoint(
@@ -413,7 +550,7 @@ class EncoderIntegrationTest(unittest.TestCase):
                     _, checkpoint = load_checkpoint(checkpoint_path)
                     self.assertEqual(
                         checkpoint["checkpoint_version"],
-                        4,
+                        5,
                     )
                     self.assertEqual(checkpoint["config"], config)
 
@@ -423,6 +560,18 @@ class EncoderIntegrationTest(unittest.TestCase):
                         args,
                         torch.device("cpu"),
                     )
+                    restored_shared = (
+                        restored_parts[
+                            "encoder"
+                        ].sequence_builder.loc_token_embed.weight
+                        if encoding == "categorical"
+                        else None
+                    )
+                    if restored_shared is not None:
+                        self.assertIs(
+                            restored_parts["step_lvm_model"].decoder.classifier.weight,
+                            restored_shared,
+                        )
                     restored_optimizer = torch.optim.AdamW(
                         restored_parts.parameters(),
                         lr=1e-3,
@@ -432,6 +581,11 @@ class EncoderIntegrationTest(unittest.TestCase):
                         restored_parts,
                         restored_optimizer,
                     )
+                    if restored_shared is not None:
+                        self.assertIs(
+                            restored_parts["step_lvm_model"].decoder.classifier.weight,
+                            restored_shared,
+                        )
                     restored_parts.eval()
                     with torch.no_grad():
                         actual = forward_batch(
@@ -465,16 +619,16 @@ class EncoderIntegrationTest(unittest.TestCase):
                                     value,
                                 )
 
-            version3_path = f"{directory}/version3.pt"
+            version4_path = f"{directory}/version4.pt"
             torch.save(
-                {"checkpoint_version": 3},
-                version3_path,
+                {"checkpoint_version": 4},
+                version4_path,
             )
             with self.assertRaisesRegex(
                 ValueError,
                 "unsupported checkpoint format",
             ):
-                load_checkpoint(version3_path)
+                load_checkpoint(version4_path)
 
 
 if __name__ == "__main__":

@@ -8,8 +8,8 @@ import torch.nn.functional as F
 from step_lvm.decoder import LinearCellDecoder, QueryConditionedUNetDecoder
 from step_lvm.encoder import (
     AlphaEarthViTCStem,
-    StepLVMSpacetimeEmbedding,
-    make_step_lvm_attention_mask,
+    SpacetimeEmbedding,
+    make_attention_mask,
 )
 from step_lvm.model import StepLVMAutoregressiveTransformer
 from step_lvm.training import build_model_parts, load_checkpoint
@@ -21,12 +21,13 @@ class UNetDecoderTest(unittest.TestCase):
         batch_size, num_timesteps, d_model = 1, 3, 32
         image_grid_hw = (2, 2)
         num_image_tokens = image_grid_hw[0] * image_grid_hw[1]
-        embedder = StepLVMSpacetimeEmbedding(
+        embedder = SpacetimeEmbedding(
             d_model=d_model,
             image_grid_hw=image_grid_hw,
             mask_hw=(17, 17),
             max_timesteps=num_timesteps,
             num_taxonomy_nodes=8,
+            next_location_encoding="categorical",
         ).eval()
         model = StepLVMAutoregressiveTransformer(
             d_model=d_model,
@@ -44,8 +45,9 @@ class UNetDecoderTest(unittest.TestCase):
         )
         embedding_inputs = {
             "time_features": torch.randn(batch_size, num_timesteps, 4),
-            "movement_features": torch.randn(batch_size, num_timesteps, 4),
+            "movement_features": torch.randn(batch_size, num_timesteps, 5),
             "step_duration_features": torch.randn(batch_size, num_timesteps, 1),
+            "next_location_features": torch.randn(batch_size, num_timesteps, 3),
             "scale_features": torch.randn(batch_size, 1),
             "taxon_node_ids": torch.zeros(batch_size, 7, dtype=torch.long),
         }
@@ -55,7 +57,7 @@ class UNetDecoderTest(unittest.TestCase):
             torch.randn(num_timesteps, 256, 3, 3),
         )
         image = torch.randn(num_timesteps, 3, 17, 17)
-        attention_allowed = make_step_lvm_attention_mask(
+        attention_allowed = make_attention_mask(
             num_timesteps, num_image_tokens, torch.device("cpu")
         )
 
@@ -118,7 +120,7 @@ class UNetDecoderTest(unittest.TestCase):
             + num_image_tokens
             + 2
         )
-        attention_allowed = make_step_lvm_attention_mask(
+        attention_allowed = make_attention_mask(
             num_timesteps, num_image_tokens, torch.device("cpu")
         )
         bt = batch_size * num_timesteps
@@ -204,7 +206,7 @@ class UNetDecoderTest(unittest.TestCase):
         loss_mask = torch.tensor([[True, True, False], [True, False, False]])
         out = model(
             sequence,
-            make_step_lvm_attention_mask(
+            make_attention_mask(
                 num_timesteps, num_image_tokens, torch.device("cpu")
             ),
             step_query_positions,
@@ -305,7 +307,7 @@ class UNetDecoderTest(unittest.TestCase):
         sequence = torch.randn(1, 2 + 2 * 8, 32)
         out = model(
             sequence,
-            make_step_lvm_attention_mask(2, 4, torch.device("cpu")),
+            make_attention_mask(2, 4, torch.device("cpu")),
             torch.tensor([8, 16]),
         )
         self.assertIsInstance(model.decoder, LinearCellDecoder)
@@ -318,6 +320,7 @@ class UNetDecoderTest(unittest.TestCase):
             decoder="unet",
             encoder="spatial",
             image_stem="vit_patch",
+            next_location_encoding="movement",
         )
         with self.assertRaisesRegex(
             ValueError, "decoder 'unet' requires image_stem 'vitc'"

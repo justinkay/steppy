@@ -79,6 +79,11 @@ def parse_args():
         default=defaults.IMAGE_STEM,
     )
     parser.add_argument(
+        "--next-location-encoding",
+        choices=("movement", "categorical"),
+        default=defaults.NEXT_LOCATION_ENCODING,
+    )
+    parser.add_argument(
         "--decoder",
         choices=("linear", "unet", "movement"),
         default=defaults.DECODER,

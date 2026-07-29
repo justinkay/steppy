@@ -64,7 +64,7 @@ class MovementKernelDecoderTest(unittest.TestCase):
         torch.testing.assert_close(kappa[0, 0], torch.tensor(concentration))
 
         movement_features = torch.tensor(
-            [[math.sin(start_bearing), math.cos(start_bearing), 0.0, 0.0]]
+            [[math.sin(start_bearing), math.cos(start_bearing), 0.0, 1.0, 0.0]]
         )
         with torch.no_grad():
             actual = decoder(torch.zeros(1, d_model), movement_features).exp()[0, 0]
@@ -125,8 +125,8 @@ class MovementKernelDecoderTest(unittest.TestCase):
         query = torch.randn(2, 4)
         movement = torch.tensor(
             [
-                [0.0, 1.0, 0.0, 0.0],
-                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0, 1.0, 0.0],
             ]
         )
         with torch.no_grad():
@@ -151,7 +151,7 @@ class MovementKernelDecoderTest(unittest.TestCase):
         decoder = MovementKernelDecoder(4, (9, 9), num_filters=2)
         query = torch.randn(1, 4, requires_grad=True)
         movement = torch.tensor(
-            [[math.sin(0.2), math.cos(0.2), 0.0, 0.0]]
+            [[math.sin(0.2), math.cos(0.2), 0.0, 1.0, 0.0]]
         )
 
         loss = -decoder(query, movement)[0, 0, 2, 7]
@@ -181,7 +181,7 @@ class MovementKernelDecoderTest(unittest.TestCase):
 
         log_probs = decoder(
             torch.ones(1, 1),
-            torch.tensor([[0.0, 1.0, 0.0, 0.0]]),
+            torch.tensor([[0.0, 1.0, 0.0, 1.0, 0.0]]),
         )
         (-log_probs[0, 0, 2, 4]).backward()
 

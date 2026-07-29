@@ -23,6 +23,7 @@ SEED = 0
 TAXONOMY_CSV = Path("taxonomy_mappings.csv")
 
 ENCODER = "spatial"
+NEXT_LOCATION_ENCODING = "movement"
 IMAGE_STEM = "vitc"
 VIT_PATCH_SIZE = 16
 DECODER = "unet"

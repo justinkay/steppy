@@ -13,16 +13,16 @@ from step_lvm.encoder import (
     AlphaEarthViTCStem,
     AlphaEarthViTPatchStem,
     SpatialEncoder,
-    StepLVMSpacetimeEmbedding,
+    SpacetimeEmbedding,
     TrajectoryEncoder,
     VITC_HIDDEN_DIM,
-    make_step_lvm_attention_mask,
+    make_attention_mask,
 )
 from step_lvm.model import StepLVMAutoregressiveTransformer
 
 
 MODEL_KEYS = ("encoder", "step_lvm_model")
-CHECKPOINT_VERSION = 4
+CHECKPOINT_VERSION = 5
 
 
 class EpochShuffleSampler(Sampler):
@@ -73,50 +73,59 @@ def build_model_parts(dataset, taxonomy, args, device):
                 torch.zeros(1, channels, height, width, device=device)
             )
         _, hidden_dim, grid_h, grid_w = feature_map.shape
-        sequence_builder = StepLVMSpacetimeEmbedding(
+        sequence_builder = SpacetimeEmbedding(
             d_model=hidden_dim,
             image_grid_hw=(grid_h, grid_w),
             mask_hw=(height, width),
             max_timesteps=args.sequence_len,
             num_taxonomy_nodes=taxonomy.num_nodes,
+            next_location_encoding=args.next_location_encoding,
         )
         encoder = SpatialEncoder(stem, sequence_builder)
     else:
         hidden_dim = VITC_HIDDEN_DIM
         grid_h, grid_w = 0, 0
-        encoder = TrajectoryEncoder(
-            StepLVMSpacetimeEmbedding(
-                d_model=hidden_dim,
-                image_grid_hw=(grid_h, grid_w),
-                mask_hw=(height, width),
-                max_timesteps=args.sequence_len,
-                num_taxonomy_nodes=taxonomy.num_nodes,
-            )
+        sequence_builder = SpacetimeEmbedding(
+            d_model=hidden_dim,
+            image_grid_hw=(grid_h, grid_w),
+            mask_hw=(height, width),
+            max_timesteps=args.sequence_len,
+            num_taxonomy_nodes=taxonomy.num_nodes,
+            next_location_encoding=args.next_location_encoding,
+        )
+        encoder = TrajectoryEncoder(sequence_builder)
+
+    encoder = encoder.to(device)
+    step_lvm_model = StepLVMAutoregressiveTransformer(
+        d_model=hidden_dim,
+        n_heads=args.n_heads,
+        n_layers=args.n_layers,
+        mlp_ratio=args.mlp_ratio,
+        mask_hw=(height, width),
+        image_grid_hw=(grid_h, grid_w),
+        decoder=args.decoder,
+        input_channels=channels,
+        dropout=args.dropout,
+        num_filters=args.num_filters,
+    ).to(device)
+
+    if (
+        args.next_location_encoding == "categorical"
+        and args.decoder == "linear"
+    ):
+        sequence_builder.loc_token_embed.weight = (
+            step_lvm_model.decoder.classifier.weight
         )
 
     return torch.nn.ModuleDict(
-        {
-            "encoder": encoder.to(device),
-            "step_lvm_model": StepLVMAutoregressiveTransformer(
-                d_model=hidden_dim,
-                n_heads=args.n_heads,
-                n_layers=args.n_layers,
-                mlp_ratio=args.mlp_ratio,
-                mask_hw=(height, width),
-                image_grid_hw=(grid_h, grid_w),
-                decoder=args.decoder,
-                input_channels=channels,
-                dropout=args.dropout,
-                num_filters=args.num_filters,
-            ).to(device),
-        }
+        {"encoder": encoder, "step_lvm_model": step_lvm_model}
     )
 
 
 @lru_cache(maxsize=4)
 def cached_attention_mask(num_timesteps, num_image_tokens, device):
     device = torch.device(device)
-    return make_step_lvm_attention_mask(num_timesteps, num_image_tokens, device)
+    return make_attention_mask(num_timesteps, num_image_tokens, device)
 
 
 def forward_batch(

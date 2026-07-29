@@ -6,6 +6,9 @@ import torch.nn.functional as F
 
 
 class LinearCellDecoder(nn.Module):
+    """
+    Treat every output cell (in e.g. a 101x101 array) as an independent output.
+    """
     def __init__(self, d_model, output_hw):
         """
         Args:
@@ -22,6 +25,9 @@ class LinearCellDecoder(nn.Module):
 
 
 class MovementKernelDecoder(nn.Module):
+    """
+    Predict next-step as a mixture of k gamma/von-mises distributions.
+    """
     def __init__(self, d_model, output_hw, num_filters=4):
         """
         Args:
