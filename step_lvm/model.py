@@ -7,7 +7,43 @@ from step_lvm.decoder import DecoderFeatures
 from step_lvm.sequence import StepSequenceLayout
 
 
-class StepLVMTransformerEncoderLayer(nn.TransformerEncoderLayer):
+def build_transformer_encoder(d_model,
+        n_heads,
+        n_layers,
+        mlp_ratio,
+        layout: StepSequenceLayout,
+        dropout=0.1,):
+
+    if layout.num_image_tokens:
+        encoder_layer = TrajAndMapTransformerEncoderLayer(
+            d_model=d_model,
+            nhead=n_heads,
+            dim_feedforward=int(d_model * mlp_ratio),
+            dropout=dropout,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
+            layout=layout,
+        )
+    else:
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=n_heads,
+            dim_feedforward=int(d_model * mlp_ratio),
+            dropout=dropout,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
+        )
+
+    return nn.TransformerEncoder(
+        encoder_layer,
+        num_layers=n_layers,
+        norm=nn.LayerNorm(d_model),
+    )
+    
+
+class TrajAndMapTransformerEncoderLayer(nn.TransformerEncoderLayer):
     """Transformer layer that evaluates map and non-map query rows separately."""
 
     def __init__(self, *args, layout: StepSequenceLayout, **kwargs):
@@ -120,56 +156,7 @@ class StepLVMTransformerEncoderLayer(nn.TransformerEncoderLayer):
         return x + self._ff_block(self.norm2(x))
 
 
-class StepLVMTransformer(nn.Module):
-    """Decoder-only transformer for Step-LVM visual sentences."""
-
-    def __init__(
-        self,
-        d_model,
-        n_heads,
-        n_layers,
-        mlp_ratio,
-        layout: StepSequenceLayout,
-        dropout=0.1,
-    ):
-        super().__init__()
-        self.layout = layout
-        if layout.num_image_tokens:
-            encoder_layer = StepLVMTransformerEncoderLayer(
-                d_model=d_model,
-                nhead=n_heads,
-                dim_feedforward=int(d_model * mlp_ratio),
-                dropout=dropout,
-                activation="gelu",
-                batch_first=True,
-                norm_first=True,
-                layout=layout,
-            )
-        else:
-            encoder_layer = nn.TransformerEncoderLayer(
-                d_model=d_model,
-                nhead=n_heads,
-                dim_feedforward=int(d_model * mlp_ratio),
-                dropout=dropout,
-                activation="gelu",
-                batch_first=True,
-                norm_first=True,
-            )
-        self.transformer = nn.TransformerEncoder(
-            encoder_layer,
-            num_layers=n_layers,
-            norm=nn.LayerNorm(d_model),
-        )
-
-    def forward(self, sequence):
-        num_timesteps = self.layout.num_timesteps(sequence.shape[1])
-        attention_allowed = self.layout.attention_allowed(
-            num_timesteps, sequence.device
-        )
-        return self.transformer(sequence, mask=~attention_allowed)
-
-
-class StepLVM(nn.Module):
+class Steppy(nn.Module):
     def __init__(self, encoder, transformer, decoder):
         super().__init__()
         self.encoder = encoder
@@ -179,9 +166,18 @@ class StepLVM(nn.Module):
 
     def forward(self, batch) -> dict[str, torch.Tensor]:
         encoded = self.encoder(batch)
-        hidden = self.transformer(encoded.sequence)
+
+        num_timesteps = self.layout.num_timesteps(encoded.sequence.shape[1])
+        attention_mask = self.layout.attention_mask(
+            num_timesteps, encoded.sequence.device
+        )
+        hidden = self.transformer(
+            encoded.sequence,
+            mask=attention_mask,
+            is_causal=False,
+        )
+
         batch_size = hidden.shape[0]
-        num_timesteps = self.layout.num_timesteps(hidden.shape[1])
         step_query_positions = self.layout.step_query_positions(
             num_timesteps, hidden.device
         )
@@ -202,6 +198,7 @@ class StepLVM(nn.Module):
                 h=self.layout.image_h,
                 w=self.layout.image_w,
             )
+        del hidden
         features = DecoderFeatures(
             query_hidden=query_hidden_flat,
             movement_features=rearrange(
@@ -216,7 +213,6 @@ class StepLVM(nn.Module):
             batch_size, num_timesteps, *self.decoder.output_hw
         )
         return {
-            "hidden": hidden,
             "query_hidden": query_hidden,
             "next_step_logits": next_step_heatmaps.flatten(2),
             "next_step_heatmaps": next_step_heatmaps,

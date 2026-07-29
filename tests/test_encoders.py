@@ -7,7 +7,7 @@ import torch.nn as nn
 
 from step_lvm.decoder import LinearCellDecoder, MovementKernelDecoder
 from step_lvm.encoder import TrajectoryEncoder
-from step_lvm.model import StepLVM, StepLVMTransformer
+from step_lvm.model import Steppy, build_transformer_encoder
 from step_lvm.sequence import StepSequenceBuilder, StepSequenceLayout
 from step_lvm.training import (
     CHECKPOINT_VERSION,
@@ -177,9 +177,9 @@ class EncoderIntegrationTest(unittest.TestCase):
         encoder = make_trajectory_encoder(
             next_location_encoding=encoding
         )
-        model = StepLVM(
+        model = Steppy(
             encoder,
-            StepLVMTransformer(
+            build_transformer_encoder(
                 d_model=32,
                 n_heads=4,
                 n_layers=2,
@@ -271,7 +271,7 @@ class EncoderIntegrationTest(unittest.TestCase):
             args,
             torch.device("cpu"),
         )
-        self.assertIsInstance(model, StepLVM)
+        self.assertIsInstance(model, Steppy)
         self.assertEqual(
             tuple(name for name, _ in model.named_children()),
             ("encoder", "transformer", "decoder"),
@@ -355,12 +355,12 @@ class EncoderIntegrationTest(unittest.TestCase):
                     ),
                     torch.device("cpu"),
                 )
-                self.assertIsInstance(model, StepLVM)
+                self.assertIsInstance(model, Steppy)
                 self.assertEqual(
                     tuple(name for name, _ in model.named_children()),
                     ("encoder", "transformer", "decoder"),
                 )
-                self.assertIs(model.transformer.layout, model.encoder.layout)
+                self.assertIs(model.layout, model.encoder.layout)
                 batch = make_batch(
                     output_hw,
                     include_environment=encoder == "spatial",

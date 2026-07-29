@@ -6,6 +6,28 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+def build_decoder(
+    decoder_type,           # {linear, movement, unet}
+    d_model,                # model hidden dim
+    output_hw,              # e.g. (101,101)
+    *,
+    classifier_weight=None, # for decoder_type='linear' only, if weight sharing with encoder
+    input_channels=None,    # for decoder_type='unet' only
+    num_filters=4,          # for decoder_type='movement' only
+):
+    if decoder_type == "linear":
+        return LinearCellDecoder(
+            d_model, output_hw, classifier_weight=classifier_weight
+        )
+    if decoder_type == "movement":
+        return MovementKernelDecoder(
+            d_model, output_hw, num_filters=num_filters
+        )
+    if decoder_type == "unet":
+        return ViTCQueryConditionedUNetDecoder(d_model, input_channels, output_hw)
+    raise ValueError(f"Unknown decoder: {decoder_type}")
+
+
 @dataclass
 class DecoderFeatures:
     query_hidden: torch.Tensor

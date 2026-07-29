@@ -59,10 +59,10 @@ class StepSequenceLayout:
         )
 
     @lru_cache(maxsize=4)
-    def attention_allowed(
+    def attention_mask(
         self, num_timesteps: int, device: torch.device
     ) -> torch.Tensor:
-        """Return the allowed-attention mask for the Step-LVM token layout."""
+        """Return the blocked-attention mask for the Step-LVM token layout."""
         seq_len = self.sequence_length(num_timesteps)
         allowed = torch.zeros(
             seq_len,
@@ -97,7 +97,7 @@ class StepSequenceLayout:
             ] = True
             allowed[image_positions, image_positions] = True
 
-        return allowed
+        return ~allowed
 
 
 class HierarchicalTaxonEmbedding(nn.Module):

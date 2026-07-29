@@ -11,7 +11,7 @@ from step_lvm.decoder import (
     ViTCQueryConditionedUNetDecoder,
 )
 from step_lvm.encoder import AlphaEarthViTCStem, EncoderOutput
-from step_lvm.model import StepLVM, StepLVMTransformer
+from step_lvm.model import Steppy, build_transformer_encoder
 from step_lvm.sequence import StepSequenceBuilder, StepSequenceLayout
 from step_lvm.training import build_model, forward_batch, load_checkpoint
 
@@ -32,7 +32,7 @@ class _PreencodedEncoder(torch.nn.Module):
 class UNetDecoderTest(unittest.TestCase):
     @staticmethod
     def _model(layout, decoder, n_layers=1):
-        transformer = StepLVMTransformer(
+        transformer = build_transformer_encoder(
             d_model=32,
             n_heads=4,
             n_layers=n_layers,
@@ -40,7 +40,7 @@ class UNetDecoderTest(unittest.TestCase):
             layout=layout,
             dropout=0.0,
         )
-        return StepLVM(_PreencodedEncoder(layout), transformer, decoder).eval()
+        return Steppy(_PreencodedEncoder(layout), transformer, decoder).eval()
 
     def _causal_outputs(self, first_targets, second_targets):
         torch.manual_seed(0)
@@ -88,13 +88,19 @@ class UNetDecoderTest(unittest.TestCase):
                 }
             )
 
+        hidden_outputs = []
+        handle = model.transformer.register_forward_hook(
+            lambda _module, _inputs, output: hidden_outputs.append(output)
+        )
         with torch.no_grad():
-            return forward(first_targets), forward(second_targets)
+            first = forward(first_targets)
+            second = forward(second_targets)
+        handle.remove()
+        return first, second, hidden_outputs
 
     @staticmethod
-    def _image_states(out):
+    def _image_states(hidden):
         layout = StepSequenceLayout((2, 2))
-        hidden = out["hidden"]
         timestep_hidden = hidden[:, layout.PREFIX_LEN :].reshape(
             hidden.shape[0],
             layout.num_timesteps(hidden.shape[1]),
@@ -144,6 +150,7 @@ class UNetDecoderTest(unittest.TestCase):
                 }
             )
 
+        self.assertNotIn("hidden", out)
         self.assertEqual(out["next_step_logits"].shape, (2, 3, 10201))
         self.assertEqual(out["next_step_heatmaps"].shape, (2, 3, 101, 101))
         self.assertTrue(torch.isfinite(out["next_step_logits"]).all())
@@ -238,12 +245,12 @@ class UNetDecoderTest(unittest.TestCase):
         torch.testing.assert_close(final_out["loss"], final_loss)
 
     def test_current_and_future_targets_do_not_leak(self):
-        base, changed = self._causal_outputs(
+        base, changed, hidden = self._causal_outputs(
             torch.tensor([[0, 1, 2]]),
             torch.tensor([[0, 288, 287]]),
         )
-        base_images = self._image_states(base)
-        changed_images = self._image_states(changed)
+        base_images = self._image_states(hidden[0])
+        changed_images = self._image_states(hidden[1])
 
         torch.testing.assert_close(
             base_images[:, 1], changed_images[:, 1], rtol=0, atol=0
@@ -262,12 +269,12 @@ class UNetDecoderTest(unittest.TestCase):
         )
 
     def test_past_target_conditions_future_prediction(self):
-        base, changed = self._causal_outputs(
+        base, changed, hidden = self._causal_outputs(
             torch.tensor([[0, 1, 2]]),
             torch.tensor([[288, 1, 2]]),
         )
-        base_images = self._image_states(base)
-        changed_images = self._image_states(changed)
+        base_images = self._image_states(hidden[0])
+        changed_images = self._image_states(hidden[1])
 
         torch.testing.assert_close(
             base_images[:, 0], changed_images[:, 0], rtol=0, atol=0

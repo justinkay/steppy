@@ -9,19 +9,14 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import Sampler
 
-from step_lvm.decoder import (
-    LinearCellDecoder,
-    MovementKernelDecoder,
-    ViTCQueryConditionedUNetDecoder,
-)
+from step_lvm.decoder import build_decoder
 from step_lvm.encoder import (
     AlphaEarthViTCStem,
     AlphaEarthViTPatchStem,
-    SpatialEncoder,
-    TrajectoryEncoder,
     VITC_HIDDEN_DIM,
+    build_encoder,
 )
-from step_lvm.model import StepLVM, StepLVMTransformer
+from step_lvm.model import Steppy, build_transformer_encoder
 from step_lvm.sequence import StepSequenceBuilder, StepSequenceLayout
 
 
@@ -51,11 +46,8 @@ class EpochShuffleSampler(Sampler):
 def build_model(dataset, taxonomy, args, device):
     channels = len(dataset.band_ids) + 1
     height, width = dataset.output_hw
-    if args.encoder not in ("trajectory", "spatial"):
-        raise ValueError(f"Unknown encoder: {args.encoder}")
-    if args.decoder == "unet" and args.encoder != "spatial":
-        raise ValueError("decoder 'unet' requires encoder 'spatial'")
-
+    
+    stem = None
     if args.encoder == "spatial":
         if args.decoder == "unet" and args.image_stem != "vitc":
             raise ValueError("decoder 'unet' requires image_stem 'vitc'")
@@ -89,41 +81,31 @@ def build_model(dataset, taxonomy, args, device):
         num_taxonomy_nodes=taxonomy.num_nodes,
         next_location_encoding=args.next_location_encoding,
     )
-    if args.decoder == "linear":
-        classifier_weight = (
-            sequence_builder.loc_token_embed.weight
-            if args.next_location_encoding == "categorical"
-            else None
-        )
-        decoder = LinearCellDecoder(
-            hidden_dim,
-            (height, width),
-            classifier_weight=classifier_weight,
-        )
-    elif args.decoder == "movement":
-        decoder = MovementKernelDecoder(
-            hidden_dim,
-            (height, width),
-            num_filters=args.num_filters,
-        )
-    elif args.decoder == "unet":
-        decoder = ViTCQueryConditionedUNetDecoder(
-            hidden_dim,
-            channels,
-            (height, width),
-        )
-    else:
-        raise ValueError(f"Unknown decoder: {args.decoder}")
 
-    if args.encoder == "spatial":
-        encoder = SpatialEncoder(
-            stem,
-            sequence_builder,
-            include_spatial_features=decoder.requires_spatial_features,
-        )
-    else:
-        encoder = TrajectoryEncoder(sequence_builder)
-    transformer = StepLVMTransformer(
+    # if using linear decoder, share weights with categorical encoder
+    classifier_weight = (
+        sequence_builder.loc_token_embed.weight
+        if args.decoder == "linear" and args.next_location_encoding == "categorical"
+        else None
+    )
+
+    decoder = build_decoder(
+        args.decoder,
+        hidden_dim,
+        (height, width),
+        classifier_weight=classifier_weight,
+        input_channels=channels,
+        num_filters=args.num_filters,
+    )
+
+    encoder = build_encoder(
+        args.encoder,
+        sequence_builder,
+        image_stem=stem,
+        include_multiscale_features=decoder.requires_spatial_features,
+    )
+
+    transformer = build_transformer_encoder(
         d_model=hidden_dim,
         n_heads=args.n_heads,
         n_layers=args.n_layers,
@@ -131,7 +113,8 @@ def build_model(dataset, taxonomy, args, device):
         layout=encoder.layout,
         dropout=args.dropout,
     )
-    return StepLVM(encoder, transformer, decoder).to(device)
+
+    return Steppy(encoder, transformer, decoder).to(device)
 
 
 def forward_batch(

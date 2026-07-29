@@ -8,6 +8,20 @@ from einops import rearrange
 from step_lvm.sequence import StepSequenceBuilder
 
 
+def build_encoder(
+    encoder_type, sequence_builder, *, image_stem=None, include_multiscale_features=False
+):
+    if encoder_type == "spatial":
+        return SpatialEncoder(
+            image_stem,
+            sequence_builder,
+            include_multiscale_features=include_multiscale_features,
+        )
+    if encoder_type == "trajectory":
+        return TrajectoryEncoder(sequence_builder)
+    raise ValueError(f"Unknown encoder: {encoder_type}")
+
+
 # ViT-C-18GF from arXiv:2106.14881 / facebookresearch/pycls, adapted from RGB to 64 channels.
 VITC_MODEL = "18GF"
 VITC_HIDDEN_DIM = 768
@@ -113,13 +127,13 @@ class SpatialEncoder(nn.Module):
         self,
         image_stem,
         sequence_builder: StepSequenceBuilder,
-        include_spatial_features=False,
+        include_multiscale_features=False,
     ):
         super().__init__()
         self.image_stem = image_stem
         self.sequence_builder = sequence_builder
         self.layout = sequence_builder.layout
-        self.include_spatial_features = include_spatial_features
+        self.include_spatial_features = include_multiscale_features
 
     def forward(self, batch) -> EncoderOutput:
         input_image = torch.cat(

@@ -3,7 +3,7 @@ import unittest
 import torch
 import torch.nn as nn
 
-from step_lvm.model import StepLVMTransformerEncoderLayer
+from step_lvm.model import TrajAndMapTransformerEncoderLayer
 from step_lvm.sequence import StepSequenceLayout
 
 
@@ -32,7 +32,7 @@ class QuerySplitAttentionTest(unittest.TestCase):
                     norm_first=True,
                 )
                 torch.manual_seed(0)
-                split_layer = StepLVMTransformerEncoderLayer(
+                split_layer = TrajAndMapTransformerEncoderLayer(
                     d_model=d_model,
                     nhead=num_heads,
                     dim_feedforward=32,
@@ -58,10 +58,14 @@ class QuerySplitAttentionTest(unittest.TestCase):
                 seq_len = layout.sequence_length(num_timesteps)
                 dense_input = torch.randn(2, seq_len, d_model, requires_grad=True)
                 split_input = dense_input.detach().clone().requires_grad_()
-                allowed = layout.attention_allowed(
+                blocked = layout.attention_mask(
                     num_timesteps, dense_input.device
                 )
-                blocked = ~allowed
+                self.assertIs(
+                    blocked,
+                    layout.attention_mask(num_timesteps, dense_input.device),
+                )
+                allowed = ~blocked
 
                 def allowed_columns(row):
                     return set(allowed[row].nonzero().flatten().tolist())
@@ -95,8 +99,12 @@ class QuerySplitAttentionTest(unittest.TestCase):
                         set(range(location_pos + 1)),
                     )
 
-                dense_out = dense(dense_input, mask=blocked)
-                split_out = split(split_input, mask=blocked)
+                dense_out = dense(
+                    dense_input, mask=blocked, is_causal=False
+                )
+                split_out = split(
+                    split_input, mask=blocked, is_causal=False
+                )
                 torch.testing.assert_close(split_out, dense_out, rtol=1e-5, atol=1e-6)
 
                 output_grad = torch.randn_like(dense_out)
