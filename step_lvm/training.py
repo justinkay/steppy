@@ -3,26 +3,29 @@ import os
 import tempfile
 import uuid
 from contextlib import contextmanager
-from functools import lru_cache
 from pathlib import Path
 
 import torch
+import torch.nn.functional as F
 from torch.utils.data import Sampler
 
+from step_lvm.decoder import (
+    LinearCellDecoder,
+    MovementKernelDecoder,
+    ViTCQueryConditionedUNetDecoder,
+)
 from step_lvm.encoder import (
     AlphaEarthViTCStem,
     AlphaEarthViTPatchStem,
     SpatialEncoder,
-    SpacetimeEmbedding,
     TrajectoryEncoder,
     VITC_HIDDEN_DIM,
-    make_attention_mask,
 )
-from step_lvm.model import StepLVMAutoregressiveTransformer
+from step_lvm.model import StepLVM, StepLVMTransformer
+from step_lvm.sequence import StepSequenceBuilder, StepSequenceLayout
 
 
-MODEL_KEYS = ("encoder", "step_lvm_model")
-CHECKPOINT_VERSION = 5
+CHECKPOINT_VERSION = 6
 
 
 class EpochShuffleSampler(Sampler):
@@ -45,7 +48,7 @@ class EpochShuffleSampler(Sampler):
         return len(self.dataset) - self.start_index
 
 
-def build_model_parts(dataset, taxonomy, args, device):
+def build_model(dataset, taxonomy, args, device):
     channels = len(dataset.band_ids) + 1
     height, width = dataset.output_hw
     if args.encoder not in ("trajectory", "spatial"):
@@ -73,63 +76,66 @@ def build_model_parts(dataset, taxonomy, args, device):
                 torch.zeros(1, channels, height, width, device=device)
             )
         _, hidden_dim, grid_h, grid_w = feature_map.shape
-        sequence_builder = SpacetimeEmbedding(
-            d_model=hidden_dim,
-            image_grid_hw=(grid_h, grid_w),
-            mask_hw=(height, width),
-            max_timesteps=args.sequence_len,
-            num_taxonomy_nodes=taxonomy.num_nodes,
-            next_location_encoding=args.next_location_encoding,
-        )
-        encoder = SpatialEncoder(stem, sequence_builder)
     else:
         hidden_dim = VITC_HIDDEN_DIM
         grid_h, grid_w = 0, 0
-        sequence_builder = SpacetimeEmbedding(
-            d_model=hidden_dim,
-            image_grid_hw=(grid_h, grid_w),
-            mask_hw=(height, width),
-            max_timesteps=args.sequence_len,
-            num_taxonomy_nodes=taxonomy.num_nodes,
-            next_location_encoding=args.next_location_encoding,
-        )
-        encoder = TrajectoryEncoder(sequence_builder)
 
-    encoder = encoder.to(device)
-    step_lvm_model = StepLVMAutoregressiveTransformer(
+    layout = StepSequenceLayout((grid_h, grid_w))
+    sequence_builder = StepSequenceBuilder(
+        d_model=hidden_dim,
+        layout=layout,
+        mask_hw=(height, width),
+        max_timesteps=args.sequence_len,
+        num_taxonomy_nodes=taxonomy.num_nodes,
+        next_location_encoding=args.next_location_encoding,
+    )
+    if args.decoder == "linear":
+        classifier_weight = (
+            sequence_builder.loc_token_embed.weight
+            if args.next_location_encoding == "categorical"
+            else None
+        )
+        decoder = LinearCellDecoder(
+            hidden_dim,
+            (height, width),
+            classifier_weight=classifier_weight,
+        )
+    elif args.decoder == "movement":
+        decoder = MovementKernelDecoder(
+            hidden_dim,
+            (height, width),
+            num_filters=args.num_filters,
+        )
+    elif args.decoder == "unet":
+        decoder = ViTCQueryConditionedUNetDecoder(
+            hidden_dim,
+            channels,
+            (height, width),
+        )
+    else:
+        raise ValueError(f"Unknown decoder: {args.decoder}")
+
+    if args.encoder == "spatial":
+        encoder = SpatialEncoder(
+            stem,
+            sequence_builder,
+            include_spatial_features=decoder.requires_spatial_features,
+        )
+    else:
+        encoder = TrajectoryEncoder(sequence_builder)
+    transformer = StepLVMTransformer(
         d_model=hidden_dim,
         n_heads=args.n_heads,
         n_layers=args.n_layers,
         mlp_ratio=args.mlp_ratio,
-        mask_hw=(height, width),
-        image_grid_hw=(grid_h, grid_w),
-        decoder=args.decoder,
-        input_channels=channels,
+        layout=encoder.layout,
         dropout=args.dropout,
-        num_filters=args.num_filters,
-    ).to(device)
-
-    if (
-        args.next_location_encoding == "categorical"
-        and args.decoder == "linear"
-    ):
-        sequence_builder.loc_token_embed.weight = (
-            step_lvm_model.decoder.classifier.weight
-        )
-
-    return torch.nn.ModuleDict(
-        {"encoder": encoder, "step_lvm_model": step_lvm_model}
     )
-
-
-@lru_cache(maxsize=4)
-def cached_attention_mask(num_timesteps, num_image_tokens, device):
-    device = torch.device(device)
-    return make_attention_mask(num_timesteps, num_image_tokens, device)
+    return StepLVM(encoder, transformer, decoder).to(device)
 
 
 def forward_batch(
-    parts,
+    model,
     batch,
     device,
     *,
@@ -141,7 +147,7 @@ def forward_batch(
         key: value.to(device, non_blocking=True) if torch.is_tensor(value) else value
         for key, value in batch.items()
     }
-    B, T = batch["real_mask"].shape
+    B, _ = batch["real_mask"].shape
     real_mask = batch["real_mask"].bool()
     loss_mask = real_mask
     if loss_final_only:
@@ -153,34 +159,17 @@ def forward_batch(
         dtype=amp_dtype,
         enabled=use_amp,
     ):
-        encoder_out = parts["encoder"](
-            batch,
-            return_spatial_features=parts[
-                "step_lvm_model"
-            ].requires_spatial_features,
+        out = model(batch)
+        target_loc_rowmajor = batch["target_loc_rowmajor"]
+        if target_loc_rowmajor.ndim == 1:
+            target_loc_rowmajor = target_loc_rowmajor[None, :].expand(B, -1)
+        target_loc_rowmajor = target_loc_rowmajor.long()
+        out["target_loc_rowmajor"] = target_loc_rowmajor
+        out["loss"] = F.cross_entropy(
+            out["next_step_logits"][loss_mask],
+            target_loc_rowmajor[loss_mask],
         )
-        attention_allowed = cached_attention_mask(
-            T,
-            parts["encoder"].num_image_tokens,
-            device,
-        )
-        decoder_inputs = {
-            key: encoder_out[key]
-            for key in ("image_skips", "image")
-            if key in encoder_out
-        }
-        if parts["step_lvm_model"].requires_movement_features:
-            decoder_inputs["movement_features"] = batch[
-                "movement_features"
-            ]
-        return parts["step_lvm_model"](
-            sequence=encoder_out["sequence"],
-            attention_allowed=attention_allowed,
-            step_query_positions=encoder_out["step_query_positions"],
-            target_loc_rowmajor=batch["target_loc_rowmajor"].long(),
-            loss_mask=loss_mask,
-            **decoder_inputs,
-        )
+    return out
 
 
 @contextmanager
@@ -233,7 +222,7 @@ def load_checkpoint(path):
 
 def save_checkpoint(
     path,
-    parts,
+    model,
     optimizer,
     taxonomy,
     config,
@@ -258,14 +247,13 @@ def save_checkpoint(
             "config": config,
             "taxonomy": taxonomy.to_dict(),
             "optimizer": optimizer.state_dict(),
-            **{key: parts[key].state_dict() for key in MODEL_KEYS},
+            "model": model.state_dict(),
         },
     )
 
 
-def restore_checkpoint(checkpoint, parts, optimizer=None):
-    for key in MODEL_KEYS:
-        parts[key].load_state_dict(checkpoint[key])
+def restore_checkpoint(checkpoint, model, optimizer=None):
+    model.load_state_dict(checkpoint["model"])
     if optimizer is not None:
         optimizer.load_state_dict(checkpoint["optimizer"])
 

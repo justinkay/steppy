@@ -14,7 +14,7 @@ from step_lvm.data import (
 )
 from step_lvm.taxonomy import TaxonomyVocabulary
 from step_lvm.training import (
-    build_model_parts,
+    build_model,
     forward_batch,
     load_checkpoint,
     replace_hardlink,
@@ -64,7 +64,7 @@ def main():
     step = int(checkpoint["step"])
     taxonomy = TaxonomyVocabulary.from_dict(checkpoint["taxonomy"])
     device = torch.device("cuda")
-    parts = None
+    model = None
     losses = {}
     num_examples = {}
     previews = {}
@@ -72,11 +72,11 @@ def main():
     for split in args.validation_splits:
         context_splits = [args.train_split, split]
         dataset = load_dataset(args, taxonomy, split, context_splits)
-        if parts is None:
-            parts = build_model_parts(dataset, taxonomy, args, device)
-            restore_checkpoint(checkpoint, parts)
+        if model is None:
+            model = build_model(dataset, taxonomy, args, device)
+            restore_checkpoint(checkpoint, model)
             del checkpoint
-            parts.eval()
+            model.eval()
         if args.val_examples:
             generator = torch.Generator().manual_seed(0)
             count = min(args.val_examples, len(dataset))
@@ -101,7 +101,7 @@ def main():
             for batch in loader:
                 n = int(batch["real_mask"].shape[0])
                 out = forward_batch(
-                    parts, batch, device, use_amp=True, loss_final_only=True
+                    model, batch, device, use_amp=True, loss_final_only=True
                 )
                 total_loss += float(out["loss"].detach().cpu()) * n
                 total_examples += n

@@ -21,7 +21,7 @@ from step_lvm.taxonomy import TaxonomyVocabulary, load_taxonomy_vocabulary
 from step_lvm.training import (
     EpochShuffleSampler,
     append_jsonl,
-    build_model_parts,
+    build_model,
     forward_batch,
     load_checkpoint,
     replace_hardlink,
@@ -207,11 +207,11 @@ def main():
         loader_kwargs["persistent_workers"] = args.persistent_workers
         loader_kwargs["prefetch_factor"] = args.prefetch_factor
     train_loader = DataLoader(train_dataset, **loader_kwargs)
-    parts = build_model_parts(train_dataset, taxonomy, args, device)
-    optimizer = torch.optim.AdamW(parts.parameters(), lr=args.lr)
+    model = build_model(train_dataset, taxonomy, args, device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
 
     if checkpoint:
-        restore_checkpoint(checkpoint, parts, optimizer)
+        restore_checkpoint(checkpoint, model, optimizer)
         torch.set_rng_state(checkpoint["torch_rng_state"])
         if device.type == "cuda":
             torch.cuda.set_rng_state_all(checkpoint["cuda_rng_states"])
@@ -223,7 +223,7 @@ def main():
     print(f"validation_splits={args.validation_splits} val_examples={args.val_examples}")
 
     for epoch in range(start_epoch, args.epochs):
-        parts.train()
+        model.train()
         batch_start = start_batch if epoch == start_epoch else 0
         sampler.set_epoch(epoch, batch_start * args.batch_size)
         batches = iter(train_loader)
@@ -237,7 +237,7 @@ def main():
             optimizer.zero_grad(set_to_none=True)
             if args.timing_every:
                 t1 = timer(device)
-            out = forward_batch(parts, batch, device, use_amp=use_amp)
+            out = forward_batch(model, batch, device, use_amp=use_amp)
             if args.timing_every:
                 t2 = timer(device)
                 timings["forward_s"] = t2 - t1
@@ -247,7 +247,7 @@ def main():
                 timings["backward_s"] = t3 - t2
             if args.grad_clip:
                 torch.nn.utils.clip_grad_norm_(
-                    parts.parameters(), args.grad_clip
+                    model.parameters(), args.grad_clip
                 )
             optimizer.step()
             if args.timing_every:
@@ -297,7 +297,7 @@ def main():
                 snapshot = checkpoints_dir / f"step_{global_step}.pt"
                 save_checkpoint(
                     snapshot,
-                    parts,
+                    model,
                     optimizer,
                     taxonomy,
                     config,

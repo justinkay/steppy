@@ -5,43 +5,62 @@ from types import SimpleNamespace
 import torch
 import torch.nn.functional as F
 
-from step_lvm.decoder import LinearCellDecoder, QueryConditionedUNetDecoder
-from step_lvm.encoder import (
-    AlphaEarthViTCStem,
-    SpacetimeEmbedding,
-    make_attention_mask,
+from step_lvm.decoder import (
+    DecoderFeatures,
+    LinearCellDecoder,
+    ViTCQueryConditionedUNetDecoder,
 )
-from step_lvm.model import StepLVMAutoregressiveTransformer
-from step_lvm.training import build_model_parts, load_checkpoint
+from step_lvm.encoder import AlphaEarthViTCStem, EncoderOutput
+from step_lvm.model import StepLVM, StepLVMTransformer
+from step_lvm.sequence import StepSequenceBuilder, StepSequenceLayout
+from step_lvm.training import build_model, forward_batch, load_checkpoint
+
+
+class _PreencodedEncoder(torch.nn.Module):
+    def __init__(self, layout):
+        super().__init__()
+        self.layout = layout
+
+    def forward(self, batch):
+        return EncoderOutput(
+            sequence=batch["sequence"],
+            input_image=batch.get("input_image"),
+            spatial_skips=batch.get("spatial_skips"),
+        )
 
 
 class UNetDecoderTest(unittest.TestCase):
+    @staticmethod
+    def _model(layout, decoder, n_layers=1):
+        transformer = StepLVMTransformer(
+            d_model=32,
+            n_heads=4,
+            n_layers=n_layers,
+            mlp_ratio=2,
+            layout=layout,
+            dropout=0.0,
+        )
+        return StepLVM(_PreencodedEncoder(layout), transformer, decoder).eval()
+
     def _causal_outputs(self, first_targets, second_targets):
         torch.manual_seed(0)
         batch_size, num_timesteps, d_model = 1, 3, 32
-        image_grid_hw = (2, 2)
-        num_image_tokens = image_grid_hw[0] * image_grid_hw[1]
-        embedder = SpacetimeEmbedding(
+        layout = StepSequenceLayout((2, 2))
+        embedder = StepSequenceBuilder(
             d_model=d_model,
-            image_grid_hw=image_grid_hw,
+            layout=layout,
             mask_hw=(17, 17),
             max_timesteps=num_timesteps,
             num_taxonomy_nodes=8,
             next_location_encoding="categorical",
         ).eval()
-        model = StepLVMAutoregressiveTransformer(
-            d_model=d_model,
-            n_heads=4,
+        model = self._model(
+            layout,
+            ViTCQueryConditionedUNetDecoder(d_model, 3, (17, 17)),
             n_layers=2,
-            mlp_ratio=2,
-            mask_hw=(17, 17),
-            image_grid_hw=image_grid_hw,
-            decoder="unet",
-            input_channels=3,
-            dropout=0.0,
-        ).eval()
+        )
         image_tokens = torch.randn(
-            batch_size, num_timesteps, num_image_tokens, d_model
+            batch_size, num_timesteps, layout.num_image_tokens, d_model
         )
         embedding_inputs = {
             "time_features": torch.randn(batch_size, num_timesteps, 4),
@@ -51,26 +70,22 @@ class UNetDecoderTest(unittest.TestCase):
             "scale_features": torch.randn(batch_size, 1),
             "taxon_node_ids": torch.zeros(batch_size, 7, dtype=torch.long),
         }
-        image_skips = (
+        spatial_skips = (
             torch.randn(num_timesteps, 64, 9, 9),
             torch.randn(num_timesteps, 128, 5, 5),
             torch.randn(num_timesteps, 256, 3, 3),
         )
-        image = torch.randn(num_timesteps, 3, 17, 17)
-        attention_allowed = make_attention_mask(
-            num_timesteps, num_image_tokens, torch.device("cpu")
-        )
+        input_image = torch.randn(num_timesteps, 3, 17, 17)
 
         def forward(targets):
-            sequence, _, step_query_positions, _ = embedder(
-                image_tokens, targets, **embedding_inputs
-            )
+            sequence = embedder(image_tokens, targets, **embedding_inputs)
             return model(
-                sequence,
-                attention_allowed,
-                step_query_positions,
-                image_skips=image_skips,
-                image=image,
+                {
+                    "sequence": sequence,
+                    "movement_features": embedding_inputs["movement_features"],
+                    "spatial_skips": spatial_skips,
+                    "input_image": input_image,
+                }
             )
 
         with torch.no_grad():
@@ -78,8 +93,15 @@ class UNetDecoderTest(unittest.TestCase):
 
     @staticmethod
     def _image_states(out):
-        hidden = out["hidden"][:, 2:].reshape(1, 3, 8, 32)
-        return hidden[:, :, 2:6]
+        layout = StepSequenceLayout((2, 2))
+        hidden = out["hidden"]
+        timestep_hidden = hidden[:, layout.PREFIX_LEN :].reshape(
+            hidden.shape[0],
+            layout.num_timesteps(hidden.shape[1]),
+            layout.block_len,
+            hidden.shape[-1],
+        )
+        return timestep_hidden[:, :, layout.image_slice]
 
     def test_vitc_stem_returns_expected_pyramid(self):
         stem = AlphaEarthViTCStem(65, 768).eval()
@@ -99,42 +121,27 @@ class UNetDecoderTest(unittest.TestCase):
 
     def test_unet_returns_logits_for_every_timestep(self):
         batch_size, num_timesteps, d_model = 2, 3, 32
-        num_image_tokens = 4
-        model = StepLVMAutoregressiveTransformer(
-            d_model=d_model,
-            n_heads=4,
-            n_layers=1,
-            mlp_ratio=2,
-            mask_hw=(101, 101),
-            image_grid_hw=(2, 2),
-            decoder="unet",
-            input_channels=3,
-            dropout=0.0,
-        ).eval()
+        layout = StepSequenceLayout((2, 2))
+        model = self._model(
+            layout,
+            ViTCQueryConditionedUNetDecoder(d_model, 3, (101, 101)),
+        )
         sequence = torch.randn(
-            batch_size, 2 + num_timesteps * (num_image_tokens + 4), d_model
-        )
-        step_query_positions = (
-            2
-            + torch.arange(num_timesteps) * (num_image_tokens + 4)
-            + num_image_tokens
-            + 2
-        )
-        attention_allowed = make_attention_mask(
-            num_timesteps, num_image_tokens, torch.device("cpu")
+            batch_size, layout.sequence_length(num_timesteps), d_model
         )
         bt = batch_size * num_timesteps
         with torch.no_grad():
             out = model(
-                sequence,
-                attention_allowed,
-                step_query_positions,
-                image_skips=(
-                    torch.zeros(bt, 64, 51, 51),
-                    torch.zeros(bt, 128, 26, 26),
-                    torch.zeros(bt, 256, 13, 13),
-                ),
-                image=torch.zeros(bt, 3, 101, 101),
+                {
+                    "sequence": sequence,
+                    "movement_features": torch.zeros(batch_size, num_timesteps, 5),
+                    "spatial_skips": (
+                        torch.zeros(bt, 64, 51, 51),
+                        torch.zeros(bt, 128, 26, 26),
+                        torch.zeros(bt, 256, 13, 13),
+                    ),
+                    "input_image": torch.zeros(bt, 3, 101, 101),
+                }
             )
 
         self.assertEqual(out["next_step_logits"].shape, (2, 3, 10201))
@@ -142,7 +149,7 @@ class UNetDecoderTest(unittest.TestCase):
         self.assertTrue(torch.isfinite(out["next_step_logits"]).all())
 
     def test_decoder_uses_query_and_all_spatial_inputs(self):
-        decoder = QueryConditionedUNetDecoder(32, 5, (17, 17))
+        decoder = ViTCQueryConditionedUNetDecoder(32, 5, (17, 17))
         inputs = [
             torch.randn(2, 32, 2, 2, requires_grad=True),
             torch.randn(2, 32, requires_grad=True),
@@ -152,7 +159,12 @@ class UNetDecoderTest(unittest.TestCase):
             torch.randn(2, 5, 17, 17, requires_grad=True),
         ]
         logits = decoder(
-            inputs[0], inputs[1], tuple(inputs[2:5]), inputs[5]
+            DecoderFeatures(
+                query_hidden=inputs[1],
+                image_hidden=inputs[0],
+                spatial_skips=tuple(inputs[2:5]),
+                input_image=inputs[5],
+            )
         )
         logits.square().mean().backward()
 
@@ -161,15 +173,15 @@ class UNetDecoderTest(unittest.TestCase):
             self.assertGreater(value.grad.abs().sum().item(), 0)
         for stage in (
             decoder.bottleneck,
-            decoder.stage_13,
-            decoder.stage_26,
-            decoder.stage_51,
-            decoder.stage_101,
+            decoder.stage_8x,
+            decoder.stage_4x,
+            decoder.stage_2x,
+            decoder.stage_input,
         ):
             self.assertGreater(stage.residual.film.weight.grad.abs().sum().item(), 0)
 
     def test_coordinates_match_map_orientation(self):
-        decoder = QueryConditionedUNetDecoder(32, 3, (101, 101))
+        decoder = ViTCQueryConditionedUNetDecoder(32, 3, (101, 101))
         coordinates = decoder.coordinate_grid[0]
 
         torch.testing.assert_close(coordinates[:, 50, 50], torch.tensor([0.0, 0.0]))
@@ -181,38 +193,21 @@ class UNetDecoderTest(unittest.TestCase):
 
     def test_categorical_loss_matches_flattened_heatmaps(self):
         batch_size, num_timesteps, d_model = 2, 3, 32
-        num_image_tokens = 4
-        model = StepLVMAutoregressiveTransformer(
-            d_model=d_model,
-            n_heads=4,
-            n_layers=1,
-            mlp_ratio=2,
-            mask_hw=(3, 3),
-            image_grid_hw=(2, 2),
-            decoder="linear",
-            input_channels=3,
-            dropout=0.0,
-        ).eval()
-        sequence = torch.randn(
-            batch_size, 2 + num_timesteps * (num_image_tokens + 4), d_model
-        )
-        step_query_positions = (
-            2
-            + torch.arange(num_timesteps) * (num_image_tokens + 4)
-            + num_image_tokens
-            + 2
-        )
+        layout = StepSequenceLayout((2, 2))
+        model = self._model(layout, LinearCellDecoder(d_model, (3, 3)))
         targets = torch.tensor([[0, 1, 2], [3, 4, 5]])
         loss_mask = torch.tensor([[True, True, False], [True, False, False]])
-        out = model(
-            sequence,
-            make_attention_mask(
-                num_timesteps, num_image_tokens, torch.device("cpu")
+        batch = {
+            "sequence": torch.randn(
+                batch_size,
+                layout.sequence_length(num_timesteps),
+                d_model,
             ),
-            step_query_positions,
-            targets,
-            loss_mask,
-        )
+            "movement_features": torch.zeros(batch_size, num_timesteps, 5),
+            "target_loc_rowmajor": targets,
+            "real_mask": loss_mask,
+        }
+        out = forward_batch(model, batch, torch.device("cpu"))
 
         self.assertTrue(
             torch.equal(
@@ -227,6 +222,20 @@ class UNetDecoderTest(unittest.TestCase):
             out["next_step_logits"][loss_mask], targets[loss_mask]
         )
         torch.testing.assert_close(out["loss"], manual_loss)
+
+        final_out = forward_batch(
+            model,
+            batch,
+            torch.device("cpu"),
+            loss_final_only=True,
+        )
+        final_mask = torch.tensor(
+            [[False, True, False], [True, False, False]]
+        )
+        final_loss = F.cross_entropy(
+            final_out["next_step_logits"][final_mask], targets[final_mask]
+        )
+        torch.testing.assert_close(final_out["loss"], final_loss)
 
     def test_current_and_future_targets_do_not_leak(self):
         base, changed = self._causal_outputs(
@@ -293,25 +302,17 @@ class UNetDecoderTest(unittest.TestCase):
         )
 
     def test_decoder_selection_preserves_linear_and_rejects_patch_unet(self):
-        model = StepLVMAutoregressiveTransformer(
-            d_model=32,
-            n_heads=4,
-            n_layers=1,
-            mlp_ratio=2,
-            mask_hw=(5, 5),
-            image_grid_hw=(2, 2),
-            decoder="linear",
-            input_channels=3,
-            dropout=0.0,
-        ).eval()
-        sequence = torch.randn(1, 2 + 2 * 8, 32)
+        layout = StepSequenceLayout((2, 2))
+        model = self._model(layout, LinearCellDecoder(32, (5, 5)))
+        sequence = torch.randn(1, layout.sequence_length(2), 32)
         out = model(
-            sequence,
-            make_attention_mask(2, 4, torch.device("cpu")),
-            torch.tensor([8, 16]),
+            {
+                "sequence": sequence,
+                "movement_features": torch.zeros(1, 2, 5),
+            }
         )
         self.assertIsInstance(model.decoder, LinearCellDecoder)
-        self.assertFalse(model.requires_spatial_features)
+        self.assertFalse(model.decoder.requires_spatial_features)
         self.assertEqual(out["next_step_logits"].shape, (1, 2, 25))
         self.assertEqual(out["next_step_heatmaps"].shape, (1, 2, 5, 5))
 
@@ -325,7 +326,7 @@ class UNetDecoderTest(unittest.TestCase):
         with self.assertRaisesRegex(
             ValueError, "decoder 'unet' requires image_stem 'vitc'"
         ):
-            build_model_parts(dataset, None, args, torch.device("cpu"))
+            build_model(dataset, None, args, torch.device("cpu"))
 
         with tempfile.TemporaryDirectory() as directory:
             checkpoint_path = f"{directory}/version2.pt"

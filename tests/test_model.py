@@ -3,15 +3,21 @@ import unittest
 import torch
 import torch.nn as nn
 
-from step_lvm.encoder import make_attention_mask
-from step_lvm.model import QuerySplitTransformerEncoderLayer
+from step_lvm.model import StepLVMTransformerEncoderLayer
+from step_lvm.sequence import StepSequenceLayout
 
 
 class QuerySplitAttentionTest(unittest.TestCase):
     def test_matches_dense_attention_forward_and_backward(self):
         d_model = 16
         num_heads = 4
-        num_image_tokens = 4
+        layout = StepSequenceLayout((2, 2))
+        self.assertEqual(layout.block_len, 8)
+        self.assertEqual(layout.sequence_length(2), 18)
+        torch.testing.assert_close(
+            layout.step_query_positions(2, torch.device("cpu")),
+            torch.tensor([8, 16]),
+        )
 
         for num_timesteps in (1, 3):
             with self.subTest(num_timesteps=num_timesteps):
@@ -26,7 +32,7 @@ class QuerySplitAttentionTest(unittest.TestCase):
                     norm_first=True,
                 )
                 torch.manual_seed(0)
-                split_layer = QuerySplitTransformerEncoderLayer(
+                split_layer = StepLVMTransformerEncoderLayer(
                     d_model=d_model,
                     nhead=num_heads,
                     dim_feedforward=32,
@@ -34,7 +40,7 @@ class QuerySplitAttentionTest(unittest.TestCase):
                     activation="gelu",
                     batch_first=True,
                     norm_first=True,
-                    num_image_tokens=num_image_tokens,
+                    layout=layout,
                 )
                 dense = nn.TransformerEncoder(
                     dense_layer,
@@ -49,12 +55,45 @@ class QuerySplitAttentionTest(unittest.TestCase):
                     enable_nested_tensor=False,
                 )
 
-                seq_len = 2 + num_timesteps * (num_image_tokens + 4)
+                seq_len = layout.sequence_length(num_timesteps)
                 dense_input = torch.randn(2, seq_len, d_model, requires_grad=True)
                 split_input = dense_input.detach().clone().requires_grad_()
-                blocked = ~make_attention_mask(
-                    num_timesteps, num_image_tokens, dense_input.device
+                allowed = layout.attention_allowed(
+                    num_timesteps, dense_input.device
                 )
+                blocked = ~allowed
+
+                def allowed_columns(row):
+                    return set(allowed[row].nonzero().flatten().tolist())
+
+                prefix_len = layout.sequence_length(0)
+                self.assertEqual(allowed.shape, (seq_len, seq_len))
+                for row in range(prefix_len):
+                    self.assertEqual(
+                        allowed_columns(row), set(range(prefix_len))
+                    )
+                for timestep in range(num_timesteps):
+                    block_start = prefix_len + timestep * layout.block_len
+                    image_start = block_start + layout.image_slice.start
+                    image_stop = block_start + layout.image_slice.stop
+                    for row in range(block_start, image_start):
+                        self.assertEqual(
+                            allowed_columns(row), set(range(image_stop))
+                        )
+                    for row in range(image_start, image_stop):
+                        expected = set(range(prefix_len))
+                        expected.update(range(block_start, image_start))
+                        expected.add(row)
+                        self.assertEqual(allowed_columns(row), expected)
+                    query_pos = block_start + layout.query_offset
+                    self.assertEqual(
+                        allowed_columns(query_pos), set(range(query_pos + 1))
+                    )
+                    location_pos = block_start + layout.next_location_offset
+                    self.assertEqual(
+                        allowed_columns(location_pos),
+                        set(range(location_pos + 1)),
+                    )
 
                 dense_out = dense(dense_input, mask=blocked)
                 split_out = split(split_input, mask=blocked)

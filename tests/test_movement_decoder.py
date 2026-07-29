@@ -6,7 +6,7 @@ import torch
 
 from movebench.bench.executors.ssf_grid import _parametric_raw_cell_mass
 
-from step_lvm.decoder import MovementKernelDecoder
+from step_lvm.decoder import DecoderFeatures, MovementKernelDecoder
 
 
 def inverse_softplus(value):
@@ -67,7 +67,12 @@ class MovementKernelDecoderTest(unittest.TestCase):
             [[math.sin(start_bearing), math.cos(start_bearing), 0.0, 1.0, 0.0]]
         )
         with torch.no_grad():
-            actual = decoder(torch.zeros(1, d_model), movement_features).exp()[0, 0]
+            actual = decoder(
+                DecoderFeatures(
+                    query_hidden=torch.zeros(1, d_model),
+                    movement_features=movement_features,
+                )
+            ).exp()[0, 0]
 
         reference, _ = _parametric_raw_cell_mass(
             start_bearing_rad=np.array([start_bearing], dtype=np.float64),
@@ -101,7 +106,12 @@ class MovementKernelDecoderTest(unittest.TestCase):
                 "cpu",
                 dtype=torch.bfloat16,
             ):
-                log_probs = decoder(query, movement)
+                log_probs = decoder(
+                    DecoderFeatures(
+                        query_hidden=query,
+                        movement_features=movement,
+                    )
+                )
             self.assertEqual(log_probs.dtype, torch.float32)
             self.assertTrue(torch.isfinite(log_probs).all())
             return log_probs.exp()[0, 0]
@@ -130,7 +140,11 @@ class MovementKernelDecoderTest(unittest.TestCase):
             ]
         )
         with torch.no_grad():
-            expected = decoder(query, movement)
+            features = DecoderFeatures(
+                query_hidden=query,
+                movement_features=movement,
+            )
+            expected = decoder(features)
             permutation = torch.tensor([2, 0, 1])
             decoder.parameter_head.weight.copy_(
                 decoder.parameter_head.weight.reshape(3, 5, 4)[
@@ -142,7 +156,7 @@ class MovementKernelDecoderTest(unittest.TestCase):
                     permutation
                 ].reshape(15)
             )
-            actual = decoder(query, movement)
+            actual = decoder(features)
 
         torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-7)
 
@@ -154,7 +168,12 @@ class MovementKernelDecoderTest(unittest.TestCase):
             [[math.sin(0.2), math.cos(0.2), 0.0, 1.0, 0.0]]
         )
 
-        loss = -decoder(query, movement)[0, 0, 2, 7]
+        loss = -decoder(
+            DecoderFeatures(
+                query_hidden=query,
+                movement_features=movement,
+            )
+        )[0, 0, 2, 7]
         loss.backward()
 
         self.assertTrue(torch.isfinite(query.grad).all())
@@ -180,8 +199,12 @@ class MovementKernelDecoderTest(unittest.TestCase):
             decoder.parameter_head.bias[4] = -20.0
 
         log_probs = decoder(
-            torch.ones(1, 1),
-            torch.tensor([[0.0, 1.0, 0.0, 1.0, 0.0]]),
+            DecoderFeatures(
+                query_hidden=torch.ones(1, 1),
+                movement_features=torch.tensor(
+                    [[0.0, 1.0, 0.0, 1.0, 0.0]]
+                ),
+            )
         )
         (-log_probs[0, 0, 2, 4]).backward()
 

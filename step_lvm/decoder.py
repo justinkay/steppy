@@ -1,15 +1,32 @@
 import math
+from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 
+@dataclass
+class DecoderFeatures:
+    query_hidden: torch.Tensor
+    movement_features: torch.Tensor | None = None
+    image_hidden: torch.Tensor | None = None
+    spatial_skips: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+    input_image: torch.Tensor | None = None
+
+
 class LinearCellDecoder(nn.Module):
     """
     Treat every output cell (in e.g. a 101x101 array) as an independent output.
     """
-    def __init__(self, d_model, output_hw):
+    requires_spatial_features = False
+
+    def __init__(
+        self,
+        d_model,
+        output_hw,
+        classifier_weight: nn.Parameter | None = None,
+    ):
         """
         Args:
             d_model: hidden dim of model/encoder
@@ -18,8 +35,13 @@ class LinearCellDecoder(nn.Module):
         super().__init__()
         self.output_hw = tuple(output_hw)
         self.classifier = nn.Linear(d_model, self.output_hw[0] * self.output_hw[1])
+        if classifier_weight is not None:
+            with torch.no_grad():
+                classifier_weight.copy_(self.classifier.weight)
+            self.classifier.weight = classifier_weight
 
-    def forward(self, query_hidden):
+    def forward(self, features: DecoderFeatures) -> torch.Tensor:
+        query_hidden = features.query_hidden
         logits = self.classifier(query_hidden)
         return logits.reshape(query_hidden.shape[0], 1, *self.output_hw)
 
@@ -28,6 +50,8 @@ class MovementKernelDecoder(nn.Module):
     """
     Predict next-step as a mixture of k gamma/von-mises distributions.
     """
+    requires_spatial_features = False
+
     def __init__(self, d_model, output_hw, num_filters=4):
         """
         Args:
@@ -37,6 +61,8 @@ class MovementKernelDecoder(nn.Module):
         super().__init__()
         self.output_hw = tuple(output_hw)
         self.num_filters = int(num_filters)
+        if self.num_filters < 1:
+            raise ValueError("num_filters must be positive")
 
         # 5 params per gamma/vonmises filter:
         # (mixture weight, gamma mean, gamma shape, von mises mean, von mises concentration)
@@ -112,7 +138,9 @@ class MovementKernelDecoder(nn.Module):
             F.softplus(raw[..., 4]),
         )
 
-    def forward(self, query_hidden, movement_features):
+    def forward(self, features: DecoderFeatures) -> torch.Tensor:
+        query_hidden = features.query_hidden
+        movement_features = features.movement_features
         with torch.autocast(
             device_type=query_hidden.device.type,
             enabled=False,
@@ -216,15 +244,17 @@ class _DecoderStage(nn.Module):
         return self.residual(x, query_hidden)
 
 
-class QueryConditionedUNetDecoder(nn.Module):
+class ViTCQueryConditionedUNetDecoder(nn.Module):
+    requires_spatial_features = True
+
     def __init__(self, d_model, input_channels, output_hw):
         super().__init__()
         self.output_hw = tuple(output_hw)
         self.bottleneck = _DecoderStage(d_model, 256, 0, d_model)
-        self.stage_13 = _DecoderStage(256, 256, 256, d_model)
-        self.stage_26 = _DecoderStage(256, 128, 128, d_model)
-        self.stage_51 = _DecoderStage(128, 64, 64, d_model)
-        self.stage_101 = _DecoderStage(64, 32, input_channels, d_model)
+        self.stage_8x = _DecoderStage(256, 256, 256, d_model)
+        self.stage_4x = _DecoderStage(256, 128, 128, d_model)
+        self.stage_2x = _DecoderStage(128, 64, 64, d_model)
+        self.stage_input = _DecoderStage(64, 32, input_channels, d_model)
         self.output = nn.Conv2d(32, 1, kernel_size=1)
 
         north = torch.linspace(1, -1, self.output_hw[0])
@@ -246,21 +276,25 @@ class QueryConditionedUNetDecoder(nn.Module):
             align_corners=True,
         )
 
-    def forward(self, image_hidden, query_hidden, image_skips, image):
+    def forward(self, features: DecoderFeatures) -> torch.Tensor:
+        image_hidden = features.image_hidden
+        query_hidden = features.query_hidden
+        image_skips = features.spatial_skips
+        image = features.input_image
         skip_2x, skip_4x, skip_8x = image_skips
         x = self.bottleneck(
             image_hidden,
             query_hidden,
             self._coordinates(image_hidden.shape[-2:]),
         )
-        x = self.stage_13(
+        x = self.stage_8x(
             x, query_hidden, self._coordinates(skip_8x.shape[-2:]), skip_8x
         )
-        x = self.stage_26(
+        x = self.stage_4x(
             x, query_hidden, self._coordinates(skip_4x.shape[-2:]), skip_4x
         )
-        x = self.stage_51(
+        x = self.stage_2x(
             x, query_hidden, self._coordinates(skip_2x.shape[-2:]), skip_2x
         )
-        x = self.stage_101(x, query_hidden, self.coordinate_grid, image)
+        x = self.stage_input(x, query_hidden, self.coordinate_grid, image)
         return self.output(x)
