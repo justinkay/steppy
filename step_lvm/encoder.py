@@ -8,6 +8,11 @@ from einops import rearrange
 from step_lvm.sequence import StepSequenceBuilder
 
 
+# ViT-C-18GF from arXiv:2106.14881 / facebookresearch/pycls, adapted from RGB to 64 channels.
+VITC_MODEL = "18GF"
+VITC_HIDDEN_DIM = 768
+
+
 def build_encoder(
     encoder_type, sequence_builder, *, image_stem=None, include_multiscale_features=False
 ):
@@ -20,11 +25,6 @@ def build_encoder(
     if encoder_type == "trajectory":
         return TrajectoryEncoder(sequence_builder)
     raise ValueError(f"Unknown encoder: {encoder_type}")
-
-
-# ViT-C-18GF from arXiv:2106.14881 / facebookresearch/pycls, adapted from RGB to 64 channels.
-VITC_MODEL = "18GF"
-VITC_HIDDEN_DIM = 768
 
 
 class AlphaEarthViTCStem(nn.Module):

@@ -107,11 +107,16 @@ class ChipDataset(MoveBenchChipDataset):
             dst_transform,
             int(row),
             int(col),
+            float(x_m),
+            float(y_m),
         )
 
     def target_rowmajor(self, idx):
-        *_, row, col = self._step_geometry(idx)
+        *_, row, col, _, _ = self._step_geometry(idx)
         return row * self.output_hw[1] + col
+
+    def target_xy_m(self, idx):
+        return self._step_geometry(idx)[-2:]
 
     def __getitem__(self, idx):
         (
@@ -121,6 +126,8 @@ class ChipDataset(MoveBenchChipDataset):
             dst_transform,
             row,
             col,
+            _,
+            _,
         ) = self._step_geometry(idx)
         height, width = self.output_hw
 

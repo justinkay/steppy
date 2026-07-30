@@ -164,6 +164,17 @@ def log_validation_result(config, result, lock_path, previews):
                         for split, loss in result["losses"].items()
                     },
                 }
+                if "energy_scores_m" in result:
+                    metrics["validation/mean_energy_score_m"] = (
+                        result["mean_energy_score_m"]
+                    )
+                    for split, score in result["energy_scores_m"].items():
+                        metrics[f"validation/{split}_energy_score_m"] = score
+                    for split, scores in result["baseline_energy_scores_m"].items():
+                        for baseline, score in scores.items():
+                            metrics[
+                                f"validation/{split}_{baseline}_energy_score_m"
+                            ] = score
                 for split, examples in previews.items():
                     if examples:
                         metrics[f"validation/{split}_predictions"] = _validation_image(

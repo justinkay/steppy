@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 from pathlib import Path
 
@@ -12,6 +13,8 @@ from step_lvm.data import (
     collate_step_sequences,
     load_dataset,
 )
+from step_lvm.defaults import OUTPUT_HW
+from step_lvm.metrics import grid_energy_scores
 from step_lvm.taxonomy import TaxonomyVocabulary
 from step_lvm.training import (
     build_model,
@@ -26,11 +29,87 @@ from step_lvm.wandb_logging import (
     log_validation_result,
 )
 
+VALIDATION_MANIFEST = (
+    Path(__file__).resolve().parent / "manifests/fixed_validation.json"
+)
+
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Validate a Step-LVM checkpoint.")
     parser.add_argument("--checkpoint", type=Path, required=True)
     return parser.parse_args()
+
+
+def load_validation_manifest(num_samples):
+    payload = VALIDATION_MANIFEST.read_bytes()
+    manifest = json.loads(payload)
+    manifest_samples = manifest["num_samples_per_split"]
+    if manifest_samples != num_samples:
+        raise ValueError(
+            f"validation manifest has {manifest_samples} samples per split, "
+            f"but checkpoint requests {num_samples}"
+        )
+    for timescale, splits in manifest["timescales"].items():
+        for split, section in splits.items():
+            identities = [
+                (sample["study_id"], sample["point_id_start"])
+                for sample in section["samples"]
+            ]
+            encoded = json.dumps(identities, separators=(",", ":")).encode()
+            digest = hashlib.sha256(encoded).hexdigest()
+            if (
+                len(identities) != manifest_samples
+                or digest != section["selection_sha256"]
+            ):
+                raise ValueError(
+                    f"validation manifest selection is invalid: {timescale} {split}"
+                )
+    return manifest, hashlib.sha256(payload).hexdigest()
+
+
+def fixed_validation_subset(dataset, samples):
+    requested = {
+        (sample["study_id"], sample["point_id_start"]) for sample in samples
+    }
+    found = {}
+    for index, record in enumerate(dataset.windows):
+        key = (
+            dataset.meta[record.chip_idx]["study_id"],
+            record.point_id_start,
+        )
+        if key in requested:
+            found[key] = (index, record)
+            if len(found) == len(requested):
+                break
+
+    indices = []
+    target_geometry = []
+    for sample in samples:
+        key = (sample["study_id"], sample["point_id_start"])
+        if key not in found:
+            raise ValueError(f"validation sample is missing from dataset: {key}")
+        index, record = found[key]
+        expected = (
+            sample["point_id_end"],
+            sample["timestamp_ns"],
+            sample["timestamp_end_ns"],
+        )
+        actual = (
+            record.point_id_end,
+            record.timestamp_ns,
+            record.timestamp_end_ns,
+        )
+        if actual != expected:
+            raise ValueError(f"validation sample metadata changed: {key}")
+        indices.append(index)
+        chip = dataset.chips[record.chip_idx]
+        target_geometry.append(
+            (*chip.target_xy_m(record.row_idx), chip.pixel_size_m)
+        )
+    return (
+        Subset(dataset, indices),
+        torch.tensor(target_geometry, dtype=torch.float64),
+    )
 
 
 def update_best(validation_dir, checkpoints_dir):
@@ -61,11 +140,17 @@ def main():
     config = dict(checkpoint["config"])
     config["run_dir"] = str(run_dir)
     args = argparse.Namespace(**config)
+    manifest = None
+    manifest_sha256 = None
+    if not args.smoke:
+        manifest, manifest_sha256 = load_validation_manifest(args.val_examples)
     step = int(checkpoint["step"])
     taxonomy = TaxonomyVocabulary.from_dict(checkpoint["taxonomy"])
     device = torch.device("cuda")
     model = None
     losses = {}
+    energy_scores_m = {}
+    baseline_energy_scores_m = {}
     num_examples = {}
     previews = {}
 
@@ -77,7 +162,21 @@ def main():
             restore_checkpoint(checkpoint, model)
             del checkpoint
             model.eval()
-        if args.val_examples:
+        target_geometry = None
+        if manifest is not None:
+            samples = (
+                manifest["timescales"][args.timescale][split]["samples"]
+            )
+            dataset, target_geometry = fixed_validation_subset(dataset, samples)
+            baseline_energy_scores_m[split] = {
+                baseline: sum(
+                    sample["energy_score_m"][baseline]
+                    for sample in samples
+                )
+                / len(samples)
+                for baseline in manifest["baselines"]
+            }
+        elif args.val_examples:
             generator = torch.Generator().manual_seed(0)
             count = min(args.val_examples, len(dataset))
             indices = torch.randperm(len(dataset), generator=generator)[:count]
@@ -95,6 +194,7 @@ def main():
             loader_kwargs["persistent_workers"] = False
         loader = DataLoader(dataset, **loader_kwargs)
         total_loss = 0.0
+        total_energy = 0.0
         total_examples = 0
         split_previews = []
         with torch.no_grad():
@@ -104,10 +204,29 @@ def main():
                     model, batch, device, use_amp=True, loss_final_only=True
                 )
                 total_loss += float(out["loss"].detach().cpu()) * n
+                if target_geometry is not None:
+                    final_indices = batch["real_mask"].sum(dim=1).long() - 1
+                    logits = out["next_step_logits"][
+                        torch.arange(n, device=device),
+                        final_indices.to(device),
+                    ]
+                    probs = torch.softmax(logits.double(), dim=-1).reshape(
+                        n, *OUTPUT_HW
+                    )
+                    geometry = target_geometry[
+                        total_examples : total_examples + n
+                    ].to(device)
+                    total_energy += float(
+                        grid_energy_scores(probs, geometry[:, :2], geometry[:, 2])
+                        .sum()
+                        .cpu()
+                    )
                 total_examples += n
                 if config.get("wandb_project") and "x" in batch:
                     collect_validation_previews(split_previews, batch, out)
         losses[split] = total_loss / max(total_examples, 1)
+        if target_geometry is not None:
+            energy_scores_m[split] = total_energy / total_examples
         previews[split] = split_previews
         del loader, dataset
 
@@ -117,6 +236,16 @@ def main():
         "mean_loss": sum(losses.values()) / len(losses),
         "num_examples": num_examples,
     }
+    if manifest is not None:
+        result.update(
+            {
+                "energy_scores_m": energy_scores_m,
+                "mean_energy_score_m": sum(energy_scores_m.values())
+                / len(energy_scores_m),
+                "baseline_energy_scores_m": baseline_energy_scores_m,
+                "validation_manifest_sha256": manifest_sha256,
+            }
+        )
     write_json(validation_dir / f"step_{step}.json", result)
     update_best(validation_dir, checkpoints_dir)
     log_validation_result(
