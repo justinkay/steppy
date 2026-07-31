@@ -160,7 +160,12 @@ class MovementKernelDecoder(nn.Module):
             F.softplus(raw[..., 4]),
         )
 
-    def forward(self, features: DecoderFeatures) -> torch.Tensor:
+    def forward(
+        self,
+        features: DecoderFeatures,
+        *,
+        return_components=False,
+    ):
         query_hidden = features.query_hidden
         movement_features = features.movement_features
         with torch.autocast(
@@ -215,10 +220,21 @@ class MovementKernelDecoder(nn.Module):
                 torch.logsumexp(log_subcells, dim=1)
                 - math.log(4)
             )
-            return F.log_softmax(
+            heatmaps = F.log_softmax(
                 log_cells.flatten(1),
                 dim=1,
             ).reshape(-1, 1, *self.output_hw)
+            if not return_components:
+                return heatmaps
+            component_log_cells = (
+                torch.logsumexp(log_density, dim=2)
+                - math.log(4)
+            )
+            component_log_probs = F.log_softmax(
+                component_log_cells.flatten(2),
+                dim=2,
+            )
+            return heatmaps, component_log_probs, log_mixture
 
 
 class _ConditionedResidualBlock(nn.Module):

@@ -89,6 +89,11 @@ def parse_args():
         default=defaults.DECODER,
     )
     parser.add_argument("--num-filters", type=int, default=defaults.NUM_FILTERS)
+    parser.add_argument(
+        "--movement-wta-loss",
+        action="store_true",
+        default=defaults.MOVEMENT_WTA_LOSS,
+    )
     parser.add_argument("--vit-patch-size", type=int, default=defaults.VIT_PATCH_SIZE)
     parser.add_argument("--n-layers", type=int, default=defaults.N_LAYERS)
     parser.add_argument("--n-heads", type=int, default=defaults.N_HEADS)
@@ -148,6 +153,8 @@ def main():
             "%Y%m%d_%H%M%S"
         )
 
+    if args.movement_wta_loss and args.decoder != "movement":
+        raise ValueError("--movement-wta-loss requires --decoder movement")
     run_dir = Path(args.run_dir)
     if checkpoint is None and run_dir.exists() and any(run_dir.iterdir()):
         raise FileExistsError(
@@ -237,7 +244,13 @@ def main():
             optimizer.zero_grad(set_to_none=True)
             if args.timing_every:
                 t1 = timer(device)
-            out = forward_batch(model, batch, device, use_amp=use_amp)
+            out = forward_batch(
+                model,
+                batch,
+                device,
+                use_amp=use_amp,
+                movement_wta_loss=args.movement_wta_loss,
+            )
             if args.timing_every:
                 t2 = timer(device)
                 timings["forward_s"] = t2 - t1

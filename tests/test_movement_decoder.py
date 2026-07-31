@@ -160,6 +160,73 @@ class MovementKernelDecoderTest(unittest.TestCase):
 
         torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-7)
 
+    def test_returns_normalized_components_without_changing_mixture(self):
+        decoder = MovementKernelDecoder(2, (9, 9), num_filters=2).eval()
+        set_parameters(
+            decoder,
+            [
+                (1.0, 1.5, 3.0, -0.5, 2.0),
+                (-1.0, 3.5, 5.0, 0.75, 4.0),
+            ],
+        )
+        features = DecoderFeatures(
+            query_hidden=torch.zeros(1, 2),
+            movement_features=torch.tensor(
+                [[0.0, 1.0, 0.0, 1.0, 0.0]]
+            ),
+        )
+
+        with torch.no_grad():
+            expected = decoder(features)
+            actual, component_log_probs, log_mixture = decoder(
+                features,
+                return_components=True,
+            )
+
+        torch.testing.assert_close(actual, expected)
+        self.assertEqual(component_log_probs.shape, (1, 2, 81))
+        torch.testing.assert_close(
+            component_log_probs.exp().sum(dim=-1),
+            torch.ones(1, 2),
+        )
+        torch.testing.assert_close(
+            log_mixture.exp().sum(dim=-1),
+            torch.ones(1),
+        )
+
+    def test_wta_only_updates_winner_density_and_mixture_logits(self):
+        decoder = MovementKernelDecoder(2, (9, 9), num_filters=2)
+        set_parameters(
+            decoder,
+            [
+                (4.0, 1.5, 4.0, -1.0, 10.0),
+                (-4.0, 3.6, 6.0, 0.8, 12.0),
+            ],
+        )
+        _, component_log_probs, log_mixture = decoder(
+            DecoderFeatures(
+                query_hidden=torch.ones(1, 2),
+                movement_features=torch.tensor(
+                    [[0.0, 1.0, 0.0, 1.0, 0.0]]
+                ),
+            ),
+            return_components=True,
+        )
+        target_log_probs = component_log_probs[0, :, 2 * 9 + 7]
+        winner = target_log_probs.argmax()
+        self.assertEqual(int(winner), 1)
+
+        loss = -(target_log_probs[winner] + log_mixture[0, winner])
+        loss.backward()
+
+        bias_grad = decoder.parameter_head.bias.grad.reshape(2, 5)
+        self.assertTrue(torch.all(bias_grad[:, 0] != 0))
+        torch.testing.assert_close(
+            bias_grad[0, 1:],
+            torch.zeros(4),
+        )
+        self.assertTrue(torch.all(bias_grad[1, 1:] != 0))
+
     def test_gradients_reach_every_parameter_group(self):
         torch.manual_seed(0)
         decoder = MovementKernelDecoder(4, (9, 9), num_filters=2)

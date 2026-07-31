@@ -164,7 +164,7 @@ class Steppy(nn.Module):
         self.decoder = decoder
         self.layout = encoder.layout
 
-    def forward(self, batch) -> dict[str, torch.Tensor]:
+    def forward(self, batch, *, return_components=False) -> dict[str, torch.Tensor]:
         encoded = self.encoder(batch)
 
         num_timesteps = self.layout.num_timesteps(encoded.sequence.shape[1])
@@ -208,12 +208,28 @@ class Steppy(nn.Module):
             spatial_skips=encoded.spatial_skips,
             input_image=encoded.input_image,
         )
-        heatmaps_flat = self.decoder(features)
+        if return_components:
+            heatmaps_flat, component_log_probs, log_mixture = self.decoder(
+                features,
+                return_components=True,
+            )
+        else:
+            heatmaps_flat = self.decoder(features)
         next_step_heatmaps = heatmaps_flat.reshape(
             batch_size, num_timesteps, *self.decoder.output_hw
         )
-        return {
+        out = {
             "query_hidden": query_hidden,
             "next_step_logits": next_step_heatmaps.flatten(2),
             "next_step_heatmaps": next_step_heatmaps,
         }
+        if return_components:
+            out["component_log_probs"] = component_log_probs.reshape(
+                batch_size,
+                num_timesteps,
+                *component_log_probs.shape[1:],
+            )
+            out["log_mixture"] = log_mixture.reshape(
+                batch_size, num_timesteps, -1
+            )
+        return out

@@ -293,6 +293,57 @@ class EncoderIntegrationTest(unittest.TestCase):
         self.assertTrue(torch.isfinite(gradient).all())
         self.assertGreater(float(gradient.abs().sum()), 0)
 
+    def test_movement_wta_loss_matches_winner_component_objective(self):
+        dataset = SimpleNamespace(
+            band_ids=["band"],
+            output_hw=(9, 9),
+        )
+        model = build_model(
+            dataset,
+            FakeTaxonomy(),
+            make_args("trajectory", "movement", sequence_len=4),
+            torch.device("cpu"),
+        )
+        batch = make_batch(
+            (9, 9),
+            include_environment=False,
+            batch_size=2,
+            timesteps=3,
+        )
+        batch["real_mask"][1, 2] = False
+
+        out = forward_batch(
+            model,
+            batch,
+            torch.device("cpu"),
+            movement_wta_loss=True,
+        )
+
+        self.assertEqual(out["component_log_probs"].shape, (2, 3, 2, 81))
+        self.assertEqual(out["log_mixture"].shape, (2, 3, 2))
+        loss_mask = batch["real_mask"]
+        component_log_probs = out["component_log_probs"][loss_mask]
+        targets = out["target_loc_rowmajor"][loss_mask]
+        target_log_probs = component_log_probs.gather(
+            2,
+            targets[:, None, None].expand(
+                -1,
+                component_log_probs.shape[1],
+                1,
+            ),
+        ).squeeze(2)
+        winners = target_log_probs.argmax(dim=1, keepdim=True)
+        expected = -(
+            target_log_probs.gather(1, winners)
+            + out["log_mixture"][loss_mask].gather(1, winners)
+        ).mean()
+        torch.testing.assert_close(out["loss"], expected)
+
+        out["loss"].backward()
+        gradient = model.decoder.parameter_head.weight.grad
+        self.assertTrue(torch.isfinite(gradient).all())
+        self.assertGreater(float(gradient.abs().sum()), 0)
+
     def test_invalid_incoming_geometry_is_finite(self):
         dataset = SimpleNamespace(band_ids=["band"], output_hw=(9, 9))
         model = build_model(
@@ -491,9 +542,9 @@ class EncoderIntegrationTest(unittest.TestCase):
         )
         self.assertFalse(torch.equal(shared, before))
 
-    def test_version6_checkpoint_round_trips_both_encodings(self):
+    def test_version7_checkpoint_round_trips_both_encodings(self):
         taxonomy = FakeTaxonomy()
-        self.assertEqual(CHECKPOINT_VERSION, 6)
+        self.assertEqual(CHECKPOINT_VERSION, 7)
 
         with tempfile.TemporaryDirectory() as directory:
             for encoding, decoder in (
@@ -560,6 +611,7 @@ class EncoderIntegrationTest(unittest.TestCase):
                         "decoder": decoder,
                         "next_location_encoding": encoding,
                         "num_filters": 2,
+                        "movement_wta_loss": False,
                     }
                     save_checkpoint(
                         checkpoint_path,
@@ -589,7 +641,7 @@ class EncoderIntegrationTest(unittest.TestCase):
                             "model",
                         },
                     )
-                    self.assertEqual(checkpoint["checkpoint_version"], 6)
+                    self.assertEqual(checkpoint["checkpoint_version"], 7)
                     self.assertEqual(checkpoint["step"], 1)
                     self.assertEqual(checkpoint["next_epoch"], 0)
                     self.assertEqual(checkpoint["next_batch_in_epoch"], 0)
@@ -662,16 +714,16 @@ class EncoderIntegrationTest(unittest.TestCase):
                                     value,
                                 )
 
-            version5_path = f"{directory}/version5.pt"
+            version6_path = f"{directory}/version6.pt"
             torch.save(
-                {"checkpoint_version": 5},
-                version5_path,
+                {"checkpoint_version": 6},
+                version6_path,
             )
             with self.assertRaisesRegex(
                 ValueError,
                 "unsupported checkpoint format",
             ):
-                load_checkpoint(version5_path)
+                load_checkpoint(version6_path)
 
 
 if __name__ == "__main__":

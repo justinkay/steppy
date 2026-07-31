@@ -20,7 +20,7 @@ from step_lvm.model import Steppy, build_transformer_encoder
 from step_lvm.sequence import StepSequenceBuilder, StepSequenceLayout
 
 
-CHECKPOINT_VERSION = 6
+CHECKPOINT_VERSION = 7
 
 
 class EpochShuffleSampler(Sampler):
@@ -125,6 +125,7 @@ def forward_batch(
     use_amp=False,
     amp_dtype=torch.bfloat16,
     loss_final_only=False,
+    movement_wta_loss=False,
 ):
     batch = {
         key: value.to(device, non_blocking=True) if torch.is_tensor(value) else value
@@ -142,16 +143,33 @@ def forward_batch(
         dtype=amp_dtype,
         enabled=use_amp,
     ):
-        out = model(batch)
+        out = model(batch, return_components=movement_wta_loss)
         target_loc_rowmajor = batch["target_loc_rowmajor"]
         if target_loc_rowmajor.ndim == 1:
             target_loc_rowmajor = target_loc_rowmajor[None, :].expand(B, -1)
         target_loc_rowmajor = target_loc_rowmajor.long()
         out["target_loc_rowmajor"] = target_loc_rowmajor
-        out["loss"] = F.cross_entropy(
-            out["next_step_logits"][loss_mask],
-            target_loc_rowmajor[loss_mask],
-        )
+        if movement_wta_loss:
+            component_log_probs = out["component_log_probs"][loss_mask]
+            targets = target_loc_rowmajor[loss_mask]
+            target_log_probs = component_log_probs.gather(
+                2,
+                targets[:, None, None].expand(
+                    -1,
+                    component_log_probs.shape[1],
+                    1,
+                ),
+            ).squeeze(2)
+            winners = target_log_probs.argmax(dim=1, keepdim=True)
+            out["loss"] = -(
+                target_log_probs.gather(1, winners)
+                + out["log_mixture"][loss_mask].gather(1, winners)
+            ).mean()
+        else:
+            out["loss"] = F.cross_entropy(
+                out["next_step_logits"][loss_mask],
+                target_loc_rowmajor[loss_mask],
+            )
     return out
 
 
