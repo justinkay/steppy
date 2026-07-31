@@ -106,6 +106,11 @@ class MovementKernelDecoder(nn.Module):
             persistent=False,
         )
         self.register_buffer(
+            "subcell_log_radius",
+            self.subcell_radius.log(),
+            persistent=False,
+        )
+        self.register_buffer(
             "subcell_bearing",
             torch.atan2(subcell_east, subcell_north),
             persistent=False,
@@ -165,6 +170,7 @@ class MovementKernelDecoder(nn.Module):
         features: DecoderFeatures,
         *,
         return_components=False,
+        component_targets=None,
     ):
         query_hidden = features.query_hidden
         movement_features = features.movement_features
@@ -187,6 +193,7 @@ class MovementKernelDecoder(nn.Module):
 
             # filter values -> probability distribution over output grid
             radius = self.subcell_radius[None, None]
+            log_radius = self.subcell_log_radius[None, None]
             bearing = self.subcell_bearing[None, None]
             shape = gamma_shape[..., None, None, None]
             rate = (gamma_shape / gamma_mean)[..., None, None, None]
@@ -198,43 +205,48 @@ class MovementKernelDecoder(nn.Module):
                 torch.special.i0e(concentration).log()
                 + concentration.abs()
             )
-            log_von_mises = (
-                concentration * (bearing - direction).cos()
+            log_density = (
+                shape * rate.log()
+                - torch.lgamma(shape)
+                + (shape - 2.0) * log_radius
+                - rate * radius
+                + concentration * (bearing - direction).cos()
                 - math.log(2 * math.pi)
                 - log_i0
             )
-            log_density = (
-                torch.distributions.Gamma(
-                    shape,
-                    rate,
-                    validate_args=False,
-                ).log_prob(radius)
-                + log_von_mises
-                - radius.log()
-            )
-            log_subcells = torch.logsumexp(
-                log_mixture[..., None, None, None] + log_density,
-                dim=1,
-            )
+            if return_components or component_targets is not None:
+                component_log_cells = (
+                    torch.logsumexp(log_density, dim=2)
+                    - math.log(4)
+                ).flatten(2)
+                if component_targets is not None:
+                    target_log_probs = component_log_cells.gather(
+                        2,
+                        component_targets[:, None, None].expand(
+                            -1, self.num_filters, 1
+                        ),
+                    ).squeeze(2)
+                    return (
+                        target_log_probs
+                        - torch.logsumexp(component_log_cells, dim=2),
+                        log_mixture,
+                    )
+                component_log_probs = F.log_softmax(component_log_cells, dim=2)
+
             log_cells = (
-                torch.logsumexp(log_subcells, dim=1)
+                torch.logsumexp(
+                    log_mixture[..., None, None, None] + log_density,
+                    dim=(1, 2),
+                )
                 - math.log(4)
             )
             heatmaps = F.log_softmax(
                 log_cells.flatten(1),
                 dim=1,
             ).reshape(-1, 1, *self.output_hw)
-            if not return_components:
-                return heatmaps
-            component_log_cells = (
-                torch.logsumexp(log_density, dim=2)
-                - math.log(4)
-            )
-            component_log_probs = F.log_softmax(
-                component_log_cells.flatten(2),
-                dim=2,
-            )
-            return heatmaps, component_log_probs, log_mixture
+            if return_components:
+                return heatmaps, component_log_probs, log_mixture
+            return heatmaps
 
 
 class _ConditionedResidualBlock(nn.Module):

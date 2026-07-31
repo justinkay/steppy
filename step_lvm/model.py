@@ -209,27 +209,24 @@ class Steppy(nn.Module):
             input_image=encoded.input_image,
         )
         if return_components:
-            heatmaps_flat, component_log_probs, log_mixture = self.decoder(
+            target_log_probs, log_mixture = self.decoder(
                 features,
-                return_components=True,
+                component_targets=batch["target_loc_rowmajor"].reshape(-1),
             )
         else:
             heatmaps_flat = self.decoder(features)
-        next_step_heatmaps = heatmaps_flat.reshape(
-            batch_size, num_timesteps, *self.decoder.output_hw
-        )
-        out = {
-            "query_hidden": query_hidden,
-            "next_step_logits": next_step_heatmaps.flatten(2),
-            "next_step_heatmaps": next_step_heatmaps,
-        }
+        out = {"query_hidden": query_hidden}
         if return_components:
-            out["component_log_probs"] = component_log_probs.reshape(
-                batch_size,
-                num_timesteps,
-                *component_log_probs.shape[1:],
+            out["target_component_log_probs"] = target_log_probs.reshape(
+                batch_size, num_timesteps, -1
             )
             out["log_mixture"] = log_mixture.reshape(
                 batch_size, num_timesteps, -1
             )
+        else:
+            next_step_heatmaps = heatmaps_flat.reshape(
+                batch_size, num_timesteps, *self.decoder.output_hw
+            )
+            out["next_step_logits"] = next_step_heatmaps.flatten(2)
+            out["next_step_heatmaps"] = next_step_heatmaps
         return out

@@ -319,19 +319,10 @@ class EncoderIntegrationTest(unittest.TestCase):
             movement_wta_loss=True,
         )
 
-        self.assertEqual(out["component_log_probs"].shape, (2, 3, 2, 81))
+        self.assertEqual(out["target_component_log_probs"].shape, (2, 3, 2))
         self.assertEqual(out["log_mixture"].shape, (2, 3, 2))
         loss_mask = batch["real_mask"]
-        component_log_probs = out["component_log_probs"][loss_mask]
-        targets = out["target_loc_rowmajor"][loss_mask]
-        target_log_probs = component_log_probs.gather(
-            2,
-            targets[:, None, None].expand(
-                -1,
-                component_log_probs.shape[1],
-                1,
-            ),
-        ).squeeze(2)
+        target_log_probs = out["target_component_log_probs"][loss_mask]
         winners = target_log_probs.argmax(dim=1, keepdim=True)
         expected = -(
             target_log_probs.gather(1, winners)

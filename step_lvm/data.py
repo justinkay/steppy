@@ -12,7 +12,7 @@ import torch
 from pyproj import Transformer
 from pyproj.enums import TransformDirection
 from rasterio.enums import Resampling
-from rasterio.transform import from_bounds, rowcol
+from rasterio.transform import from_bounds
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import Dataset
 
@@ -51,12 +51,25 @@ EARTH_RADIUS_M = 6_371_000.0
 DATASET_CACHE_VERSION = 11
 
 
+def _target_geometry(steps, idx, pixel_size_m, output_hw):
+    distance_m = float(steps.at[idx, "step_length_m"])
+    heading = float(steps.at[idx, "start_bearing"]) + float(
+        steps.at[idx, "turn_angle_rad"]
+    )
+    x_m = distance_m * math.sin(heading)
+    y_m = distance_m * math.cos(heading)
+    height, width = output_hw
+    row = math.floor(height / 2.0 - y_m / pixel_size_m)
+    col = math.floor(width / 2.0 + x_m / pixel_size_m)
+    return x_m, y_m, row * width + col
+
+
 class ChipDataset(MoveBenchChipDataset):
     """Patch for coordinate reference system mismatch in MoveBench - correctly account for 
     distortion at higher latitudes. TODO: Fix this upstream in MoveBench.
     """
 
-    def _step_geometry(self, idx):
+    def _environment_geometry(self, idx):
         step = self.step_starts_df.iloc[int(idx)]
         height, width = self.output_hw
         pixel_size_m = self.pixel_size_m
@@ -95,40 +108,17 @@ class ChipDataset(MoveBenchChipDataset):
             width,
             height,
         )
-        x_m, y_m = to_target.transform(
-            float(step["end_lon"]),
-            float(step["end_lat"]),
-        )
-        row, col = rowcol(dst_transform, x_m, y_m)
-        return (
-            step,
-            target_crs,
-            source_bounds,
-            dst_transform,
-            int(row),
-            int(col),
-            float(x_m),
-            float(y_m),
-        )
-
-    def target_rowmajor(self, idx):
-        *_, row, col, _, _ = self._step_geometry(idx)
-        return row * self.output_hw[1] + col
+        return step, target_crs, source_bounds, dst_transform
 
     def target_xy_m(self, idx):
-        return self._step_geometry(idx)[-2:]
+        return _target_geometry(
+            self.step_starts_df, int(idx), self.pixel_size_m, self.output_hw
+        )[:2]
 
     def __getitem__(self, idx):
-        (
-            step,
-            target_crs,
-            source_bounds,
-            dst_transform,
-            row,
-            col,
-            _,
-            _,
-        ) = self._step_geometry(idx)
+        step, target_crs, source_bounds, dst_transform = (
+            self._environment_geometry(idx)
+        )
         height, width = self.output_hw
 
         values = None
@@ -138,7 +128,7 @@ class ChipDataset(MoveBenchChipDataset):
                 bounds_latlon=bounds,
                 timestamp=step["timestamp"],
             )
-            (aligned,), final_transform, final_crs = reproject_to_meters(
+            (aligned,), _, _ = reproject_to_meters(
                 [raster],
                 dst_crs=target_crs,
                 resampling=Resampling.bilinear,
@@ -155,9 +145,7 @@ class ChipDataset(MoveBenchChipDataset):
         env = torch.from_numpy(values.astype(np.float32, copy=False))
         valid = torch.isfinite(env)
         env = torch.where(valid, env, torch.zeros_like(env))
-        target = torch.zeros((height, width), dtype=torch.float32)
-        target[row, col] = 1.0
-        return env, valid, target, final_transform, str(final_crs)
+        return env, valid
 
 
 @dataclass(frozen=True)
@@ -284,11 +272,11 @@ def _incoming_movement_metadata(
             selected["start_lat"].to_numpy(dtype=np.float64, copy=False),
             selected["start_lon"].to_numpy(dtype=np.float64, copy=False),
         )
-        outgoing_bearings = bearing_rad(
-            selected["start_lat"].to_numpy(dtype=np.float64, copy=False),
-            selected["start_lon"].to_numpy(dtype=np.float64, copy=False),
-            selected["end_lat"].to_numpy(dtype=np.float64, copy=False),
-            selected["end_lon"].to_numpy(dtype=np.float64, copy=False),
+        outgoing_bearings = selected["start_bearing"].to_numpy(
+            dtype=np.float64, copy=False
+        ) + selected["turn_angle_rad"].to_numpy(
+            dtype=np.float64,
+            copy=False,
         )
         turns = (outgoing_bearings - incoming_bearings + np.pi) % (
             2.0 * np.pi
@@ -531,22 +519,7 @@ class AllStudyStepSequenceDataset(Dataset):
                 dim=1,
                 keepdim=True,
             )
-            target_loc_rowmajor = (
-                torch.stack([row[2] for row in rows])
-                .reshape(n, -1)
-                .argmax(dim=1)
-                .long()
-            )
-        else:
-            target_loc_rowmajor = torch.tensor(
-                [
-                    self.chips[record.chip_idx].target_rowmajor(
-                        record.row_idx
-                    )
-                    for record in window
-                ],
-                dtype=torch.long,
-            )
+        target_loc_rowmajor = torch.empty(n, dtype=torch.long)
 
         time = torch.zeros((n, 4), dtype=torch.float32)
         movement_features = torch.zeros((n, 5), dtype=torch.float32)
@@ -561,7 +534,14 @@ class AllStudyStepSequenceDataset(Dataset):
         for t, record in enumerate(window):
             meta = self.meta[record.chip_idx]
             row_idx = int(record.row_idx)
-            step_row = self.chips[record.chip_idx].step_starts_df.iloc[row_idx]
+            chip = self.chips[record.chip_idx]
+            steps = chip.step_starts_df
+            target_loc_rowmajor[t] = _target_geometry(
+                steps,
+                row_idx,
+                chip.pixel_size_m,
+                chip.output_hw,
+            )[2]
             incoming_valid = bool(meta["incoming_valid"][row_idx])
             start_bearing = float(meta["start_bearing"][row_idx])
             turn_angle = float(meta["turn_angle_rad"][row_idx])
@@ -578,7 +558,7 @@ class AllStudyStepSequenceDataset(Dataset):
             )
             next_location_features[t] = torch.tensor(
                 [
-                    math.log1p(float(step_row["step_length_m"])),
+                    math.log1p(float(steps.at[row_idx, "step_length_m"])),
                     math.sin(turn_angle) if incoming_valid else 0.0,
                     math.cos(turn_angle) if incoming_valid else 0.0,
                 ],

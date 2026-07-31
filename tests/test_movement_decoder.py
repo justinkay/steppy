@@ -182,6 +182,10 @@ class MovementKernelDecoderTest(unittest.TestCase):
                 features,
                 return_components=True,
             )
+            target_log_probs, target_log_mixture = decoder(
+                features,
+                component_targets=torch.tensor([17]),
+            )
 
         torch.testing.assert_close(actual, expected)
         self.assertEqual(component_log_probs.shape, (1, 2, 81))
@@ -193,6 +197,8 @@ class MovementKernelDecoderTest(unittest.TestCase):
             log_mixture.exp().sum(dim=-1),
             torch.ones(1),
         )
+        torch.testing.assert_close(target_log_probs, component_log_probs[..., 17])
+        torch.testing.assert_close(target_log_mixture, log_mixture)
 
     def test_wta_only_updates_winner_density_and_mixture_logits(self):
         decoder = MovementKernelDecoder(2, (9, 9), num_filters=2)

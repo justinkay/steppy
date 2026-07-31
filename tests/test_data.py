@@ -1,3 +1,4 @@
+import math
 import unittest
 from unittest.mock import MagicMock
 
@@ -22,6 +23,7 @@ from step_lvm.data import (
     ChipDataset,
     StepRecord,
     collate_step_sequences,
+    _target_geometry,
     _incoming_movement_metadata,
     time_features,
 )
@@ -61,6 +63,7 @@ def make_chip_dataset(start_lon, start_lat, end_lon, end_lat, load_layer):
             "end_lon": [end_lon],
             "end_lat": [end_lat],
             "start_bearing": [0.5],
+            "turn_angle_rad": [math.pi / 2.0 - 0.5],
             "step_length_m": [900.0],
         }
     )
@@ -153,8 +156,15 @@ class IncomingMovementTest(unittest.TestCase):
                 "start_lat": starts[LAT_COL].to_numpy(),
                 "end_lon": starts[LON_COL].to_numpy() + 0.001,
                 "end_lat": starts[LAT_COL].to_numpy(),
+                "start_bearing": np.zeros(len(starts)),
                 "step_length_m": np.full(len(starts), 100.0),
             }
+        )
+        steps["turn_angle_rad"] = bearing_rad(
+            steps["start_lat"].to_numpy(),
+            steps["start_lon"].to_numpy(),
+            steps["end_lat"].to_numpy(),
+            steps["end_lon"].to_numpy(),
         )
 
         metadata = _incoming_movement_metadata(
@@ -233,11 +243,15 @@ class IncomingMovementTest(unittest.TestCase):
             ),
         ]
         chip = MagicMock()
-        chip.target_rowmajor.side_effect = lambda row_idx: row_idx
         chip.step_starts_df = pd.DataFrame(
-            {"step_length_m": [10.0, 20.0]}
+            {
+                "start_bearing": [0.1, 0.2],
+                "turn_angle_rad": [0.3, 0.4],
+                "step_length_m": [10.0, 20.0],
+            }
         )
         chip.pixel_size_m = 100.0
+        chip.output_hw = (101, 101)
         dataset = object.__new__(AllStudyStepSequenceDataset)
         dataset.include_environment = False
         dataset.windows = [records[1]]
@@ -299,12 +313,18 @@ class ChipDatasetProjectionTest(unittest.TestCase):
             0.0, 80.0, end_lon, end_lat, lambda *args, **kwargs: raster
         )
 
-        env, valid, target, transform, crs = dataset[0]
+        _, crs, _, transform = dataset._environment_geometry(0)
+        env, valid = dataset[0]
 
-        row, col = target.nonzero(as_tuple=False).squeeze(0).tolist()
+        exact_x_m, exact_y_m, target_rowmajor = _target_geometry(
+            dataset.step_starts_df,
+            0,
+            dataset.pixel_size_m,
+            dataset.output_hw,
+        )
+        row, col = divmod(target_rowmajor, 101)
         load_calls = dataset.io.load_layer.call_count
-        self.assertEqual(dataset.target_rowmajor(0), row * 101 + col)
-        exact_x_m, exact_y_m = dataset.target_xy_m(0)
+        self.assertEqual(dataset.target_xy_m(0), (exact_x_m, exact_y_m))
         self.assertEqual(dataset.io.load_layer.call_count, load_calls)
         x_m, y_m = xy(transform, row, col)
         self.assertEqual((row, col), (50, 95))
@@ -345,15 +365,22 @@ class ChipDatasetProjectionTest(unittest.TestCase):
             179.999, 0.0, end_lon, end_lat, load_layer
         )
 
-        env, valid, target, _transform, _crs = dataset[0]
+        env, valid = dataset[0]
 
         self.assertEqual(len(requested_bounds), 2)
         self.assertEqual(requested_bounds[0][2], 180.0)
         self.assertEqual(requested_bounds[1][0], -180.0)
         self.assertTrue(valid.all())
-        self.assertEqual(target.nonzero(as_tuple=False).squeeze(0).tolist(), [50, 95])
         load_calls = dataset.io.load_layer.call_count
-        self.assertEqual(dataset.target_rowmajor(0), 50 * 101 + 95)
+        self.assertEqual(
+            _target_geometry(
+                dataset.step_starts_df,
+                0,
+                dataset.pixel_size_m,
+                dataset.output_hw,
+            )[2],
+            50 * 101 + 95,
+        )
         self.assertEqual(dataset.io.load_layer.call_count, load_calls)
         self.assertEqual(set(env.unique().tolist()), {1.0, 2.0})
 

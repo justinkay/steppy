@@ -9,7 +9,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import Sampler
 
-from step_lvm.decoder import build_decoder
+from step_lvm.decoder import MovementKernelDecoder, build_decoder
 from step_lvm.encoder import (
     AlphaEarthViTCStem,
     AlphaEarthViTPatchStem,
@@ -138,35 +138,30 @@ def forward_batch(
         loss_mask = torch.zeros_like(real_mask)
         final_idx = real_mask.sum(dim=1).long() - 1
         loss_mask[torch.arange(B, device=device), final_idx] = True
+    target_loc_rowmajor = batch["target_loc_rowmajor"]
+    if target_loc_rowmajor.ndim == 1:
+        target_loc_rowmajor = target_loc_rowmajor[None, :].expand(B, -1)
+    target_loc_rowmajor = target_loc_rowmajor.long()
+    batch["target_loc_rowmajor"] = target_loc_rowmajor
     with torch.autocast(
         device_type=device.type,
         dtype=amp_dtype,
         enabled=use_amp,
     ):
         out = model(batch, return_components=movement_wta_loss)
-        target_loc_rowmajor = batch["target_loc_rowmajor"]
-        if target_loc_rowmajor.ndim == 1:
-            target_loc_rowmajor = target_loc_rowmajor[None, :].expand(B, -1)
-        target_loc_rowmajor = target_loc_rowmajor.long()
         out["target_loc_rowmajor"] = target_loc_rowmajor
         if movement_wta_loss:
-            component_log_probs = out["component_log_probs"][loss_mask]
-            targets = target_loc_rowmajor[loss_mask]
-            target_log_probs = component_log_probs.gather(
-                2,
-                targets[:, None, None].expand(
-                    -1,
-                    component_log_probs.shape[1],
-                    1,
-                ),
-            ).squeeze(2)
+            target_log_probs = out["target_component_log_probs"][loss_mask]
             winners = target_log_probs.argmax(dim=1, keepdim=True)
             out["loss"] = -(
                 target_log_probs.gather(1, winners)
                 + out["log_mixture"][loss_mask].gather(1, winners)
             ).mean()
         else:
-            out["loss"] = F.cross_entropy(
+            loss_fn = F.nll_loss if isinstance(
+                model.decoder, MovementKernelDecoder
+            ) else F.cross_entropy
+            out["loss"] = loss_fn(
                 out["next_step_logits"][loss_mask],
                 target_loc_rowmajor[loss_mask],
             )

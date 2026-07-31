@@ -215,7 +215,13 @@ def main():
         loader_kwargs["prefetch_factor"] = args.prefetch_factor
     train_loader = DataLoader(train_dataset, **loader_kwargs)
     model = build_model(train_dataset, taxonomy, args, device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
+    if device.type == "cuda" and args.decoder == "movement":
+        model.decoder.compile(dynamic=True)
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=args.lr,
+        fused=device.type == "cuda",
+    )
 
     if checkpoint:
         restore_checkpoint(checkpoint, model, optimizer)
