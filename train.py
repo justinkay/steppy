@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 import torch
+import yaml
 from torch.utils.data import DataLoader
 
 from launch_slurm import load_slurm_defaults, render_script, submit_script
@@ -36,6 +37,7 @@ SMOKE_STUDY = "Batbayar_26c82518_raw_merged"
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Train Step-LVM.")
+    parser.add_argument("--model-config", type=Path)
     parser.add_argument("--train-split", default="train")
     parser.add_argument("--studies", default=defaults.STUDY_SELECTION)
     parser.add_argument("--timescale", default=defaults.TIMESCALE)
@@ -68,6 +70,7 @@ def parse_args():
     parser.add_argument("--val-examples", type=int, default=defaults.VAL_EXAMPLES)
     parser.add_argument("--no-val", action="store_true")
     parser.add_argument("--lr", type=float, default=defaults.LR)
+    parser.add_argument("--weight-decay", type=float, default=defaults.WEIGHT_DECAY)
     parser.add_argument(
         "--encoder",
         choices=("trajectory", "spatial"),
@@ -94,6 +97,7 @@ def parse_args():
         action="store_true",
         default=defaults.MOVEMENT_WTA_LOSS,
     )
+    parser.add_argument("--target-last", action="store_true")
     parser.add_argument("--vit-patch-size", type=int, default=defaults.VIT_PATCH_SIZE)
     parser.add_argument("--n-layers", type=int, default=defaults.N_LAYERS)
     parser.add_argument("--n-heads", type=int, default=defaults.N_HEADS)
@@ -106,11 +110,22 @@ def parse_args():
     parser.add_argument(
         "--slurm-config",
         type=Path,
-        default=Path("slurm_configs/beery.yaml"),
+        default=Path("configs/slurm/beery.yaml"),
+    )
+    parser.add_argument(
+        "--validation-slurm-config",
+        type=Path,
+        default=Path("configs/slurm/shared-val.yaml"),
     )
     parser.add_argument("--wandb-entity", default=defaults.WANDB_ENTITY)
     parser.add_argument("--wandb-project", default=defaults.WANDB_PROJECT)
     parser.add_argument("--smoke", action="store_true")
+    config_args, _ = parser.parse_known_args()
+    if config_args.model_config:
+        model_defaults = yaml.safe_load(config_args.model_config.read_text())
+        parser.set_defaults(
+            **{key.lower(): value for key, value in model_defaults.items()}
+        )
     return parser.parse_args()
 
 
@@ -136,7 +151,16 @@ def main():
         args.resume = checkpoint_path
         args.run_dir = checkpoint_path.parent.parent
         args.max_steps = cli_args.max_steps
-        for key in ("taxonomy_csv", "dataset_cache_dir", "slurm_config"):
+        args.target_last = getattr(args, "target_last", False)
+        args.weight_decay = getattr(args, "weight_decay", defaults.WEIGHT_DECAY)
+        args.validation_slurm_config = cli_args.validation_slurm_config
+        for key in (
+            "taxonomy_csv",
+            "dataset_cache_dir",
+            "model_config",
+            "slurm_config",
+            "validation_slurm_config",
+        ):
             value = getattr(args, key, None)
             if value is not None:
                 setattr(args, key, Path(value))
@@ -220,6 +244,7 @@ def main():
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=args.lr,
+        weight_decay=args.weight_decay,
         fused=device.type == "cuda",
     )
 
@@ -255,6 +280,7 @@ def main():
                 batch,
                 device,
                 use_amp=use_amp,
+                loss_final_only=args.target_last,
                 movement_wta_loss=args.movement_wta_loss,
             )
             if args.timing_every:
@@ -328,7 +354,9 @@ def main():
                 replace_hardlink(snapshot, checkpoints_dir / "last.pt")
                 if validation_due:
                     try:
-                        slurm_defaults = load_slurm_defaults(args.slurm_config)
+                        slurm_defaults = load_slurm_defaults(
+                            args.validation_slurm_config
+                        )
                         command = [
                             sys.executable,
                             repo_dir / "validate.py",

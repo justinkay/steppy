@@ -23,7 +23,13 @@ SLURM_DIRECTIVES = (
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Launch Step-LVM Slurm timescale runs.")
-    parser.add_argument("--config", type=Path, default=Path("slurm_configs/beery.yaml"))
+    parser.add_argument("--config", type=Path, default=Path("configs/shared/beery.yaml"))
+    parser.add_argument("--slurm-time")
+    parser.add_argument(
+        "--validation-config",
+        type=Path,
+        default=Path("configs/slurm/shared-val.yaml"),
+    )
     parser.add_argument("--job-name", default="steppy2")
     parser.add_argument("--run-root", type=Path, default=Path("runs/slurm"))
     parser.add_argument(
@@ -83,13 +89,15 @@ def render_script(repo_dir, slurm_defaults, job_name, command, output=None):
 
 
 def submit_script(script):
-    return subprocess.run(
+    result = subprocess.run(
         ["sbatch", "--parsable"],
         input=script,
         text=True,
-        check=True,
         capture_output=True,
-    ).stdout.strip()
+    )
+    if result.returncode:
+        raise SystemExit(result.stderr.strip())
+    return result.stdout.strip()
 
 
 def main():
@@ -97,7 +105,14 @@ def main():
     repo_dir = Path(__file__).resolve().parent
     run_root = args.run_root if args.run_root.is_absolute() else repo_dir / args.run_root
     slurm_config = args.config if args.config.is_absolute() else repo_dir / args.config
+    validation_config = (
+        args.validation_config
+        if args.validation_config.is_absolute()
+        else repo_dir / args.validation_config
+    )
     slurm_defaults = load_slurm_defaults(slurm_config)
+    if args.slurm_time:
+        slurm_defaults["time"] = args.slurm_time
     jobs = []
 
     for timescale in args.timescales:
@@ -126,6 +141,8 @@ def main():
             run_dir,
             "--slurm-config",
             slurm_config,
+            "--validation-slurm-config",
+            validation_config,
         ]
         script = render_script(repo_dir, slurm_defaults, job_name, command)
         jobs.append((timescale, script))
