@@ -69,7 +69,12 @@ def resolve_resume_checkpoint(run_dir):
 
 
 def render_script(repo_dir, slurm_defaults, job_name, command, output=None):
-    lines = ["#!/bin/bash", f"#SBATCH --job-name={job_name}"]
+    lines = [
+        "#!/bin/bash",
+        f"#SBATCH --job-name={job_name}",
+        "#SBATCH --requeue",
+        "#SBATCH --open-mode=append",
+    ]
     for key in SLURM_DIRECTIVES:
         if key in slurm_defaults:
             lines.append(f"#SBATCH --{key.replace('_', '-')}={slurm_defaults[key]}")
@@ -127,8 +132,7 @@ def main():
             if checkpoint is None:
                 if run_dir.exists() and any(run_dir.iterdir()):
                     raise SystemExit(f"run dir exists but has no checkpoint: {run_dir}")
-            else:
-                train_args += ["--resume", str(checkpoint)]
+        train_args.append("--resume-latest")
         command = [
             MOVEBENCH2_ENV / "bin" / "python",
             repo_dir / "train.py",

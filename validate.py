@@ -222,8 +222,12 @@ def main():
                         .cpu()
                     )
                 total_examples += n
-                if config.get("wandb_project") and "x" in batch:
-                    collect_validation_previews(split_previews, batch, out)
+                if config.get("wandb_project") and (
+                    "x" in batch or args.decoder == "movement"
+                ):
+                    collect_validation_previews(
+                        split_previews, batch, out, model.decoder
+                    )
         losses[split] = total_loss / max(total_examples, 1)
         if target_geometry is not None:
             energy_scores_m[split] = total_energy / total_examples

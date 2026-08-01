@@ -3,39 +3,166 @@ from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
+import torch
 import wandb
 
+from step_lvm.decoder import DecoderFeatures
 
-def collect_validation_previews(previews, batch, out):
+
+def collect_validation_previews(previews, batch, out, decoder=None):
     remaining = 8 - len(previews)
     if remaining <= 0:
         return
 
     final_indices = batch["real_mask"].sum(dim=1).long() - 1
-    height, width = batch["x"].shape[-2:]
-    for index, timestep in enumerate(final_indices[:remaining].tolist()):
-        logits = out["next_step_logits"][index, timestep]
-        previews.append(
-            {
-                "input": batch["x"][index, timestep, 0].clone().numpy(),
-                "valid": batch["map_valid"][index, timestep, 0].clone().numpy(),
-                "log_probs": logits.detach()
-                .float()
-                .log_softmax(dim=0)
-                .reshape(height, width)
-                .cpu()
-                .numpy(),
-                "target": int(batch["target_loc_rowmajor"][index, timestep]),
-                "meters_per_pixel": float(batch["scale_features"][index].exp()),
-                "id": (
-                    f"{batch['study_id'][index]}/{int(batch['point_id_start'][index])}"
+    final_indices = final_indices[:remaining]
+    height, width = out["next_step_heatmaps"].shape[-2:]
+    component_log_probs = log_mixture = None
+    if "x" not in batch:
+        count = len(final_indices)
+        batch_indices = torch.arange(count)
+        device = out["query_hidden"].device
+        with torch.no_grad():
+            _, component_log_probs, log_mixture = decoder(
+                DecoderFeatures(
+                    query_hidden=out["query_hidden"][
+                        batch_indices.to(device), final_indices.to(device)
+                    ],
+                    movement_features=batch["movement_features"][
+                        batch_indices, final_indices
+                    ].to(device),
                 ),
-                "band_id": batch["band_ids"][0],
-            }
+                return_components=True,
+            )
+        component_log_probs = (
+            component_log_probs.detach()
+            .float()
+            .reshape(count, -1, height, width)
+            .cpu()
+            .numpy()
         )
+        log_mixture = log_mixture.detach().float().cpu().numpy()
+
+    for index, timestep in enumerate(final_indices.tolist()):
+        logits = out["next_step_logits"][index, timestep]
+        preview = {
+            "log_probs": logits.detach()
+            .float()
+            .log_softmax(dim=0)
+            .reshape(height, width)
+            .cpu()
+            .numpy(),
+            "target": int(batch["target_loc_rowmajor"][index, timestep]),
+            "meters_per_pixel": float(batch["scale_features"][index].exp()),
+            "id": (
+                f"{batch['study_id'][index]}/{int(batch['point_id_start'][index])}"
+            ),
+        }
+        if component_log_probs is None:
+            preview.update(
+                {
+                    "input": batch["x"][index, timestep, 0].clone().numpy(),
+                    "valid": batch["map_valid"][index, timestep, 0].clone().numpy(),
+                    "band_id": batch["band_ids"][0],
+                }
+            )
+        else:
+            preview.update(
+                {
+                    "component_log_probs": component_log_probs[index],
+                    "log_mixture": log_mixture[index],
+                }
+            )
+        previews.append(preview)
+
+
+def _plot_markers(axis, log_probs, target):
+    height, width = log_probs.shape
+    target = divmod(target, width)
+    axis.plot((width - 1) / 2, (height - 1) / 2, "c+")
+    axis.plot(target[1], target[0], "rx")
+
+
+def _movement_validation_image(split, examples, step):
+    count = len(examples)
+    num_components, height, width = examples[0]["component_log_probs"].shape
+    rows = num_components + 1
+    figure, axes = plt.subplots(
+        rows,
+        count,
+        figsize=(2.8 * count, 3.0 * rows),
+        squeeze=False,
+        constrained_layout=True,
+    )
+    try:
+        for column, example in enumerate(examples):
+            surfaces = [
+                *example["component_log_probs"],
+                example["log_probs"],
+            ]
+            for row, surface in enumerate(surfaces):
+                axis = axes[row, column]
+                prediction_image = axis.imshow(
+                    surface,
+                    cmap="magma",
+                    vmin=-np.log(height * width),
+                    vmax=0,
+                )
+                _plot_markers(axis, surface, example["target"])
+                axis.set(xticks=[], yticks=[])
+                if row < num_components:
+                    axis.text(
+                        0.03,
+                        0.97,
+                        f"π={np.exp(example['log_mixture'][row]):.2f}",
+                        transform=axis.transAxes,
+                        ha="left",
+                        va="top",
+                        color="white",
+                        bbox={
+                            "facecolor": "black",
+                            "alpha": 0.5,
+                            "edgecolor": "none",
+                        },
+                    )
+            axes[0, column].set_title(str(column + 1))
+            half_width_km = (
+                (width - 1) * example["meters_per_pixel"] / 2000
+            )
+            axes[-1, column].set_xlabel(
+                f"{example['meters_per_pixel']:.1f} m/px\n"
+                f"±{half_width_km:.1f} km"
+            )
+        for row in range(num_components):
+            axes[row, 0].set_ylabel(f"Kernel {row + 1}")
+        axes[-1, 0].set_ylabel("Final mixture")
+        figure.colorbar(
+            prediction_image,
+            ax=axes.ravel().tolist(),
+            label="log cell probability",
+        )
+        figure.suptitle(f"{split} predictions — checkpoint step {step}")
+        identifiers = ", ".join(
+            f"{column + 1}: {example['id']}"
+            for column, example in enumerate(examples)
+        )
+        return wandb.Image(
+            figure,
+            caption=(
+                f"Rows: {num_components} movement kernels / final mixture. "
+                "Kernel annotations are mixture weights. Markers: cyan + = center, "
+                "red x = target. "
+                f"Columns: {identifiers}"
+            ),
+        )
+    finally:
+        plt.close(figure)
 
 
 def _validation_image(split, examples, step):
+    if "component_log_probs" in examples[0]:
+        return _movement_validation_image(split, examples, step)
+
     count = len(examples)
     height, width = examples[0]["input"].shape
     input_values = np.concatenate(
@@ -70,23 +197,9 @@ def _validation_image(split, examples, step):
                 vmin=-np.log(height * width),
                 vmax=0,
             )
-            target = divmod(example["target"], width)
-            prediction = divmod(
-                int(example["log_probs"].argmax()), width
-            )
             prediction_axis = axes[1, column]
-            prediction_axis.plot(
-                (width - 1) / 2, (height - 1) / 2, "c+"
-            )
-            prediction_axis.plot(
-                target[1],
-                target[0],
-                "o",
-                mfc="none",
-                mec="lime",
-            )
-            prediction_axis.plot(
-                prediction[1], prediction[0], "rx"
+            _plot_markers(
+                prediction_axis, example["log_probs"], example["target"]
             )
             axes[0, column].set_title(str(column + 1))
             half_width_km = (
@@ -119,7 +232,7 @@ def _validation_image(split, examples, step):
             figure,
             caption=(
                 "Rows: input / prediction. Markers: cyan + = center, "
-                "lime circle = target, red x = argmax. "
+                "red x = target. "
                 f"Columns: {identifiers}"
             ),
         )

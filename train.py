@@ -11,7 +11,12 @@ import torch
 import yaml
 from torch.utils.data import DataLoader
 
-from launch_slurm import load_slurm_defaults, render_script, submit_script
+from launch_slurm import (
+    load_slurm_defaults,
+    render_script,
+    resolve_resume_checkpoint,
+    submit_script,
+)
 from step_lvm import defaults
 from step_lvm.data import (
     collate_step_sequences,
@@ -107,6 +112,7 @@ def parse_args():
     parser.add_argument("--run-dir", type=Path, default=None)
     parser.add_argument("--dataset-cache-dir", type=Path, default=None)
     parser.add_argument("--resume", type=Path, default=None)
+    parser.add_argument("--resume-latest", action="store_true")
     parser.add_argument(
         "--slurm-config",
         type=Path,
@@ -145,6 +151,8 @@ def timer(device):
 def main():
     cli_args = parse_args()
     checkpoint = None
+    if cli_args.resume_latest and cli_args.resume is None and cli_args.run_dir:
+        cli_args.resume = resolve_resume_checkpoint(cli_args.run_dir)
     if cli_args.resume:
         checkpoint_path, checkpoint = load_checkpoint(cli_args.resume)
         args = argparse.Namespace(**checkpoint["config"])
@@ -180,7 +188,12 @@ def main():
     if args.movement_wta_loss and args.decoder != "movement":
         raise ValueError("--movement-wta-loss requires --decoder movement")
     run_dir = Path(args.run_dir)
-    if checkpoint is None and run_dir.exists() and any(run_dir.iterdir()):
+    if (
+        checkpoint is None
+        and not cli_args.resume_latest
+        and run_dir.exists()
+        and any(run_dir.iterdir())
+    ):
         raise FileExistsError(
             f"run directory is not empty: {run_dir}; use --resume or another --run-dir"
         )
@@ -372,7 +385,7 @@ def main():
                         )
                         job_id = submit_script(script)
                         print(f"validation step={global_step} job={job_id}")
-                    except Exception as exc:
+                    except (Exception, SystemExit) as exc:
                         print(
                             f"validation submission failed at step "
                             f"{global_step}: {exc}"
