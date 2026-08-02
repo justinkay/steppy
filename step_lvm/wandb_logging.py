@@ -15,12 +15,26 @@ def collect_validation_previews(previews, batch, out, decoder=None):
         return
 
     final_indices = batch["real_mask"].sum(dim=1).long() - 1
-    final_indices = final_indices[:remaining]
     height, width = out["next_step_heatmaps"].shape[-2:]
+    center = (height // 2) * width + width // 2
+    center_count = sum(preview["target"] == center for preview in previews)
+    selected = []
+    for index, timestep in enumerate(final_indices.tolist()):
+        target = int(batch["target_loc_rowmajor"][index, timestep])
+        if target == center:
+            if center_count:
+                continue
+            center_count += 1
+        selected.append((index, timestep))
+        if len(selected) == remaining:
+            break
+    if not selected:
+        return
+    batch_indices, final_indices = map(torch.tensor, zip(*selected))
+
     component_log_probs = log_mixture = None
     if "x" not in batch:
         count = len(final_indices)
-        batch_indices = torch.arange(count)
         device = out["query_hidden"].device
         with torch.no_grad():
             _, component_log_probs, log_mixture = decoder(
@@ -43,7 +57,7 @@ def collect_validation_previews(previews, batch, out, decoder=None):
         )
         log_mixture = log_mixture.detach().float().cpu().numpy()
 
-    for index, timestep in enumerate(final_indices.tolist()):
+    for preview_index, (index, timestep) in enumerate(selected):
         logits = out["next_step_logits"][index, timestep]
         preview = {
             "log_probs": logits.detach()
@@ -69,8 +83,8 @@ def collect_validation_previews(previews, batch, out, decoder=None):
         else:
             preview.update(
                 {
-                    "component_log_probs": component_log_probs[index],
-                    "log_mixture": log_mixture[index],
+                    "component_log_probs": component_log_probs[preview_index],
+                    "log_mixture": log_mixture[preview_index],
                 }
             )
         previews.append(preview)
@@ -96,8 +110,9 @@ def _movement_validation_image(split, examples, step):
     )
     try:
         for column, example in enumerate(examples):
+            order = np.argsort(-example["log_mixture"], kind="stable")
             surfaces = [
-                *example["component_log_probs"],
+                *example["component_log_probs"][order],
                 example["log_probs"],
             ]
             for row, surface in enumerate(surfaces):
@@ -114,7 +129,7 @@ def _movement_validation_image(split, examples, step):
                     axis.text(
                         0.03,
                         0.97,
-                        f"π={np.exp(example['log_mixture'][row]):.2f}",
+                        f"π={np.exp(example['log_mixture'][order[row]]):.2f}",
                         transform=axis.transAxes,
                         ha="left",
                         va="top",
