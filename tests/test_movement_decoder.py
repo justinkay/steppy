@@ -3,10 +3,15 @@ import unittest
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from movebench.bench.executors.ssf_grid import _parametric_raw_cell_mass
 
-from step_lvm.decoder import DecoderFeatures, MovementKernelDecoder
+from step_lvm.decoder import (
+    CategoricalMovementDecoder,
+    DecoderFeatures,
+    MovementKernelDecoder,
+)
 
 
 def inverse_softplus(value):
@@ -28,6 +33,61 @@ def set_parameters(decoder, components):
     with torch.no_grad():
         decoder.parameter_head.weight.zero_()
         decoder.parameter_head.bias.copy_(torch.tensor(bias))
+
+
+def set_categorical_parameters(decoder, mixture, lengths, turns):
+    values = torch.cat((mixture[:, None], lengths, turns), dim=1)
+    with torch.no_grad():
+        decoder.parameter_head.weight.zero_()
+        decoder.parameter_head.bias.copy_(values.flatten())
+
+
+def categorical_reference(
+    mixture_logits,
+    length_logits,
+    turn_logits,
+    output_hw,
+    start_bearing,
+):
+    def softmax(values):
+        values = np.exp(values - values.max(axis=-1, keepdims=True))
+        return values / values.sum(axis=-1, keepdims=True)
+
+    mixture = softmax(mixture_logits)
+    lengths = softmax(length_logits)
+    turns = softmax(turn_logits)
+    height, width = output_hw
+    num_turns = turns.shape[1]
+    cell_mass = np.zeros(output_hw, dtype=np.float64)
+    offsets = ((-0.25, -0.25), (-0.25, 0.25), (0.25, -0.25), (0.25, 0.25))
+    for row in range(height):
+        for column in range(width):
+            north = (height - 1) / 2 - row
+            east = column - (width - 1) / 2
+            for east_offset, north_offset in offsets:
+                sample_east = east + east_offset
+                sample_north = north + north_offset
+                radius = math.hypot(sample_east, sample_north)
+                length_low = math.floor(radius)
+                length_fraction = radius - length_low
+                length_probability = (
+                    (1 - length_fraction) * lengths[:, length_low]
+                    + length_fraction * lengths[:, length_low + 1]
+                )
+                turn_position = (
+                    (math.atan2(sample_east, sample_north) - start_bearing)
+                    % (2 * math.pi)
+                ) * num_turns / (2 * math.pi)
+                turn_low = math.floor(turn_position)
+                turn_fraction = turn_position - turn_low
+                turn_probability = (
+                    (1 - turn_fraction) * turns[:, turn_low]
+                    + turn_fraction * turns[:, (turn_low + 1) % num_turns]
+                )
+                cell_mass[row, column] += np.sum(
+                    mixture * length_probability * turn_probability / radius
+                ) / 4
+    return cell_mass / cell_mass.sum()
 
 
 class MovementKernelDecoderTest(unittest.TestCase):
@@ -283,6 +343,211 @@ class MovementKernelDecoderTest(unittest.TestCase):
 
         self.assertTrue(torch.isfinite(log_probs).all())
         self.assertTrue(torch.isfinite(decoder.parameter_head.bias.grad).all())
+
+
+class CategoricalMovementDecoderTest(unittest.TestCase):
+    def test_bin_geometry_and_parameter_count(self):
+        decoder = CategoricalMovementDecoder(
+            768,
+            (101, 101),
+            num_filters=4,
+        )
+        self.assertEqual(decoder.num_length_bins, 73)
+        self.assertEqual(decoder.num_turn_bins, 449)
+        self.assertEqual(decoder.parameter_head.out_features, 2092)
+        self.assertEqual(
+            sum(parameter.numel() for parameter in decoder.parameter_head.parameters()),
+            1_608_748,
+        )
+
+        small = CategoricalMovementDecoder(3, (9, 9), num_filters=1)
+        self.assertEqual(small.num_length_bins, 8)
+        self.assertEqual(small.num_turn_bins, 40)
+
+    def test_matches_independent_categorical_rasterization(self):
+        torch.manual_seed(0)
+        output_hw = (9, 9)
+        decoder = CategoricalMovementDecoder(3, output_hw, num_filters=2).eval()
+        mixture = torch.randn(2)
+        lengths = torch.randn(2, decoder.num_length_bins)
+        turns = torch.randn(2, decoder.num_turn_bins)
+        set_categorical_parameters(decoder, mixture, lengths, turns)
+        start_bearing = 0.37
+        features = DecoderFeatures(
+            query_hidden=torch.zeros(1, 3),
+            movement_features=torch.tensor(
+                [[math.sin(start_bearing), math.cos(start_bearing), 0.0, 1.0, 0.0]]
+            ),
+        )
+
+        with torch.no_grad():
+            actual = decoder(features).flatten().softmax(dim=0).reshape(output_hw)
+        expected = torch.from_numpy(
+            categorical_reference(
+                mixture.double().numpy(),
+                lengths.double().numpy(),
+                turns.double().numpy(),
+                output_hw,
+                start_bearing,
+            )
+        ).float()
+
+        torch.testing.assert_close(actual, expected, rtol=2e-6, atol=1e-8)
+
+    def test_rotation_maps_straight_ahead_north_then_east(self):
+        output_hw = (21, 21)
+        decoder = CategoricalMovementDecoder(2, output_hw, num_filters=1).eval()
+        mixture = torch.zeros(1)
+        lengths = torch.full((1, decoder.num_length_bins), -20.0)
+        lengths[0, 5] = 20.0
+        turns = torch.full((1, decoder.num_turn_bins), -20.0)
+        turns[0, [decoder.num_turn_bins - 1, 0, 1]] = 20.0
+        set_categorical_parameters(decoder, mixture, lengths, turns)
+
+        def peak(start_bearing):
+            with torch.no_grad():
+                logits = decoder(
+                    DecoderFeatures(
+                        query_hidden=torch.zeros(1, 2),
+                        movement_features=torch.tensor(
+                            [[
+                                math.sin(start_bearing),
+                                math.cos(start_bearing),
+                                0.0,
+                                1.0,
+                                0.0,
+                            ]]
+                        ),
+                    )
+                )[0, 0]
+            return divmod(int(logits.argmax()), output_hw[1])
+
+        north = peak(0.0)
+        east = peak(math.pi / 2)
+        self.assertLess(north[0], 10)
+        self.assertLessEqual(abs(north[1] - 10), 1)
+        self.assertGreater(east[1], 10)
+        self.assertLessEqual(abs(east[0] - 10), 1)
+
+    def test_center_normalization_and_gradients_are_finite(self):
+        decoder = CategoricalMovementDecoder(2, (9, 9), num_filters=1)
+        mixture = torch.zeros(1)
+        lengths = torch.full((1, decoder.num_length_bins), -10.0)
+        lengths[0, 0] = 10.0
+        turns = torch.linspace(
+            -2.0,
+            2.0,
+            decoder.num_turn_bins,
+        )[None]
+        set_categorical_parameters(decoder, mixture, lengths, turns)
+        features = DecoderFeatures(
+            query_hidden=torch.ones(1, 2),
+            movement_features=torch.tensor([[0.0, 1.0, 0.0, 1.0, 0.0]]),
+        )
+
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            logits = decoder(features)
+            loss = F.cross_entropy(logits.flatten(1), torch.tensor([40]))
+        loss.backward()
+        probabilities = logits.flatten(1).softmax(dim=1)
+
+        self.assertEqual(logits.dtype, torch.float32)
+        self.assertTrue(torch.isfinite(logits).all())
+        self.assertTrue(torch.isfinite(logits[0, 0, 4, 4]))
+        torch.testing.assert_close(probabilities.sum(), torch.tensor(1.0))
+        self.assertTrue(torch.isfinite(decoder.parameter_head.weight.grad).all())
+        self.assertTrue(torch.isfinite(decoder.parameter_head.bias.grad).all())
+
+    def test_mixture_preserves_length_turn_associations(self):
+        decoder = CategoricalMovementDecoder(1, (21, 21), num_filters=2).eval()
+        mixture = torch.zeros(2)
+        lengths = torch.full((2, decoder.num_length_bins), -20.0)
+        lengths[0, 4] = 20.0
+        lengths[1, 7] = 20.0
+        turns = torch.full((2, decoder.num_turn_bins), -20.0)
+        turns[0, [decoder.num_turn_bins - 1, 0, 1]] = 20.0
+        right = round(decoder.num_turn_bins / 4)
+        turns[1, [right - 1, right]] = 20.0
+        set_categorical_parameters(decoder, mixture, lengths, turns)
+
+        with torch.no_grad():
+            logits = decoder(
+                DecoderFeatures(
+                    query_hidden=torch.zeros(1, 1),
+                    movement_features=torch.tensor(
+                        [[0.0, 1.0, 0.0, 1.0, 0.0]]
+                    ),
+                )
+            )[0, 0]
+
+        intended = (logits[6, 10], logits[10, 17])
+        crossed = (logits[10, 14], logits[3, 10])
+        for intended_score in intended:
+            for crossed_score in crossed:
+                self.assertGreater(float(intended_score), float(crossed_score))
+
+    def test_component_permutation_is_invariant(self):
+        torch.manual_seed(0)
+        decoder = CategoricalMovementDecoder(4, (9, 9), num_filters=3).eval()
+        features = DecoderFeatures(
+            query_hidden=torch.randn(2, 4),
+            movement_features=torch.tensor(
+                [
+                    [0.0, 1.0, 0.0, 1.0, 0.0],
+                    [1.0, 0.0, 0.0, 1.0, 0.0],
+                ]
+            ),
+        )
+
+        with torch.no_grad():
+            expected = decoder(features)
+            size = 1 + decoder.num_length_bins + decoder.num_turn_bins
+            permutation = torch.tensor([2, 0, 1])
+            decoder.parameter_head.weight.copy_(
+                decoder.parameter_head.weight.reshape(3, size, 4)[
+                    permutation
+                ].reshape(3 * size, 4)
+            )
+            decoder.parameter_head.bias.copy_(
+                decoder.parameter_head.bias.reshape(3, size)[
+                    permutation
+                ].reshape(3 * size)
+            )
+            actual = decoder(features)
+
+        torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-7)
+
+    def test_cell_cross_entropy_reaches_every_parameter_group(self):
+        torch.manual_seed(0)
+        decoder = CategoricalMovementDecoder(4, (9, 9), num_filters=2)
+        query = torch.randn(2, 4, requires_grad=True)
+        logits = decoder(
+            DecoderFeatures(
+                query_hidden=query,
+                movement_features=torch.tensor(
+                    [
+                        [math.sin(0.2), math.cos(0.2), 0.0, 1.0, 0.0],
+                        [math.sin(-0.4), math.cos(-0.4), 0.0, 1.0, 0.0],
+                    ]
+                ),
+            )
+        )
+        loss = F.cross_entropy(logits.flatten(1), torch.tensor([25, 61]))
+        loss.backward()
+
+        self.assertTrue(torch.isfinite(query.grad).all())
+        self.assertGreater(float(query.grad.abs().sum()), 0)
+        self.assertTrue(torch.isfinite(decoder.parameter_head.weight.grad).all())
+        self.assertGreater(float(decoder.parameter_head.weight.grad.abs().sum()), 0)
+        bias_grad = decoder.parameter_head.bias.grad.reshape(
+            decoder.num_filters,
+            -1,
+        )
+        self.assertTrue(torch.isfinite(bias_grad).all())
+        self.assertGreater(float(bias_grad[:, 0].abs().sum()), 0)
+        length_end = 1 + decoder.num_length_bins
+        self.assertGreater(float(bias_grad[:, 1:length_end].abs().sum()), 0)
+        self.assertGreater(float(bias_grad[:, length_end:].abs().sum()), 0)
 
 
 if __name__ == "__main__":

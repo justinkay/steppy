@@ -93,7 +93,7 @@ def parse_args():
     )
     parser.add_argument(
         "--decoder",
-        choices=("linear", "unet", "movement"),
+        choices=("linear", "unet", "movement", "categorical_movement"),
         default=defaults.DECODER,
     )
     parser.add_argument("--num-filters", type=int, default=defaults.NUM_FILTERS)

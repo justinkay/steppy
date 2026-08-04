@@ -6,14 +6,27 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+def _subcell_polar_coordinates(output_hw):
+    height, width = output_hw
+    north = (height - 1) / 2 - torch.arange(height, dtype=torch.float32)
+    east = torch.arange(width, dtype=torch.float32) - (width - 1) / 2
+    north, east = torch.meshgrid(north, east, indexing="ij")
+    east_offsets = torch.tensor([-0.25, -0.25, 0.25, 0.25])
+    north_offsets = torch.tensor([-0.25, 0.25, -0.25, 0.25])
+    subcell_east = east[None] + east_offsets[:, None, None]
+    subcell_north = north[None] + north_offsets[:, None, None]
+    radius = torch.sqrt(subcell_east.square() + subcell_north.square())
+    return radius, radius.log(), torch.atan2(subcell_east, subcell_north)
+
+
 def build_decoder(
-    decoder_type,           # {linear, movement, unet}
+    decoder_type,           # {linear, movement, categorical_movement, unet}
     d_model,                # model hidden dim
     output_hw,              # e.g. (101,101)
     *,
     classifier_weight=None, # for decoder_type='linear' only, if weight sharing with encoder
     input_channels=None,    # for decoder_type='unet' only
-    num_filters=4,          # for decoder_type='movement' only
+    num_filters=4,          # for movement decoders only
 ):
     if decoder_type == "linear":
         return LinearCellDecoder(
@@ -21,6 +34,10 @@ def build_decoder(
         )
     if decoder_type == "movement":
         return MovementKernelDecoder(
+            d_model, output_hw, num_filters=num_filters
+        )
+    if decoder_type == "categorical_movement":
+        return CategoricalMovementDecoder(
             d_model, output_hw, num_filters=num_filters
         )
     if decoder_type == "unet":
@@ -90,29 +107,23 @@ class MovementKernelDecoder(nn.Module):
         # (mixture weight, gamma mean, gamma shape, von mises mean, von mises concentration)
         self.parameter_head = nn.Linear(d_model, 5 * self.num_filters) 
 
-        # compute polar coordinates for 4 samples inside each grid cell
-        # this helps estimate probability density later
         height, width = self.output_hw
-        north = (height - 1) / 2 - torch.arange(height, dtype=torch.float32)
-        east = torch.arange(width, dtype=torch.float32) - (width - 1) / 2
-        north, east = torch.meshgrid(north, east, indexing="ij")
-        east_offsets = torch.tensor([-0.25, -0.25, 0.25, 0.25])
-        north_offsets = torch.tensor([-0.25, 0.25, -0.25, 0.25])
-        subcell_east = east[None] + east_offsets[:, None, None]
-        subcell_north = north[None] + north_offsets[:, None, None]
+        subcell_radius, subcell_log_radius, subcell_bearing = (
+            _subcell_polar_coordinates(self.output_hw)
+        )
         self.register_buffer(
             "subcell_radius",
-            torch.sqrt(subcell_east.square() + subcell_north.square()),
+            subcell_radius,
             persistent=False,
         )
         self.register_buffer(
             "subcell_log_radius",
-            self.subcell_radius.log(),
+            subcell_log_radius,
             persistent=False,
         )
         self.register_buffer(
             "subcell_bearing",
-            torch.atan2(subcell_east, subcell_north),
+            subcell_bearing,
             persistent=False,
         )
 
@@ -247,6 +258,152 @@ class MovementKernelDecoder(nn.Module):
             if return_components:
                 return heatmaps, component_log_probs, log_mixture
             return heatmaps
+
+
+class CategoricalMovementDecoder(nn.Module):
+    """Predict a mixture of factorized categorical polar distributions."""
+
+    requires_spatial_features = False
+
+    def __init__(self, d_model, output_hw, num_filters=4):
+        super().__init__()
+        self.output_hw = tuple(output_hw)
+        self.num_filters = int(num_filters)
+        if self.num_filters < 1:
+            raise ValueError("num_filters must be positive")
+
+        height, width = self.output_hw
+        max_radius_px = math.hypot(height / 2, width / 2)
+        self.num_length_bins = math.ceil(max_radius_px) + 1
+        self.num_turn_bins = math.ceil(2 * math.pi * max_radius_px)
+        component_size = 1 + self.num_length_bins + self.num_turn_bins
+        self.parameter_head = nn.Linear(
+            d_model,
+            self.num_filters * component_size,
+        )
+
+        radius, log_radius, bearing = _subcell_polar_coordinates(self.output_hw)
+        length_low = radius.floor().long()
+        length_fraction = radius - length_low
+        self.register_buffer(
+            "subcell_log_radius",
+            log_radius,
+            persistent=False,
+        )
+        self.register_buffer(
+            "subcell_bearing",
+            bearing,
+            persistent=False,
+        )
+        self.register_buffer(
+            "length_low",
+            length_low,
+            persistent=False,
+        )
+        self.register_buffer(
+            "length_high",
+            length_low + 1,
+            persistent=False,
+        )
+        self.register_buffer(
+            "length_log_fraction",
+            length_fraction.log(),
+            persistent=False,
+        )
+        self.register_buffer(
+            "length_log_one_minus_fraction",
+            torch.log1p(-length_fraction),
+            persistent=False,
+        )
+
+    def _transform_logits(self, logits):
+        component_size = 1 + self.num_length_bins + self.num_turn_bins
+        raw = logits.reshape(-1, self.num_filters, component_size)
+        length_end = 1 + self.num_length_bins
+        return (
+            F.log_softmax(raw[..., 0], dim=-1),
+            F.log_softmax(raw[..., 1:length_end], dim=-1),
+            F.log_softmax(raw[..., length_end:], dim=-1),
+        )
+
+    def forward(self, features: DecoderFeatures) -> torch.Tensor:
+        query_hidden = features.query_hidden
+        movement_features = features.movement_features
+        with torch.autocast(
+            device_type=query_hidden.device.type,
+            enabled=False,
+        ):
+            logits = self.parameter_head(query_hidden.float())
+            log_mixture, log_lengths, log_turns = self._transform_logits(logits)
+            start_bearing = torch.atan2(
+                movement_features[..., 0].float(),
+                movement_features[..., 1].float(),
+            )
+
+            num_rows = query_hidden.shape[0]
+            geometry_shape = self.length_low.shape
+            length_low = log_lengths.gather(
+                2,
+                self.length_low.flatten()[None, None].expand(
+                    num_rows,
+                    self.num_filters,
+                    -1,
+                ),
+            ).reshape(num_rows, self.num_filters, *geometry_shape)
+            length_high = log_lengths.gather(
+                2,
+                self.length_high.flatten()[None, None].expand(
+                    num_rows,
+                    self.num_filters,
+                    -1,
+                ),
+            ).reshape(num_rows, self.num_filters, *geometry_shape)
+            log_length = torch.logaddexp(
+                length_low + self.length_log_one_minus_fraction[None, None],
+                length_high + self.length_log_fraction[None, None],
+            )
+
+            turn_position = torch.remainder(
+                self.subcell_bearing[None]
+                - start_bearing[:, None, None, None],
+                2 * math.pi,
+            ) * (self.num_turn_bins / (2 * math.pi))
+            turn_floor = turn_position.floor()
+            turn_fraction = turn_position - turn_floor
+            turn_low_indices = turn_floor.long() % self.num_turn_bins
+            turn_high_indices = (turn_low_indices + 1) % self.num_turn_bins
+            turn_low = log_turns.gather(
+                2,
+                turn_low_indices.flatten(1)[:, None].expand(
+                    -1,
+                    self.num_filters,
+                    -1,
+                ),
+            ).reshape(num_rows, self.num_filters, *geometry_shape)
+            turn_high = log_turns.gather(
+                2,
+                turn_high_indices.flatten(1)[:, None].expand(
+                    -1,
+                    self.num_filters,
+                    -1,
+                ),
+            ).reshape(num_rows, self.num_filters, *geometry_shape)
+            log_turn = torch.logaddexp(
+                turn_low + torch.log1p(-turn_fraction)[:, None],
+                turn_high + turn_fraction.log()[:, None],
+            )
+
+            component_log_cells = torch.logsumexp(
+                log_length
+                + log_turn
+                - self.subcell_log_radius[None, None],
+                dim=2,
+            ) - math.log(4)
+            cell_logits = torch.logsumexp(
+                log_mixture[..., None, None] + component_log_cells,
+                dim=1,
+            )
+            return cell_logits[:, None]
 
 
 class _ConditionedResidualBlock(nn.Module):

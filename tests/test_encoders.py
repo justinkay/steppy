@@ -5,7 +5,11 @@ from types import SimpleNamespace
 import torch
 import torch.nn as nn
 
-from step_lvm.decoder import LinearCellDecoder, MovementKernelDecoder
+from step_lvm.decoder import (
+    CategoricalMovementDecoder,
+    LinearCellDecoder,
+    MovementKernelDecoder,
+)
 from step_lvm.encoder import TrajectoryEncoder
 from step_lvm.model import Steppy, build_transformer_encoder
 from step_lvm.sequence import StepSequenceBuilder, StepSequenceLayout
@@ -337,28 +341,30 @@ class EncoderIntegrationTest(unittest.TestCase):
 
     def test_invalid_incoming_geometry_is_finite(self):
         dataset = SimpleNamespace(band_ids=["band"], output_hw=(9, 9))
-        model = build_model(
-            dataset,
-            FakeTaxonomy(),
-            make_args("trajectory", "movement"),
-            torch.device("cpu"),
-        )
-        batch = make_batch(
-            (9, 9), include_environment=False, timesteps=2
-        )
-        batch["movement_features"].zero_()
-        batch["movement_features"][..., 4] = torch.log(
-            torch.tensor(13.0)
-        )
-        batch["next_location_features"].zero_()
-        batch["next_location_features"][..., 0] = torch.log1p(
-            torch.tensor(5.0)
-        )
+        for decoder in ("movement", "categorical_movement"):
+            with self.subTest(decoder=decoder):
+                model = build_model(
+                    dataset,
+                    FakeTaxonomy(),
+                    make_args("trajectory", decoder),
+                    torch.device("cpu"),
+                )
+                batch = make_batch(
+                    (9, 9), include_environment=False, timesteps=2
+                )
+                batch["movement_features"].zero_()
+                batch["movement_features"][..., 4] = torch.log(
+                    torch.tensor(13.0)
+                )
+                batch["next_location_features"].zero_()
+                batch["next_location_features"][..., 0] = torch.log1p(
+                    torch.tensor(5.0)
+                )
 
-        out = forward_batch(model, batch, torch.device("cpu"))
+                out = forward_batch(model, batch, torch.device("cpu"))
 
-        self.assertTrue(torch.isfinite(out["next_step_logits"]).all())
-        self.assertTrue(torch.isfinite(out["loss"]))
+                self.assertTrue(torch.isfinite(out["next_step_logits"]).all())
+                self.assertTrue(torch.isfinite(out["loss"]))
 
     def test_encoder_decoder_compatibility_matrix(self):
         taxonomy = FakeTaxonomy()
@@ -368,9 +374,12 @@ class EncoderIntegrationTest(unittest.TestCase):
             for configuration in (
                 ("trajectory", "linear", "vitc", (17, 17)),
                 ("trajectory", "movement", "vitc", (17, 17)),
+                ("trajectory", "categorical_movement", "vitc", (17, 17)),
                 ("spatial", "linear", "vitc", (17, 17)),
                 ("spatial", "movement", "vitc", (17, 17)),
                 ("spatial", "movement", "vit_patch", (16, 16)),
+                ("spatial", "categorical_movement", "vitc", (17, 17)),
+                ("spatial", "categorical_movement", "vit_patch", (16, 16)),
                 ("spatial", "unet", "vitc", (17, 17)),
             )
         ]
@@ -403,6 +412,9 @@ class EncoderIntegrationTest(unittest.TestCase):
                     ("encoder", "transformer", "decoder"),
                 )
                 self.assertIs(model.layout, model.encoder.layout)
+                if decoder == "categorical_movement":
+                    self.assertIsInstance(model.decoder, CategoricalMovementDecoder)
+                    self.assertFalse(model.decoder.requires_spatial_features)
                 batch = make_batch(
                     output_hw,
                     include_environment=encoder == "spatial",
@@ -416,7 +428,16 @@ class EncoderIntegrationTest(unittest.TestCase):
                     out["next_step_logits"].shape,
                     (1, 2, output_hw[0] * output_hw[1]),
                 )
+                self.assertEqual(
+                    out["next_step_heatmaps"].shape,
+                    (1, 2, *output_hw),
+                )
                 self.assertTrue(torch.isfinite(out["loss"]))
+                if decoder == "categorical_movement":
+                    out["loss"].backward()
+                    gradient = model.decoder.parameter_head.weight.grad
+                    self.assertTrue(torch.isfinite(gradient).all())
+                    self.assertGreater(float(gradient.abs().sum()), 0)
 
         dataset = SimpleNamespace(
             band_ids=["band"],
@@ -446,20 +467,21 @@ class EncoderIntegrationTest(unittest.TestCase):
                 ),
                 torch.device("cpu"),
             )
-        with self.assertRaisesRegex(
-            ValueError,
-            "num_filters must be positive",
-        ):
-            build_model(
-                dataset,
-                taxonomy,
-                make_args(
-                    "trajectory",
-                    "movement",
-                    num_filters=0,
-                ),
-                torch.device("cpu"),
-            )
+        for decoder in ("movement", "categorical_movement"):
+            with self.subTest(decoder=decoder), self.assertRaisesRegex(
+                ValueError,
+                "num_filters must be positive",
+            ):
+                build_model(
+                    dataset,
+                    taxonomy,
+                    make_args(
+                        "trajectory",
+                        decoder,
+                        num_filters=0,
+                    ),
+                    torch.device("cpu"),
+                )
 
     def test_categorical_linear_weights_are_tied(self):
         torch.manual_seed(0)
@@ -540,6 +562,7 @@ class EncoderIntegrationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             for encoding, decoder in (
                 ("movement", "movement"),
+                ("movement", "categorical_movement"),
                 ("categorical", "linear"),
             ):
                 with self.subTest(encoding=encoding, decoder=decoder):
