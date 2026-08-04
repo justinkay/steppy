@@ -157,6 +157,16 @@ class UNetDecoderTest(unittest.TestCase):
 
     def test_decoder_uses_query_and_all_spatial_inputs(self):
         decoder = ViTCQueryConditionedUNetDecoder(32, 5, (17, 17))
+        stages = (
+            decoder.bottleneck,
+            decoder.stage_8x,
+            decoder.stage_4x,
+            decoder.stage_2x,
+            decoder.stage_input,
+        )
+        with torch.no_grad():
+            for stage in stages:
+                stage.residual.conv2.weight.fill_(1e-3)
         inputs = [
             torch.randn(2, 32, 2, 2, requires_grad=True),
             torch.randn(2, 32, requires_grad=True),
@@ -178,13 +188,7 @@ class UNetDecoderTest(unittest.TestCase):
         for value in inputs:
             self.assertIsNotNone(value.grad)
             self.assertGreater(value.grad.abs().sum().item(), 0)
-        for stage in (
-            decoder.bottleneck,
-            decoder.stage_8x,
-            decoder.stage_4x,
-            decoder.stage_2x,
-            decoder.stage_input,
-        ):
+        for stage in stages:
             self.assertGreater(stage.residual.film.weight.grad.abs().sum().item(), 0)
 
     def test_coordinates_match_map_orientation(self):
