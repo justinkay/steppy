@@ -88,6 +88,7 @@ def make_sequence_dataset(chip, include_environment):
     )
     dataset = object.__new__(AllStudyStepSequenceDataset)
     dataset.include_environment = include_environment
+    dataset.alphaearth_gpu_cache = False
     dataset.sequence_len = 1
     dataset.windows = [record]
     dataset.prev_records = {record: None}

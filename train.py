@@ -18,6 +18,7 @@ from launch_slurm import (
     submit_script,
 )
 from step_lvm import defaults
+from step_lvm.alphaearth import AlphaEarthGPUCache
 from step_lvm.data import (
     collate_step_sequences,
     load_dataset,
@@ -64,6 +65,11 @@ def parse_args():
         "--persistent-workers",
         action=argparse.BooleanOptionalAction,
         default=defaults.PERSISTENT_WORKERS,
+    )
+    parser.add_argument(
+        "--alphaearth-gpu-cache",
+        action=argparse.BooleanOptionalAction,
+        default=defaults.ALPHAEARTH_GPU_CACHE,
     )
     parser.add_argument("--prefetch-factor", type=int, default=defaults.PREFETCH_FACTOR)
     parser.add_argument("--seed", type=int, default=defaults.SEED)
@@ -185,8 +191,11 @@ def main():
             "%Y%m%d_%H%M%S"
         )
 
+    args.alphaearth_gpu_cache = getattr(args, "alphaearth_gpu_cache", False)
     if args.movement_wta_loss and args.decoder != "movement":
         raise ValueError("--movement-wta-loss requires --decoder movement")
+    if args.alphaearth_gpu_cache and args.encoder != "spatial":
+        raise ValueError("--alphaearth-gpu-cache requires --encoder spatial")
     run_dir = Path(args.run_dir)
     if (
         checkpoint is None
@@ -251,6 +260,13 @@ def main():
         loader_kwargs["persistent_workers"] = args.persistent_workers
         loader_kwargs["prefetch_factor"] = args.prefetch_factor
     train_loader = DataLoader(train_dataset, **loader_kwargs)
+    alphaearth_cache = None
+    if args.alphaearth_gpu_cache:
+        if device.type != "cuda":
+            raise RuntimeError("--alphaearth-gpu-cache requires CUDA")
+        alphaearth_cache = AlphaEarthGPUCache(
+            train_dataset.alphaearth_catalog, device, load_workers=16
+        )
     model = build_model(train_dataset, taxonomy, args, device)
     if device.type == "cuda" and args.decoder == "movement":
         model.decoder.compile(dynamic=True)
@@ -288,6 +304,14 @@ def main():
             optimizer.zero_grad(set_to_none=True)
             if args.timing_every:
                 t1 = timer(device)
+            if alphaearth_cache is not None:
+                if args.timing_every:
+                    environment_start = timer(device)
+                batch = alphaearth_cache.materialize(batch)
+                if args.timing_every:
+                    timings["environment_s"] = timer(device) - environment_start
+            if args.timing_every:
+                forward_start = timer(device)
             out = forward_batch(
                 model,
                 batch,
@@ -298,7 +322,7 @@ def main():
             )
             if args.timing_every:
                 t2 = timer(device)
-                timings["forward_s"] = t2 - t1
+                timings["forward_s"] = t2 - forward_start
             out["loss"].backward()
             if args.timing_every:
                 t3 = timer(device)
@@ -335,6 +359,13 @@ def main():
                 row["batch_timesteps"] = batch_timesteps
                 if timing_step:
                     row.update(timings)
+                    if device.type == "cuda":
+                        row["cuda_peak_allocated_bytes"] = (
+                            torch.cuda.max_memory_allocated(device)
+                        )
+                        row["cuda_peak_reserved_bytes"] = (
+                            torch.cuda.max_memory_reserved(device)
+                        )
                 append_jsonl(metrics_path, row)
                 print(row)
             if args.timing_every:

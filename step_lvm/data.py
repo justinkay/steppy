@@ -16,6 +16,7 @@ from rasterio.transform import from_bounds
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import Dataset
 
+from step_lvm.alphaearth import AlphaEarthCatalog, EARTH_RADIUS_M
 from step_lvm.defaults import MOVEBENCH_DATA_ROOT, OUTPUT_HW
 from step_lvm.taxonomy import TaxonomyVocabulary
 from step_lvm.training import atomic_torch_save
@@ -46,9 +47,8 @@ from movebench.trajectories import (
 
 
 TAXON_COL = "individual-taxon-canonical-name"
-EARTH_RADIUS_M = 6_371_000.0
 
-DATASET_CACHE_VERSION = 11
+DATASET_CACHE_VERSION = 12
 
 
 def _target_geometry(steps, idx, pixel_size_m, output_hw):
@@ -358,9 +358,11 @@ class AllStudyStepSequenceDataset(Dataset):
         output_hw,
         taxonomy: TaxonomyVocabulary,
         include_environment,
+        alphaearth_gpu_cache=False,
         context_splits=None,
     ):
         self.include_environment = bool(include_environment)
+        self.alphaearth_gpu_cache = bool(alphaearth_gpu_cache)
         self.target_split = str(split)
         self.context_splits = list(dict.fromkeys([str(x) for x in (context_splits or [split])]))
         if self.target_split not in self.context_splits:
@@ -375,11 +377,10 @@ class AllStudyStepSequenceDataset(Dataset):
         self.skipped = []
         self.band_ids = None
 
+        study_plans = []
         for study_id in resolve_study_selection(studies):
             study = Study(study_id)
             timescale = bench_config.resolve_timescale(timescale_key, study_id=study_id)
-            step_time_s = int(timescale["step_time_s"])
-            step_time_ns = step_time_s * 1_000_000_000
             base_config = load_layers_config(paths.repo_root() / str(timescale["layers_config"]))
             alphaearth_config = replace(base_config, layers=["alphaearth_embeddings"])
             plan = REGISTRY.resolve(alphaearth_config)
@@ -387,6 +388,16 @@ class AllStudyStepSequenceDataset(Dataset):
             if not any(tile_dir.glob("index*.json")):
                 self.skipped.append((study_id, f"missing alphaearth_embeddings tile index: {tile_dir}"))
                 continue
+            study_plans.append((study_id, study, timescale, plan, tile_dir))
+
+        self.alphaearth_catalog = AlphaEarthCatalog.from_tile_directories(
+            (study_id, tile_dir)
+            for study_id, _, _, _, tile_dir in study_plans
+        )
+
+        for study_id, study, timescale, plan, _ in study_plans:
+            step_time_s = int(timescale["step_time_s"])
+            step_time_ns = step_time_s * 1_000_000_000
             trajectories = load_trajectories_csv(study.trajectories_path)
             gap_q = float(plan.step_spec.gap_q)
             gap_cutoffs = fit_interval_gap_cutoffs(
@@ -445,24 +456,40 @@ class AllStudyStepSequenceDataset(Dataset):
 
                 chip_idx = len(self.chips)
                 self.chips.append(chips)
-                self.meta.append(
-                    {
-                        **_incoming_movement_metadata(
-                            prepared,
-                            steps,
-                            step_time_s=step_time_s,
-                            max_step_length_m=chips.step_buffer_m,
-                        ),
-                        "study_id": study_id,
-                        "step_time_ns": step_time_ns,
-                        "time_features": time_features(
-                            steps["timestamp"], steps["start_lon"]
-                        ),
-                        "taxon_node_ids": torch.stack(node_rows),
-                        "individual_id": steps[INDIVIDUAL_COL].astype(str).tolist(),
-                        "taxon_name": steps["taxon_name"].tolist(),
-                    }
-                )
+                metadata = {
+                    **_incoming_movement_metadata(
+                        prepared,
+                        steps,
+                        step_time_s=step_time_s,
+                        max_step_length_m=chips.step_buffer_m,
+                    ),
+                    "study_id": study_id,
+                    "step_time_ns": step_time_ns,
+                    "time_features": time_features(
+                        steps["timestamp"], steps["start_lon"]
+                    ),
+                    "taxon_node_ids": torch.stack(node_rows),
+                    "individual_id": steps[INDIVIDUAL_COL].astype(str).tolist(),
+                    "taxon_name": steps["taxon_name"].tolist(),
+                }
+                if self.include_environment and self.alphaearth_gpu_cache:
+                    years = pd.to_datetime(steps["timestamp"]).dt.year
+                    metadata["alphaearth_group_id"] = torch.tensor(
+                        [
+                            self.alphaearth_catalog.resolve_group_id(
+                                study_id, year
+                            )
+                            for year in years
+                        ],
+                        dtype=torch.long,
+                    )
+                    metadata["alphaearth_center_deg"] = torch.from_numpy(
+                        steps[["start_lon", "start_lat"]].to_numpy(
+                            dtype=np.float64,
+                            copy=True,
+                        )
+                    )
+                self.meta.append(metadata)
 
                 for row_idx, row in steps.iterrows():
                     record = StepRecord(
@@ -509,7 +536,7 @@ class AllStudyStepSequenceDataset(Dataset):
             record = self.prev_records[record]
         window.reverse()
         n = len(window)
-        if self.include_environment:
+        if self.include_environment and not self.alphaearth_gpu_cache:
             rows = [
                 self.chips[record.chip_idx][record.row_idx]
                 for record in window
@@ -592,18 +619,38 @@ class AllStudyStepSequenceDataset(Dataset):
             "band_ids": list(self.band_ids),
         }
         if self.include_environment:
-            item["x"] = env.contiguous()
-            item["map_valid"] = env_valid.contiguous()
+            if self.alphaearth_gpu_cache:
+                item["alphaearth_group_id"] = torch.stack(
+                    [
+                        self.meta[record.chip_idx]["alphaearth_group_id"][
+                            record.row_idx
+                        ]
+                        for record in window
+                    ]
+                )
+                item["alphaearth_center_deg"] = torch.stack(
+                    [
+                        self.meta[record.chip_idx]["alphaearth_center_deg"][
+                            record.row_idx
+                        ]
+                        for record in window
+                    ]
+                )
+            else:
+                item["x"] = env.contiguous()
+                item["map_valid"] = env_valid.contiguous()
         return item
 
 
 def load_dataset(args, taxonomy, split, context_splits):
     context_splits = list(context_splits)
+    alphaearth_gpu_cache = getattr(args, "alphaearth_gpu_cache", False)
     cache_path = None
     if args.dataset_cache_dir is not None:
         payload = {
             "version": DATASET_CACHE_VERSION,
             "encoder": args.encoder,
+            "alphaearth_gpu_cache": alphaearth_gpu_cache,
             "studies": list(resolve_study_selection(args.studies)),
             "timescale": args.timescale,
             "split": split,
@@ -627,6 +674,7 @@ def load_dataset(args, taxonomy, split, context_splits):
         output_hw=OUTPUT_HW,
         taxonomy=taxonomy,
         include_environment=args.encoder == "spatial",
+        alphaearth_gpu_cache=alphaearth_gpu_cache,
     )
     if cache_path is not None:
         atomic_torch_save(cache_path, dataset)
@@ -643,7 +691,13 @@ def collate_step_sequences(items):
         "next_location_features",
         "step_duration_features",
     ]
-    if "x" in items[0]:
+    if "alphaearth_group_id" in items[0]:
+        time_keys = [
+            "alphaearth_group_id",
+            "alphaearth_center_deg",
+            *time_keys,
+        ]
+    elif "x" in items[0]:
         time_keys = ["x", "map_valid", *time_keys]
     batch = {
         key: pad_sequence([item[key] for item in items], batch_first=True)

@@ -9,6 +9,7 @@ from pathlib import Path
 import torch
 from torch.utils.data import DataLoader, Subset
 
+from step_lvm.alphaearth import AlphaEarthGPUCache
 from step_lvm.data import (
     collate_step_sequences,
     load_dataset,
@@ -140,6 +141,7 @@ def main():
     config = dict(checkpoint["config"])
     config["run_dir"] = str(run_dir)
     args = argparse.Namespace(**config)
+    args.alphaearth_gpu_cache = getattr(args, "alphaearth_gpu_cache", False)
     manifest = None
     manifest_sha256 = None
     if not args.smoke:
@@ -148,6 +150,7 @@ def main():
     taxonomy = TaxonomyVocabulary.from_dict(checkpoint["taxonomy"])
     device = torch.device("cuda")
     model = None
+    alphaearth_cache = None
     losses = {}
     energy_scores_m = {}
     baseline_energy_scores_m = {}
@@ -157,6 +160,15 @@ def main():
     for split in args.validation_splits:
         context_splits = [args.train_split, split]
         dataset = load_dataset(args, taxonomy, split, context_splits)
+        if args.alphaearth_gpu_cache:
+            if alphaearth_cache is None:
+                alphaearth_cache = AlphaEarthGPUCache(
+                    dataset.alphaearth_catalog, device, load_workers=16
+                )
+            elif dataset.alphaearth_catalog != alphaearth_cache.catalog:
+                raise ValueError(
+                    "AlphaEarth catalogs differ between validation splits"
+                )
         if model is None:
             model = build_model(dataset, taxonomy, args, device)
             restore_checkpoint(checkpoint, model)
@@ -200,6 +212,8 @@ def main():
         with torch.no_grad():
             for batch in loader:
                 n = int(batch["real_mask"].shape[0])
+                if alphaearth_cache is not None:
+                    batch = alphaearth_cache.materialize(batch)
                 out = forward_batch(
                     model, batch, device, use_amp=True, loss_final_only=True
                 )

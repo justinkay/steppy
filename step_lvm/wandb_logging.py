@@ -75,8 +75,14 @@ def collect_validation_previews(previews, batch, out, decoder=None):
         if component_log_probs is None:
             preview.update(
                 {
-                    "input": batch["x"][index, timestep, 0].clone().numpy(),
-                    "valid": batch["map_valid"][index, timestep, 0].clone().numpy(),
+                    "input": batch["x"][index, timestep, 0]
+                    .detach()
+                    .cpu()
+                    .numpy(),
+                    "valid": batch["map_valid"][index, timestep, 0]
+                    .detach()
+                    .cpu()
+                    .numpy(),
                     "band_id": batch["band_ids"][0],
                 }
             )
