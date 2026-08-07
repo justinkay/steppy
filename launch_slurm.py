@@ -17,7 +17,7 @@ TIMESCALES = (
 TRAIN_EPOCHS = 1_000_000
 MOVEBENCH2_ENV = Path("/data/vision/beery/scratch/justin/micromamba/envs/movebench2")
 SLURM_DIRECTIVES = (
-    "partition qos account mem cpus_per_task gpus_per_node nodes nodelist time"
+    "partition qos account mem cpus_per_task gpus_per_node nodes nodelist time array"
 ).split()
 
 
@@ -93,9 +93,9 @@ def render_script(repo_dir, slurm_defaults, job_name, command, output=None):
     return "\n".join(lines)
 
 
-def submit_script(script):
+def submit_script(script, *args):
     result = subprocess.run(
-        ["sbatch", "--parsable"],
+        ["sbatch", "--parsable", *args],
         input=script,
         text=True,
         capture_output=True,

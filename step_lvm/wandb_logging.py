@@ -317,3 +317,48 @@ def log_validation_result(config, result, lock_path, previews):
                 run.log(metrics)
     except Exception as exc:
         print(f"W&B validation logging failed: {exc}")
+
+
+def log_full_evaluation_result(config, result, lock_path):
+    project = config.get("wandb_project")
+    if not project:
+        return
+    try:
+        lock_path = Path(lock_path)
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with wandb.init(
+                entity=config.get("wandb_entity"),
+                project=project,
+                id=config["validation_wandb_id"],
+                resume="allow",
+                name=f"{Path(config['run_dir']).name}-validation",
+                job_type="full-evaluation",
+            ) as run:
+                run.define_metric("checkpoint_step")
+                run.define_metric(
+                    "full_evaluation/*", step_metric="checkpoint_step"
+                )
+                metrics = {"checkpoint_step": result["step"]}
+                for split, split_result in result["splits"].items():
+                    prefix = f"full_evaluation/{result['timescale']}/{split}"
+                    full = split_result["full"]
+                    common = split_result["common"]
+                    metrics.update(
+                        {
+                            f"{prefix}/full/raw_study_macro_energy_m": full[
+                                "raw_study_macro_energy_m"
+                            ],
+                            f"{prefix}/full/num_points": full["num_points"],
+                            f"{prefix}/common/num_points": common["num_points"],
+                            f"{prefix}/common/num_studies": common["num_studies"],
+                        }
+                    )
+                    for method, method_result in common["methods"].items():
+                        metrics[
+                            f"{prefix}/common/{method}/normalized_study_macro_energy"
+                        ] = method_result["normalized_study_macro_energy"]
+                run.log(metrics)
+    except Exception as exc:
+        print(f"W&B full-evaluation logging failed: {exc}")
