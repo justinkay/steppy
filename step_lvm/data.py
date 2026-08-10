@@ -1,4 +1,5 @@
 from bisect import bisect_left
+from collections import Counter
 from dataclasses import dataclass, replace
 import hashlib
 import json
@@ -48,7 +49,7 @@ from movebench.trajectories import (
 
 TAXON_COL = "individual-taxon-canonical-name"
 
-DATASET_CACHE_VERSION = 12
+DATASET_CACHE_VERSION = 13
 
 
 def _target_geometry(steps, idx, pixel_size_m, output_hw):
@@ -347,6 +348,27 @@ def predecessors_for_records(records, *, step_time_ns):
     return predecessor
 
 
+def loss_boundary_mask(window, mode, shared_predecessors=()):
+    """Mask loss before the most recent fallback or fan-out boundary."""
+    mask = torch.ones(len(window), dtype=torch.bool)
+    if mode == "none":
+        return mask
+
+    start = 0
+    for i, (older, newer) in enumerate(zip(window, window[1:]), start=1):
+        exact = (
+            older.burst_id == newer.burst_id
+            and older.point_id_end == newer.point_id_start
+            and older.timestamp_end_ns == newer.timestamp_ns
+        )
+        if (mode == "fallback" and not exact) or (
+            mode == "fanout" and older in shared_predecessors
+        ):
+            start = i
+    mask[:start] = False
+    return mask
+
+
 class AllStudyStepSequenceDataset(Dataset):
     def __init__(
         self,
@@ -359,10 +381,12 @@ class AllStudyStepSequenceDataset(Dataset):
         taxonomy: TaxonomyVocabulary,
         include_environment,
         alphaearth_gpu_cache=False,
+        loss_boundary="none",
         context_splits=None,
     ):
         self.include_environment = bool(include_environment)
         self.alphaearth_gpu_cache = bool(alphaearth_gpu_cache)
+        self.loss_boundary = loss_boundary
         self.target_split = str(split)
         self.context_splits = list(dict.fromkeys([str(x) for x in (context_splits or [split])]))
         if self.target_split not in self.context_splits:
@@ -522,6 +546,14 @@ class AllStudyStepSequenceDataset(Dataset):
             self.study_ids.append(study_id)
             self.windows.extend(study_windows)
 
+        self.shared_predecessors = set()
+        if self.loss_boundary == "fanout":
+            predecessor_counts = Counter(
+                record for record in self.prev_records.values() if record is not None
+            )
+            self.shared_predecessors = {
+                record for record, count in predecessor_counts.items() if count > 1
+            }
         if not self.windows:
             raise ValueError(f"No {self.target_split!r} sequence windows found for studies={studies!r}")
 
@@ -535,6 +567,11 @@ class AllStudyStepSequenceDataset(Dataset):
             window.append(record)
             record = self.prev_records[record]
         window.reverse()
+        boundary_mask = loss_boundary_mask(
+            window,
+            getattr(self, "loss_boundary", "none"),
+            getattr(self, "shared_predecessors", ()),
+        )
         n = len(window)
         if self.include_environment and not self.alphaearth_gpu_cache:
             rows = [
@@ -603,6 +640,7 @@ class AllStudyStepSequenceDataset(Dataset):
         item = {
             "target_loc_rowmajor": target_loc_rowmajor,
             "real_mask": real_mask,
+            "loss_boundary_mask": boundary_mask,
             "time_features": time,
             "next_location_features": next_location_features,
             "movement_features": movement_features,
@@ -645,12 +683,14 @@ class AllStudyStepSequenceDataset(Dataset):
 def load_dataset(args, taxonomy, split, context_splits):
     context_splits = list(context_splits)
     alphaearth_gpu_cache = getattr(args, "alphaearth_gpu_cache", False)
+    loss_boundary = getattr(args, "loss_boundary", "none")
     cache_path = None
     if args.dataset_cache_dir is not None:
         payload = {
             "version": DATASET_CACHE_VERSION,
             "encoder": args.encoder,
             "alphaearth_gpu_cache": alphaearth_gpu_cache,
+            "loss_boundary": loss_boundary,
             "studies": list(resolve_study_selection(args.studies)),
             "timescale": args.timescale,
             "split": split,
@@ -675,6 +715,7 @@ def load_dataset(args, taxonomy, split, context_splits):
         taxonomy=taxonomy,
         include_environment=args.encoder == "spatial",
         alphaearth_gpu_cache=alphaearth_gpu_cache,
+        loss_boundary=loss_boundary,
     )
     if cache_path is not None:
         atomic_torch_save(cache_path, dataset)
@@ -686,6 +727,7 @@ def collate_step_sequences(items):
     time_keys = [
         "target_loc_rowmajor",
         "real_mask",
+        "loss_boundary_mask",
         "time_features",
         "movement_features",
         "next_location_features",

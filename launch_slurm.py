@@ -9,10 +9,10 @@ import yaml
 
 
 TIMESCALES = (
-    # "1h", 
-    "12h", 
-    # "1d", 
-    # "7d"
+    "1h",
+    "12h",
+    "1d",
+    "7d",
 )
 TRAIN_EPOCHS = 1_000_000
 MOVEBENCH2_ENV = Path("/data/vision/beery/scratch/justin/micromamba/envs/movebench2")

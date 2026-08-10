@@ -23,6 +23,7 @@ from step_lvm.data import (
     ChipDataset,
     StepRecord,
     collate_step_sequences,
+    loss_boundary_mask,
     _target_geometry,
     _incoming_movement_metadata,
     time_features,
@@ -48,6 +49,28 @@ class TimeFeaturesTest(unittest.TestCase):
             dtype=torch.float32,
         )
         torch.testing.assert_close(features[0], expected)
+
+
+class LossBoundaryMaskTest(unittest.TestCase):
+    def test_masks_before_latest_fallback_or_shared_predecessor(self):
+        records = [
+            StepRecord(0, 0, 1, 2, 0, 10, 1),
+            StepRecord(0, 1, 2, 3, 10, 20, 1),
+            StepRecord(0, 2, 8, 9, 50, 60, 2),
+            StepRecord(0, 3, 9, 10, 60, 70, 2),
+        ]
+        torch.testing.assert_close(
+            loss_boundary_mask(records, "none"),
+            torch.tensor([True, True, True, True]),
+        )
+        torch.testing.assert_close(
+            loss_boundary_mask(records, "fallback"),
+            torch.tensor([False, False, True, True]),
+        )
+        torch.testing.assert_close(
+            loss_boundary_mask(records, "fanout", {records[0]}),
+            torch.tensor([False, True, True, True]),
+        )
 
 
 def make_chip_dataset(start_lon, start_lat, end_lon, end_lat, load_layer):

@@ -288,30 +288,35 @@ def log_validation_result(config, result, lock_path, previews):
                 name=f"{Path(config['run_dir']).name}-validation",
                 job_type="validation",
             ) as run:
+                prefix = (
+                    f"validation/{config['timescale']}"
+                    if config.get("wandb_timescale_metrics")
+                    else "validation"
+                )
                 run.define_metric("checkpoint_step")
-                run.define_metric("validation/*", step_metric="checkpoint_step")
+                run.define_metric(f"{prefix}/*", step_metric="checkpoint_step")
                 metrics = {
                     "checkpoint_step": result["step"],
-                    "validation/mean_loss": result["mean_loss"],
+                    f"{prefix}/mean_loss": result["mean_loss"],
                     **{
-                        f"validation/{split}_loss": loss
+                        f"{prefix}/{split}_loss": loss
                         for split, loss in result["losses"].items()
                     },
                 }
                 if "energy_scores_m" in result:
-                    metrics["validation/mean_energy_score_m"] = (
+                    metrics[f"{prefix}/mean_energy_score_m"] = (
                         result["mean_energy_score_m"]
                     )
                     for split, score in result["energy_scores_m"].items():
-                        metrics[f"validation/{split}_energy_score_m"] = score
+                        metrics[f"{prefix}/{split}_energy_score_m"] = score
                     for split, scores in result["baseline_energy_scores_m"].items():
                         for baseline, score in scores.items():
                             metrics[
-                                f"validation/{split}_{baseline}_energy_score_m"
+                                f"{prefix}/{split}_{baseline}_energy_score_m"
                             ] = score
                 for split, examples in previews.items():
                     if examples:
-                        metrics[f"validation/{split}_predictions"] = _validation_image(
+                        metrics[f"{prefix}/{split}_predictions"] = _validation_image(
                             split, examples, result["step"]
                         )
                 run.log(metrics)

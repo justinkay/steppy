@@ -248,6 +248,28 @@ class UNetDecoderTest(unittest.TestCase):
         )
         torch.testing.assert_close(final_out["loss"], final_loss)
 
+        capped_batch = dict(batch)
+        capped_batch["real_mask"] = torch.tensor(
+            [[True, True, True], [True, True, False]]
+        )
+        capped_batch["loss_boundary_mask"] = torch.tensor(
+            [[True, True, True], [False, True, False]]
+        )
+        capped_mask = torch.tensor(
+            [[False, True, True], [False, True, False]]
+        )
+        capped_out = forward_batch(
+            model,
+            capped_batch,
+            torch.device("cpu"),
+            loss_last_n=2,
+        )
+        torch.testing.assert_close(capped_out["loss_mask"], capped_mask)
+        capped_loss = F.cross_entropy(
+            capped_out["next_step_logits"][capped_mask], targets[capped_mask]
+        )
+        torch.testing.assert_close(capped_out["loss"], capped_loss)
+
     def test_current_and_future_targets_do_not_leak(self):
         base, changed, hidden = self._causal_outputs(
             torch.tensor([[0, 1, 2]]),

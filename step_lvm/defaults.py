@@ -5,7 +5,8 @@ from pathlib import Path
 MOVEBENCH_DATA_ROOT = os.environ.get("MOVEBENCH_DATA_ROOT", "/archive/vision/beery/movebench/")
 RUNS_DIR = Path("runs")
 WANDB_ENTITY = "justinkay"
-WANDB_PROJECT = "steppy2"
+WANDB_PROJECT = "steppy3"
+VALIDATION_MANIFEST = "fixed_validation_v2.json"
 
 STUDY_SELECTION = "all"
 TIMESCALE = "1h"

@@ -41,8 +41,8 @@ def parse_args():
     return parser.parse_args()
 
 
-def load_validation_manifest(num_samples):
-    payload = VALIDATION_MANIFEST.read_bytes()
+def load_validation_manifest(num_samples, path=VALIDATION_MANIFEST):
+    payload = path.read_bytes()
     manifest = json.loads(payload)
     manifest_samples = manifest["num_samples_per_split"]
     if manifest_samples != num_samples:
@@ -145,7 +145,12 @@ def main():
     manifest = None
     manifest_sha256 = None
     if not args.smoke:
-        manifest, manifest_sha256 = load_validation_manifest(args.val_examples)
+        manifest_path = VALIDATION_MANIFEST.parent / config.get(
+            "validation_manifest", VALIDATION_MANIFEST.name
+        )
+        manifest, manifest_sha256 = load_validation_manifest(
+            args.val_examples, manifest_path
+        )
     step = int(checkpoint["step"])
     taxonomy = TaxonomyVocabulary.from_dict(checkpoint["taxonomy"])
     device = torch.device("cuda")

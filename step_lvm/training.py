@@ -125,6 +125,7 @@ def forward_batch(
     use_amp=False,
     amp_dtype=torch.bfloat16,
     loss_final_only=False,
+    loss_last_n=0,
     movement_wta_loss=False,
 ):
     batch = {
@@ -133,7 +134,13 @@ def forward_batch(
     }
     B, _ = batch["real_mask"].shape
     real_mask = batch["real_mask"].bool()
-    loss_mask = real_mask
+    loss_mask = batch.get("loss_boundary_mask", real_mask).bool() & real_mask
+    if loss_last_n:
+        first_idx = (real_mask.sum(dim=1) - loss_last_n).clamp_min(0)
+        loss_mask &= torch.arange(
+            real_mask.shape[1],
+            device=device,
+        )[None] >= first_idx[:, None]
     if loss_final_only:
         loss_mask = torch.zeros_like(real_mask)
         final_idx = real_mask.sum(dim=1).long() - 1
@@ -150,6 +157,7 @@ def forward_batch(
     ):
         out = model(batch, return_components=movement_wta_loss)
         out["target_loc_rowmajor"] = target_loc_rowmajor
+        out["loss_mask"] = loss_mask
         if movement_wta_loss:
             target_log_probs = out["target_component_log_probs"][loss_mask]
             winners = target_log_probs.argmax(dim=1, keepdim=True)

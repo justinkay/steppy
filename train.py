@@ -109,6 +109,12 @@ def parse_args():
         default=defaults.MOVEMENT_WTA_LOSS,
     )
     parser.add_argument("--target-last", action="store_true")
+    parser.add_argument("--loss-last-n", type=int, default=0)
+    parser.add_argument(
+        "--loss-boundary",
+        choices=("none", "fallback", "fanout"),
+        default="none",
+    )
     parser.add_argument("--vit-patch-size", type=int, default=defaults.VIT_PATCH_SIZE)
     parser.add_argument("--n-layers", type=int, default=defaults.N_LAYERS)
     parser.add_argument("--n-heads", type=int, default=defaults.N_HEADS)
@@ -166,6 +172,8 @@ def main():
         args.run_dir = checkpoint_path.parent.parent
         args.max_steps = cli_args.max_steps
         args.target_last = getattr(args, "target_last", False)
+        args.loss_last_n = getattr(args, "loss_last_n", 0)
+        args.loss_boundary = getattr(args, "loss_boundary", "none")
         args.weight_decay = getattr(args, "weight_decay", defaults.WEIGHT_DECAY)
         args.validation_slurm_config = cli_args.validation_slurm_config
         for key in (
@@ -192,6 +200,8 @@ def main():
         )
 
     args.alphaearth_gpu_cache = getattr(args, "alphaearth_gpu_cache", False)
+    if args.loss_last_n < 0:
+        raise ValueError("--loss-last-n must be non-negative")
     if args.movement_wta_loss and args.decoder != "movement":
         raise ValueError("--movement-wta-loss requires --decoder movement")
     if args.alphaearth_gpu_cache and args.encoder != "spatial":
@@ -213,10 +223,17 @@ def main():
     validation_dir.mkdir(parents=True, exist_ok=True)
     config = config_dict(args, run_dir)
     if checkpoint is None:
+        config["validation_manifest"] = defaults.VALIDATION_MANIFEST
+        config["wandb_timescale_metrics"] = True
         config["validation_wandb_id"] = new_run_id() if args.wandb_project else None
     write_json(run_dir / "config.json", config)
     wandb_run = init_training_run(
         args.wandb_entity, args.wandb_project, run_dir.name, config
+    )
+    train_loss_metric = (
+        f"train/{args.timescale}/loss"
+        if config.get("wandb_timescale_metrics")
+        else "train/loss"
     )
     torch.manual_seed(args.seed)
 
@@ -318,6 +335,7 @@ def main():
                 device,
                 use_amp=use_amp,
                 loss_final_only=args.target_last,
+                loss_last_n=args.loss_last_n,
                 movement_wta_loss=args.movement_wta_loss,
             )
             if args.timing_every:
@@ -357,6 +375,7 @@ def main():
                     "loss": train_loss,
                 }
                 row["batch_timesteps"] = batch_timesteps
+                row["loss_timesteps"] = int(out["loss_mask"].sum().item())
                 if timing_step:
                     row.update(timings)
                     if device.type == "cuda":
@@ -372,7 +391,7 @@ def main():
                 data_start = timer(device)
 
             if wandb_run and (log_step or timing_step):
-                wandb_run.log({"train/loss": train_loss}, step=global_step)
+                wandb_run.log({train_loss_metric: train_loss}, step=global_step)
 
             validation_due = (
                 not args.no_val
