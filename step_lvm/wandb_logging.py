@@ -45,6 +45,9 @@ def collect_validation_previews(previews, batch, out, decoder=None):
                     movement_features=batch["movement_features"][
                         batch_indices, final_indices
                     ].to(device),
+                    log_meters_per_pixel=batch["scale_features"][
+                        batch_indices
+                    ].to(device),
                 ),
                 return_components=True,
             )

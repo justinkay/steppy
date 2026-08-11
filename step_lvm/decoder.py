@@ -27,6 +27,9 @@ def build_decoder(
     classifier_weight=None, # for decoder_type='linear' only, if weight sharing with encoder
     input_channels=None,    # for decoder_type='unet' only
     num_filters=4,          # for movement decoders only
+    movement_length_units="pixels",
+    movement_length_parameterization="softplus",
+    movement_initial_meters_per_pixel=1.0,
 ):
     if decoder_type == "linear":
         return LinearCellDecoder(
@@ -34,7 +37,12 @@ def build_decoder(
         )
     if decoder_type == "movement":
         return MovementKernelDecoder(
-            d_model, output_hw, num_filters=num_filters
+            d_model,
+            output_hw,
+            num_filters=num_filters,
+            length_units=movement_length_units,
+            length_parameterization=movement_length_parameterization,
+            initial_meters_per_pixel=movement_initial_meters_per_pixel,
         )
     if decoder_type == "categorical_movement":
         return CategoricalMovementDecoder(
@@ -49,6 +57,7 @@ def build_decoder(
 class DecoderFeatures:
     query_hidden: torch.Tensor
     movement_features: torch.Tensor | None = None
+    log_meters_per_pixel: torch.Tensor | None = None
     image_hidden: torch.Tensor | None = None
     spatial_skips: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
     input_image: torch.Tensor | None = None
@@ -91,7 +100,16 @@ class MovementKernelDecoder(nn.Module):
     """
     requires_spatial_features = False
 
-    def __init__(self, d_model, output_hw, num_filters=4):
+    def __init__(
+        self,
+        d_model,
+        output_hw,
+        num_filters=4,
+        *,
+        length_units="pixels",
+        length_parameterization="softplus",
+        initial_meters_per_pixel=1.0,
+    ):
         """
         Args:
             d_model: hidden dim of model/encoder
@@ -100,8 +118,16 @@ class MovementKernelDecoder(nn.Module):
         super().__init__()
         self.output_hw = tuple(output_hw)
         self.num_filters = int(num_filters)
+        self.length_units = str(length_units)
+        self.length_parameterization = str(length_parameterization)
         if self.num_filters < 1:
             raise ValueError("num_filters must be positive")
+        if self.length_units not in ("pixels", "meters"):
+            raise ValueError(f"Unknown length units: {self.length_units}")
+        if self.length_parameterization not in ("softplus", "log-mean"):
+            raise ValueError(
+                f"Unknown length parameterization: {self.length_parameterization}"
+            )
 
         # 5 params per gamma/vonmises filter:
         # (mixture weight, gamma mean, gamma shape, von mises mean, von mises concentration)
@@ -127,7 +153,7 @@ class MovementKernelDecoder(nn.Module):
             persistent=False,
         )
 
-        # initialize filters - step lengths logarithmically spaced (in px space)
+        # initialize filters with step lengths logarithmically spaced on the grid
         if self.num_filters == 1:
             mean_lengths = torch.ones(1)
         else:
@@ -137,12 +163,20 @@ class MovementKernelDecoder(nn.Module):
                 math.log10(max_mean),
                 self.num_filters,
             )
+        if self.length_units == "meters":
+            mean_lengths *= float(initial_meters_per_pixel)
+
+        if self.length_parameterization == "softplus":
+            mean_targets = mean_lengths - 1e-4
+            mean_bias = mean_targets + torch.log(-torch.expm1(-mean_targets))
+        else:
+            mean_bias = mean_lengths.log()
 
         # initialize the bias for the different components of each filter to sensible priors
         bias = torch.stack(
             [
                 torch.zeros(self.num_filters),                  # mixture weight - prior is uniform
-                torch.log(torch.expm1(mean_lengths - 1e-4)),    # gamma means - init to log-spaced step lengths computed above 
+                mean_bias,                                      # gamma mean
                 torch.full(                                     # gamma shape = 2.0
                     (self.num_filters,),
                     math.log(math.expm1(2.0 - 1e-4)),
@@ -168,9 +202,12 @@ class MovementKernelDecoder(nn.Module):
             self.num_filters,
             5,
         )
+        mean_parameter = raw[..., 1]
+        if self.length_parameterization == "softplus":
+            mean_parameter = F.softplus(mean_parameter) + 1e-4
         return (
             F.log_softmax(raw[..., 0], dim=-1),
-            F.softplus(raw[..., 1]) + 1e-4,
+            mean_parameter,
             F.softplus(raw[..., 2]) + 1e-4,
             raw[..., 3],
             F.softplus(raw[..., 4]),
@@ -192,7 +229,7 @@ class MovementKernelDecoder(nn.Module):
             logits = self.parameter_head(query_hidden.float())
             (
                 log_mixture,
-                gamma_mean,
+                mean_parameter,
                 gamma_shape,
                 mean_turn,
                 concentration,
@@ -206,8 +243,26 @@ class MovementKernelDecoder(nn.Module):
             radius = self.subcell_radius[None, None]
             log_radius = self.subcell_log_radius[None, None]
             bearing = self.subcell_bearing[None, None]
+            if self.length_units == "meters":
+                if features.log_meters_per_pixel is None:
+                    raise ValueError(
+                        "meter-space movement decoding requires meters per pixel"
+                    )
+                log_meters_per_pixel = (
+                    features.log_meters_per_pixel.float().reshape(-1, 1, 1, 1, 1)
+                )
+                radius = radius * log_meters_per_pixel.exp()
+                log_radius = log_radius + log_meters_per_pixel
             shape = gamma_shape[..., None, None, None]
-            rate = (gamma_shape / gamma_mean)[..., None, None, None]
+            if self.length_parameterization == "softplus":
+                rate = (gamma_shape / mean_parameter)[..., None, None, None]
+                log_rate = rate.log()
+                rate_radius = rate * radius
+            else:
+                log_rate = (
+                    gamma_shape.log() - mean_parameter
+                )[..., None, None, None]
+                rate_radius = (log_rate + log_radius).exp()
             direction = (start_bearing[:, None] + mean_turn)[..., None, None, None]
             concentration = concentration[..., None, None, None]
 
@@ -217,10 +272,10 @@ class MovementKernelDecoder(nn.Module):
                 + concentration.abs()
             )
             log_density = (
-                shape * rate.log()
+                shape * log_rate
                 - torch.lgamma(shape)
                 + (shape - 2.0) * log_radius
-                - rate * radius
+                - rate_radius
                 + concentration * (bearing - direction).cos()
                 - math.log(2 * math.pi)
                 - log_i0

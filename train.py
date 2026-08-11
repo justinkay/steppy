@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import math
 import sys
 import time
 from datetime import datetime
@@ -26,7 +25,6 @@ from step_lvm.data import (
 )
 from step_lvm.taxonomy import TaxonomyVocabulary, load_taxonomy_vocabulary
 from step_lvm.training import (
-    EpochShuffleSampler,
     append_jsonl,
     build_model,
     forward_batch,
@@ -34,6 +32,7 @@ from step_lvm.training import (
     replace_hardlink,
     restore_checkpoint,
     save_checkpoint,
+    shuffled_batches,
     write_json,
 )
 from step_lvm.wandb_logging import init_training_run, new_run_id
@@ -73,7 +72,6 @@ def parse_args():
     )
     parser.add_argument("--prefetch-factor", type=int, default=defaults.PREFETCH_FACTOR)
     parser.add_argument("--seed", type=int, default=defaults.SEED)
-    parser.add_argument("--epochs", type=int, default=defaults.EPOCHS)
     parser.add_argument("--max-steps", type=int, default=0)
     parser.add_argument("--log-every", type=int, default=defaults.LOG_EVERY)
     parser.add_argument("--timing-every", type=int, default=defaults.TIMING_EVERY)
@@ -103,6 +101,16 @@ def parse_args():
         default=defaults.DECODER,
     )
     parser.add_argument("--num-filters", type=int, default=defaults.NUM_FILTERS)
+    parser.add_argument(
+        "--movement-length-units",
+        choices=("pixels", "meters"),
+        default=defaults.MOVEMENT_LENGTH_UNITS,
+    )
+    parser.add_argument(
+        "--movement-length-parameterization",
+        choices=("softplus", "log-mean"),
+        default=defaults.MOVEMENT_LENGTH_PARAMETERIZATION,
+    )
     parser.add_argument(
         "--movement-wta-loss",
         action="store_true",
@@ -200,10 +208,27 @@ def main():
         )
 
     args.alphaearth_gpu_cache = getattr(args, "alphaearth_gpu_cache", False)
+    args.movement_length_units = getattr(
+        args, "movement_length_units", defaults.MOVEMENT_LENGTH_UNITS
+    )
+    args.movement_length_parameterization = getattr(
+        args,
+        "movement_length_parameterization",
+        defaults.MOVEMENT_LENGTH_PARAMETERIZATION,
+    )
     if args.loss_last_n < 0:
         raise ValueError("--loss-last-n must be non-negative")
     if args.movement_wta_loss and args.decoder != "movement":
         raise ValueError("--movement-wta-loss requires --decoder movement")
+    if args.decoder != "movement" and (
+        args.movement_length_units != defaults.MOVEMENT_LENGTH_UNITS
+        or args.movement_length_parameterization
+        != defaults.MOVEMENT_LENGTH_PARAMETERIZATION
+    ):
+        raise ValueError(
+            "--movement-length-units and --movement-length-parameterization "
+            "require --decoder movement"
+        )
     if args.alphaearth_gpu_cache and args.encoder != "spatial":
         raise ValueError("--alphaearth-gpu-cache requires --encoder spatial")
     run_dir = Path(args.run_dir)
@@ -251,23 +276,17 @@ def main():
             f"training dataset size changed: "
             f"{checkpoint['train_dataset_size']} -> {len(train_dataset)}"
         )
-    batches_per_epoch = math.ceil(len(train_dataset) / args.batch_size)
-    start_epoch = int(checkpoint["next_epoch"]) if checkpoint else 0
-    start_batch = int(checkpoint["next_batch_in_epoch"]) if checkpoint else 0
     global_step = int(checkpoint["step"]) if checkpoint else 0
-    if not 0 <= start_batch < batches_per_epoch:
-        raise ValueError(f"invalid checkpoint batch cursor: {start_batch}")
-    if start_epoch >= args.epochs or (
-        args.max_steps and global_step >= args.max_steps
-    ):
+    if args.max_steps and global_step >= args.max_steps:
         if wandb_run:
             wandb_run.finish()
         return
 
-    sampler = EpochShuffleSampler(train_dataset, args.seed)
+    batch_sampler = shuffled_batches(
+        train_dataset, args.batch_size, args.seed, global_step
+    )
     loader_kwargs = {
-        "batch_size": args.batch_size,
-        "sampler": sampler,
+        "batch_sampler": batch_sampler,
         "num_workers": args.num_workers,
         "collate_fn": collate_step_sequences,
         "pin_memory": args.pin_memory,
@@ -306,145 +325,127 @@ def main():
     print(f"train_windows={len(train_dataset)} taxonomy_nodes={taxonomy.num_nodes}")
     print(f"validation_splits={args.validation_splits} val_examples={args.val_examples}")
 
-    for epoch in range(start_epoch, args.epochs):
-        model.train()
-        batch_start = start_batch if epoch == start_epoch else 0
-        sampler.set_epoch(epoch, batch_start * args.batch_size)
-        batches = iter(train_loader)
-        data_start = timer(device) if args.timing_every else None
-        for batch_index, batch in enumerate(batches, start=batch_start):
-            timings = {}
+    model.train()
+    data_start = timer(device) if args.timing_every else None
+    for batch in train_loader:
+        timings = {}
+        if args.timing_every:
+            t0 = timer(device)
+            timings["data_s"] = t0 - data_start
+        batch_timesteps = int(batch["real_mask"].sum(dim=1).max().item())
+        optimizer.zero_grad(set_to_none=True)
+        if args.timing_every:
+            t1 = timer(device)
+        if alphaearth_cache is not None:
             if args.timing_every:
-                t0 = timer(device)
-                timings["data_s"] = t0 - data_start
-            batch_timesteps = int(batch["real_mask"].sum(dim=1).max().item())
-            optimizer.zero_grad(set_to_none=True)
+                environment_start = timer(device)
+            batch = alphaearth_cache.materialize(batch)
             if args.timing_every:
-                t1 = timer(device)
-            if alphaearth_cache is not None:
-                if args.timing_every:
-                    environment_start = timer(device)
-                batch = alphaearth_cache.materialize(batch)
-                if args.timing_every:
-                    timings["environment_s"] = timer(device) - environment_start
-            if args.timing_every:
-                forward_start = timer(device)
-            out = forward_batch(
+                timings["environment_s"] = timer(device) - environment_start
+        if args.timing_every:
+            forward_start = timer(device)
+        out = forward_batch(
+            model,
+            batch,
+            device,
+            use_amp=use_amp,
+            loss_final_only=args.target_last,
+            loss_last_n=args.loss_last_n,
+            movement_wta_loss=args.movement_wta_loss,
+        )
+        if args.timing_every:
+            t2 = timer(device)
+            timings["forward_s"] = t2 - forward_start
+        out["loss"].backward()
+        if args.timing_every:
+            t3 = timer(device)
+            timings["backward_s"] = t3 - t2
+        if args.grad_clip:
+            torch.nn.utils.clip_grad_norm_(
+                model.parameters(), args.grad_clip
+            )
+        optimizer.step()
+        if args.timing_every:
+            t4 = timer(device)
+            timings["optim_s"] = t4 - t3
+            timings["step_s"] = t4 - t0
+
+        global_step += 1
+
+        train_loss = float(out["loss"].detach().cpu())
+        log_step = global_step == 1 or global_step % args.log_every == 0
+        timing_step = args.timing_every and (
+            global_step == 1 or global_step % args.timing_every == 0
+        )
+        if log_step or timing_step:
+            row = {"split": "train", "step": global_step, "loss": train_loss}
+            row["batch_timesteps"] = batch_timesteps
+            row["loss_timesteps"] = int(out["loss_mask"].sum().item())
+            if timing_step:
+                row.update(timings)
+                if device.type == "cuda":
+                    row["cuda_peak_allocated_bytes"] = (
+                        torch.cuda.max_memory_allocated(device)
+                    )
+                    row["cuda_peak_reserved_bytes"] = (
+                        torch.cuda.max_memory_reserved(device)
+                    )
+            append_jsonl(metrics_path, row)
+            print(row)
+        if args.timing_every:
+            data_start = timer(device)
+
+        if wandb_run and (log_step or timing_step):
+            wandb_run.log({train_loss_metric: train_loss}, step=global_step)
+
+        validation_due = (
+            not args.no_val
+            and args.val_every
+            and global_step % args.val_every == 0
+        )
+        stopping = bool(args.max_steps and global_step >= args.max_steps)
+        if validation_due or stopping:
+            snapshot = checkpoints_dir / f"step_{global_step}.pt"
+            save_checkpoint(
+                snapshot,
                 model,
-                batch,
-                device,
-                use_amp=use_amp,
-                loss_final_only=args.target_last,
-                loss_last_n=args.loss_last_n,
-                movement_wta_loss=args.movement_wta_loss,
+                optimizer,
+                taxonomy,
+                config,
+                step=global_step,
+                train_dataset_size=len(train_dataset),
             )
-            if args.timing_every:
-                t2 = timer(device)
-                timings["forward_s"] = t2 - forward_start
-            out["loss"].backward()
-            if args.timing_every:
-                t3 = timer(device)
-                timings["backward_s"] = t3 - t2
-            if args.grad_clip:
-                torch.nn.utils.clip_grad_norm_(
-                    model.parameters(), args.grad_clip
-                )
-            optimizer.step()
-            if args.timing_every:
-                t4 = timer(device)
-                timings["optim_s"] = t4 - t3
-                timings["step_s"] = t4 - t0
+            replace_hardlink(snapshot, checkpoints_dir / "last.pt")
+            if validation_due:
+                try:
+                    slurm_defaults = load_slurm_defaults(
+                        args.validation_slurm_config
+                    )
+                    command = [
+                        sys.executable,
+                        repo_dir / "validate.py",
+                        "--checkpoint",
+                        snapshot.resolve(),
+                    ]
+                    script = render_script(
+                        repo_dir,
+                        slurm_defaults,
+                        f"{run_dir.name}-val-{global_step}",
+                        command,
+                        output=validation_dir / "slurm-%j.out",
+                    )
+                    job_id = submit_script(script)
+                    print(f"validation step={global_step} job={job_id}")
+                except (Exception, SystemExit) as exc:
+                    print(
+                        f"validation submission failed at step "
+                        f"{global_step}: {exc}"
+                    )
 
-            global_step += 1
-            next_batch = batch_index + 1
-            if next_batch == batches_per_epoch:
-                next_epoch, next_batch = epoch + 1, 0
-            else:
-                next_epoch = epoch
-
-            train_loss = float(out["loss"].detach().cpu())
-            log_step = global_step == 1 or global_step % args.log_every == 0
-            timing_step = args.timing_every and (
-                global_step == 1 or global_step % args.timing_every == 0
-            )
-            if log_step or timing_step:
-                row = {
-                    "split": "train",
-                    "epoch": epoch,
-                    "step": global_step,
-                    "loss": train_loss,
-                }
-                row["batch_timesteps"] = batch_timesteps
-                row["loss_timesteps"] = int(out["loss_mask"].sum().item())
-                if timing_step:
-                    row.update(timings)
-                    if device.type == "cuda":
-                        row["cuda_peak_allocated_bytes"] = (
-                            torch.cuda.max_memory_allocated(device)
-                        )
-                        row["cuda_peak_reserved_bytes"] = (
-                            torch.cuda.max_memory_reserved(device)
-                        )
-                append_jsonl(metrics_path, row)
-                print(row)
-            if args.timing_every:
-                data_start = timer(device)
-
-            if wandb_run and (log_step or timing_step):
-                wandb_run.log({train_loss_metric: train_loss}, step=global_step)
-
-            validation_due = (
-                not args.no_val
-                and args.val_every
-                and global_step % args.val_every == 0
-            )
-            stopping = bool(args.max_steps and global_step >= args.max_steps) or (
-                next_epoch >= args.epochs
-            )
-            if validation_due or stopping:
-                snapshot = checkpoints_dir / f"step_{global_step}.pt"
-                save_checkpoint(
-                    snapshot,
-                    model,
-                    optimizer,
-                    taxonomy,
-                    config,
-                    step=global_step,
-                    next_epoch=next_epoch,
-                    next_batch_in_epoch=next_batch,
-                    train_dataset_size=len(train_dataset),
-                )
-                replace_hardlink(snapshot, checkpoints_dir / "last.pt")
-                if validation_due:
-                    try:
-                        slurm_defaults = load_slurm_defaults(
-                            args.validation_slurm_config
-                        )
-                        command = [
-                            sys.executable,
-                            repo_dir / "validate.py",
-                            "--checkpoint",
-                            snapshot.resolve(),
-                        ]
-                        script = render_script(
-                            repo_dir,
-                            slurm_defaults,
-                            f"{run_dir.name}-val-{global_step}",
-                            command,
-                            output=validation_dir / "slurm-%j.out",
-                        )
-                        job_id = submit_script(script)
-                        print(f"validation step={global_step} job={job_id}")
-                    except (Exception, SystemExit) as exc:
-                        print(
-                            f"validation submission failed at step "
-                            f"{global_step}: {exc}"
-                        )
-
-            if stopping:
-                if wandb_run:
-                    wandb_run.finish()
-                return
+        if stopping:
+            if wandb_run:
+                wandb_run.finish()
+            return
 
 
 if __name__ == "__main__":

@@ -3,12 +3,15 @@ import os
 import tempfile
 import uuid
 from contextlib import contextmanager
+from itertools import count, islice
 from pathlib import Path
+from statistics import median
 
 import torch
 import torch.nn.functional as F
-from torch.utils.data import Sampler
+from torch.utils.data import BatchSampler, RandomSampler
 
+from step_lvm import defaults
 from step_lvm.decoder import MovementKernelDecoder, build_decoder
 from step_lvm.encoder import (
     AlphaEarthViTCStem,
@@ -23,24 +26,17 @@ from step_lvm.sequence import StepSequenceBuilder, StepSequenceLayout
 CHECKPOINT_VERSION = 7
 
 
-class EpochShuffleSampler(Sampler):
-    def __init__(self, dataset, seed):
-        self.dataset = dataset
-        self.seed = int(seed)
-        self.epoch = 0
-        self.start_index = 0
-
-    def set_epoch(self, epoch, start_index=0):
-        self.epoch = int(epoch)
-        self.start_index = int(start_index)
-
-    def __iter__(self):
-        generator = torch.Generator().manual_seed(self.seed + self.epoch)
-        indices = torch.randperm(len(self.dataset), generator=generator).tolist()
-        yield from indices[self.start_index :]
-
-    def __len__(self):
-        return len(self.dataset) - self.start_index
+def shuffled_batches(dataset, batch_size, seed, start_step):
+    batches_per_cycle = (len(dataset) + batch_size - 1) // batch_size
+    cycle, start_batch = divmod(start_step, batches_per_cycle)
+    for cycle in count(cycle):
+        sampler = RandomSampler(
+            dataset,
+            generator=torch.Generator().manual_seed(seed + cycle),
+        )
+        batches = BatchSampler(sampler, batch_size, drop_last=False)
+        yield from islice(batches, start_batch, None)
+        start_batch = 0
 
 
 def build_model(dataset, taxonomy, args, device):
@@ -89,6 +85,20 @@ def build_model(dataset, taxonomy, args, device):
         else None
     )
 
+    movement_length_units = getattr(
+        args, "movement_length_units", defaults.MOVEMENT_LENGTH_UNITS
+    )
+    movement_length_parameterization = getattr(
+        args,
+        "movement_length_parameterization",
+        defaults.MOVEMENT_LENGTH_PARAMETERIZATION,
+    )
+    movement_initial_meters_per_pixel = 1.0
+    if args.decoder == "movement" and movement_length_units == "meters":
+        movement_initial_meters_per_pixel = median(
+            float(chip.pixel_size_m) for chip in dataset.chips
+        )
+
     decoder = build_decoder(
         args.decoder,
         hidden_dim,
@@ -96,6 +106,9 @@ def build_model(dataset, taxonomy, args, device):
         classifier_weight=classifier_weight,
         input_channels=channels,
         num_filters=args.num_filters,
+        movement_length_units=movement_length_units,
+        movement_length_parameterization=movement_length_parameterization,
+        movement_initial_meters_per_pixel=movement_initial_meters_per_pixel,
     )
 
     encoder = build_encoder(
@@ -232,8 +245,6 @@ def save_checkpoint(
     config,
     *,
     step,
-    next_epoch,
-    next_batch_in_epoch,
     train_dataset_size,
 ):
     atomic_torch_save(
@@ -241,8 +252,6 @@ def save_checkpoint(
         {
             "checkpoint_version": CHECKPOINT_VERSION,
             "step": int(step),
-            "next_epoch": int(next_epoch),
-            "next_batch_in_epoch": int(next_batch_in_epoch),
             "train_dataset_size": int(train_dataset_size),
             "torch_rng_state": torch.get_rng_state(),
             "cuda_rng_states": torch.cuda.get_rng_state_all()

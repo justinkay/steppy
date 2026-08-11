@@ -199,11 +199,18 @@ class Steppy(nn.Module):
                 w=self.layout.image_w,
             )
         del hidden
+        log_meters_per_pixel = batch.get("scale_features")
+        if log_meters_per_pixel is not None:
+            log_meters_per_pixel = log_meters_per_pixel[:, None].expand(
+                -1, num_timesteps, -1
+            ).reshape(-1, 1)
+
         features = DecoderFeatures(
             query_hidden=query_hidden_flat,
             movement_features=rearrange(
                 batch["movement_features"], "b t d -> (b t) d"
             ),
+            log_meters_per_pixel=log_meters_per_pixel,
             image_hidden=image_hidden,
             spatial_skips=encoded.spatial_skips,
             input_image=encoded.input_image,

@@ -1,5 +1,7 @@
+import math
 import tempfile
 import unittest
+from itertools import islice
 from types import SimpleNamespace
 
 import torch
@@ -20,6 +22,7 @@ from step_lvm.training import (
     load_checkpoint,
     restore_checkpoint,
     save_checkpoint,
+    shuffled_batches,
 )
 
 
@@ -297,6 +300,51 @@ class EncoderIntegrationTest(unittest.TestCase):
         self.assertTrue(torch.isfinite(gradient).all())
         self.assertGreater(float(gradient.abs().sum()), 0)
 
+    def test_meter_decoder_receives_scale_for_every_timestep(self):
+        dataset = SimpleNamespace(
+            band_ids=["band"],
+            output_hw=(9, 9),
+            chips=[SimpleNamespace(pixel_size_m=100.0)],
+        )
+        args = make_args(
+            "trajectory",
+            "movement",
+            sequence_len=3,
+        )
+        args.movement_length_units = "meters"
+        args.movement_length_parameterization = "log-mean"
+        model = build_model(
+            dataset,
+            FakeTaxonomy(),
+            args,
+            torch.device("cpu"),
+        )
+        batch = make_batch(
+            (9, 9),
+            include_environment=False,
+            batch_size=2,
+            timesteps=3,
+        )
+        batch["scale_features"] = torch.tensor(
+            [[math.log(100.0)], [math.log(250.0)]]
+        )
+        captured = []
+
+        def capture_scale(_, inputs):
+            captured.append(inputs[0].log_meters_per_pixel)
+
+        handle = model.decoder.register_forward_pre_hook(capture_scale)
+        with torch.no_grad():
+            model(batch)
+        handle.remove()
+
+        torch.testing.assert_close(
+            captured[0].exp().flatten(),
+            torch.tensor([100.0, 100.0, 100.0, 250.0, 250.0, 250.0]),
+        )
+        self.assertEqual(model.decoder.length_units, "meters")
+        self.assertEqual(model.decoder.length_parameterization, "log-mean")
+
     def test_movement_wta_loss_matches_winner_component_objective(self):
         dataset = SimpleNamespace(
             band_ids=["band"],
@@ -555,6 +603,12 @@ class EncoderIntegrationTest(unittest.TestCase):
         )
         self.assertFalse(torch.equal(shared, before))
 
+    def test_shuffled_batches_resume_at_global_step(self):
+        uninterrupted = list(islice(shuffled_batches(range(10), 4, 7, 0), 8))
+        resumed = list(islice(shuffled_batches(range(10), 4, 7, 5), 3))
+
+        self.assertEqual(resumed, uninterrupted[5:])
+
     def test_version7_checkpoint_round_trips_both_encodings(self):
         taxonomy = FakeTaxonomy()
         self.assertEqual(CHECKPOINT_VERSION, 7)
@@ -634,8 +688,6 @@ class EncoderIntegrationTest(unittest.TestCase):
                         taxonomy,
                         config,
                         step=1,
-                        next_epoch=0,
-                        next_batch_in_epoch=0,
                         train_dataset_size=1,
                     )
                     _, checkpoint = load_checkpoint(checkpoint_path)
@@ -644,8 +696,6 @@ class EncoderIntegrationTest(unittest.TestCase):
                         {
                             "checkpoint_version",
                             "step",
-                            "next_epoch",
-                            "next_batch_in_epoch",
                             "train_dataset_size",
                             "torch_rng_state",
                             "cuda_rng_states",
@@ -657,8 +707,6 @@ class EncoderIntegrationTest(unittest.TestCase):
                     )
                     self.assertEqual(checkpoint["checkpoint_version"], 7)
                     self.assertEqual(checkpoint["step"], 1)
-                    self.assertEqual(checkpoint["next_epoch"], 0)
-                    self.assertEqual(checkpoint["next_batch_in_epoch"], 0)
                     self.assertEqual(checkpoint["train_dataset_size"], 1)
                     self.assertEqual(checkpoint["config"], config)
                     self.assertEqual(checkpoint["taxonomy"], taxonomy.to_dict())

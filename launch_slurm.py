@@ -14,7 +14,6 @@ TIMESCALES = (
     "1d",
     "7d",
 )
-TRAIN_EPOCHS = 1_000_000
 MOVEBENCH2_ENV = Path("/data/vision/beery/scratch/justin/micromamba/envs/movebench2")
 SLURM_DIRECTIVES = (
     "partition qos account mem cpus_per_task gpus_per_node nodes nodelist time array"
@@ -78,8 +77,11 @@ def render_script(repo_dir, slurm_defaults, job_name, command, output=None):
     for key in SLURM_DIRECTIVES:
         if key in slurm_defaults:
             lines.append(f"#SBATCH --{key.replace('_', '-')}={slurm_defaults[key]}")
-    if output is not None:
-        lines.append(f"#SBATCH --output={output}")
+            
+    if output is None:
+        output = repo_dir / "slurm_logs" / "slurm-%j.out"
+    lines.append(f"#SBATCH --output={output}")
+
     lines += [
         "",
         "set -euo pipefail",
@@ -139,8 +141,6 @@ def main():
             *train_args,
             "--timescale",
             timescale,
-            "--epochs",
-            str(TRAIN_EPOCHS),
             "--run-dir",
             run_dir,
             "--slurm-config",

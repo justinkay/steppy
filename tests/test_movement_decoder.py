@@ -15,16 +15,21 @@ from step_lvm.decoder import (
 
 
 def inverse_softplus(value):
-    return math.log(math.expm1(value))
+    return value + math.log(-math.expm1(-value))
 
 
 def set_parameters(decoder, components):
     bias = []
     for logit, mean, shape, mean_turn, concentration in components:
+        mean_parameter = (
+            inverse_softplus(mean - 1e-4)
+            if decoder.length_parameterization == "softplus"
+            else math.log(mean)
+        )
         bias.extend(
             [
                 logit,
-                inverse_softplus(mean - 1e-4),
+                mean_parameter,
                 inverse_softplus(shape - 1e-4),
                 mean_turn,
                 inverse_softplus(concentration),
@@ -145,6 +150,117 @@ class MovementKernelDecoderTest(unittest.TestCase):
         )
         expected = torch.from_numpy(reference[0] / reference[0].sum()).float()
         torch.testing.assert_close(actual, expected, rtol=2e-6, atol=1e-8)
+
+    def test_length_units_and_parameterizations_are_equivalent(self):
+        output_hw = (21, 21)
+        meters_per_pixel = 250.0
+        movement = torch.tensor(
+            [[math.sin(0.3), math.cos(0.3), 0.0, 1.0, 0.0]]
+        )
+        outputs = {}
+
+        for length_units in ("pixels", "meters"):
+            for length_parameterization in ("softplus", "log-mean"):
+                with self.subTest(
+                    length_units=length_units,
+                    length_parameterization=length_parameterization,
+                ):
+                    decoder = MovementKernelDecoder(
+                        3,
+                        output_hw,
+                        num_filters=2,
+                        length_units=length_units,
+                        length_parameterization=length_parameterization,
+                        initial_meters_per_pixel=meters_per_pixel,
+                    ).eval()
+                    length_scale = (
+                        meters_per_pixel if length_units == "meters" else 1.0
+                    )
+                    set_parameters(
+                        decoder,
+                        [
+                            (0.4, 3.5 * length_scale, 4.0, -0.3, 3.0),
+                            (-0.4, 7.0 * length_scale, 6.0, 0.6, 5.0),
+                        ],
+                    )
+                    features = DecoderFeatures(
+                        query_hidden=torch.zeros(1, 3),
+                        movement_features=movement,
+                        log_meters_per_pixel=(
+                            torch.tensor([[math.log(meters_per_pixel)]])
+                            if length_units == "meters"
+                            else None
+                        ),
+                    )
+                    with torch.no_grad():
+                        outputs[
+                            length_units, length_parameterization
+                        ] = decoder(features)
+
+        expected = outputs["pixels", "softplus"]
+        for configuration, actual in outputs.items():
+            with self.subTest(configuration=configuration):
+                torch.testing.assert_close(
+                    actual,
+                    expected,
+                    rtol=2e-6,
+                    atol=1e-7,
+                )
+
+    def test_meter_space_uses_each_example_scale(self):
+        output_hw = (21, 21)
+        movement = torch.tensor(
+            [[math.sin(0.2), math.cos(0.2), 0.0, 1.0, 0.0]]
+        )
+        meter_decoder = MovementKernelDecoder(
+            2,
+            output_hw,
+            num_filters=1,
+            length_units="meters",
+            length_parameterization="log-mean",
+            initial_meters_per_pixel=100.0,
+        ).eval()
+        set_parameters(meter_decoder, [(0.0, 500.0, 5.0, 0.1, 4.0)])
+
+        with torch.no_grad():
+            actual = meter_decoder(
+                DecoderFeatures(
+                    query_hidden=torch.zeros(2, 2),
+                    movement_features=movement.expand(2, -1),
+                    log_meters_per_pixel=torch.tensor(
+                        [[math.log(100.0)], [math.log(200.0)]]
+                    ),
+                )
+            )
+
+        pixel_decoder = MovementKernelDecoder(
+            2,
+            output_hw,
+            num_filters=1,
+            length_parameterization="log-mean",
+        ).eval()
+        expected = []
+        with torch.no_grad():
+            for mean_pixels in (5.0, 2.5):
+                set_parameters(
+                    pixel_decoder,
+                    [(0.0, mean_pixels, 5.0, 0.1, 4.0)],
+                )
+                expected.append(
+                    pixel_decoder(
+                        DecoderFeatures(
+                            query_hidden=torch.zeros(1, 2),
+                            movement_features=movement,
+                        )
+                    )
+                )
+
+        torch.testing.assert_close(
+            actual,
+            torch.cat(expected),
+            rtol=2e-6,
+            atol=1e-7,
+        )
 
     def test_orientation_center_and_normalization(self):
         decoder = MovementKernelDecoder(2, (21, 21), num_filters=1).eval()
@@ -295,7 +411,12 @@ class MovementKernelDecoderTest(unittest.TestCase):
 
     def test_gradients_reach_every_parameter_group(self):
         torch.manual_seed(0)
-        decoder = MovementKernelDecoder(4, (9, 9), num_filters=2)
+        decoder = MovementKernelDecoder(
+            4,
+            (9, 9),
+            num_filters=2,
+            length_parameterization="log-mean",
+        )
         query = torch.randn(1, 4, requires_grad=True)
         movement = torch.tensor(
             [[math.sin(0.2), math.cos(0.2), 0.0, 1.0, 0.0]]
