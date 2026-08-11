@@ -137,7 +137,6 @@ def forward_batch(
     *,
     use_amp=False,
     amp_dtype=torch.bfloat16,
-    loss_final_only=False,
     loss_last_n=0,
     movement_wta_loss=False,
 ):
@@ -149,15 +148,7 @@ def forward_batch(
     real_mask = batch["real_mask"].bool()
     loss_mask = batch.get("loss_boundary_mask", real_mask).bool() & real_mask
     if loss_last_n:
-        first_idx = (real_mask.sum(dim=1) - loss_last_n).clamp_min(0)
-        loss_mask &= torch.arange(
-            real_mask.shape[1],
-            device=device,
-        )[None] >= first_idx[:, None]
-    if loss_final_only:
-        loss_mask = torch.zeros_like(real_mask)
-        final_idx = real_mask.sum(dim=1).long() - 1
-        loss_mask[torch.arange(B, device=device), final_idx] = True
+        loss_mask &= real_mask.cumsum(1) > real_mask.sum(1, True) - loss_last_n
     target_loc_rowmajor = batch["target_loc_rowmajor"]
     if target_loc_rowmajor.ndim == 1:
         target_loc_rowmajor = target_loc_rowmajor[None, :].expand(B, -1)

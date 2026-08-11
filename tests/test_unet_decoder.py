@@ -238,15 +238,12 @@ class UNetDecoderTest(unittest.TestCase):
             model,
             batch,
             torch.device("cpu"),
-            loss_final_only=True,
+            loss_last_n=1,
         )
         final_mask = torch.tensor(
             [[False, True, False], [True, False, False]]
         )
-        final_loss = F.cross_entropy(
-            final_out["next_step_logits"][final_mask], targets[final_mask]
-        )
-        torch.testing.assert_close(final_out["loss"], final_loss)
+        torch.testing.assert_close(final_out["loss_mask"], final_mask)
 
         capped_batch = dict(batch)
         capped_batch["real_mask"] = torch.tensor(

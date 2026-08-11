@@ -116,7 +116,6 @@ def parse_args():
         action="store_true",
         default=defaults.MOVEMENT_WTA_LOSS,
     )
-    parser.add_argument("--target-last", action="store_true")
     parser.add_argument("--loss-last-n", type=int, default=0)
     parser.add_argument(
         "--loss-boundary",
@@ -175,12 +174,14 @@ def main():
         cli_args.resume = resolve_resume_checkpoint(cli_args.run_dir)
     if cli_args.resume:
         checkpoint_path, checkpoint = load_checkpoint(cli_args.resume)
-        args = argparse.Namespace(**checkpoint["config"])
+        config = checkpoint["config"]
+        config["loss_last_n"] = int(config.pop("target_last", False)) or config.get(
+            "loss_last_n", 0
+        )
+        args = argparse.Namespace(**config)
         args.resume = checkpoint_path
         args.run_dir = checkpoint_path.parent.parent
         args.max_steps = cli_args.max_steps
-        args.target_last = getattr(args, "target_last", False)
-        args.loss_last_n = getattr(args, "loss_last_n", 0)
         args.loss_boundary = getattr(args, "loss_boundary", "none")
         args.weight_decay = getattr(args, "weight_decay", defaults.WEIGHT_DECAY)
         args.validation_slurm_config = cli_args.validation_slurm_config
@@ -349,7 +350,6 @@ def main():
             batch,
             device,
             use_amp=use_amp,
-            loss_final_only=args.target_last,
             loss_last_n=args.loss_last_n,
             movement_wta_loss=args.movement_wta_loss,
         )

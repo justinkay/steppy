@@ -220,15 +220,11 @@ def main():
                 if alphaearth_cache is not None:
                     batch = alphaearth_cache.materialize(batch)
                 out = forward_batch(
-                    model, batch, device, use_amp=True, loss_final_only=True
+                    model, batch, device, use_amp=True, loss_last_n=1
                 )
                 total_loss += float(out["loss"].detach().cpu()) * n
                 if target_geometry is not None:
-                    final_indices = batch["real_mask"].sum(dim=1).long() - 1
-                    logits = out["next_step_logits"][
-                        torch.arange(n, device=device),
-                        final_indices.to(device),
-                    ]
+                    logits = out["next_step_logits"][out["loss_mask"]]
                     probs = torch.softmax(logits.double(), dim=-1).reshape(
                         n, *OUTPUT_HW
                     )
