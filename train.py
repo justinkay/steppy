@@ -102,6 +102,12 @@ def parse_args():
     )
     parser.add_argument("--num-filters", type=int, default=defaults.NUM_FILTERS)
     parser.add_argument(
+        "--movement-filter-bank",
+        nargs="+",
+        default=list(defaults.MOVEMENT_FILTER_BANK),
+        metavar="DISTRIBUTION=COUNT",
+    )
+    parser.add_argument(
         "--movement-length-units",
         choices=("pixels", "meters"),
         default=defaults.MOVEMENT_LENGTH_UNITS,

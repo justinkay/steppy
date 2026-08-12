@@ -23,7 +23,7 @@ from step_lvm.model import Steppy, build_transformer_encoder
 from step_lvm.sequence import StepSequenceBuilder, StepSequenceLayout
 
 
-CHECKPOINT_VERSION = 7
+CHECKPOINT_VERSION = 8
 
 
 def shuffled_batches(dataset, batch_size, seed, start_step):
@@ -106,6 +106,11 @@ def build_model(dataset, taxonomy, args, device):
         classifier_weight=classifier_weight,
         input_channels=channels,
         num_filters=args.num_filters,
+        movement_filter_bank=getattr(
+            args,
+            "movement_filter_bank",
+            defaults.MOVEMENT_FILTER_BANK,
+        ),
         movement_length_units=movement_length_units,
         movement_length_parameterization=movement_length_parameterization,
         movement_initial_meters_per_pixel=movement_initial_meters_per_pixel,

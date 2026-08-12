@@ -49,6 +49,7 @@ def make_args(
         next_location_encoding=next_location_encoding,
         vit_patch_size=16,
         num_filters=num_filters,
+        movement_filter_bank=[f"gamma/von_mises={num_filters}"],
         sequence_len=sequence_len,
         n_heads=12,
         n_layers=1,
@@ -194,7 +195,7 @@ class EncoderIntegrationTest(unittest.TestCase):
                 layout=encoder.layout,
                 dropout=0.0,
             ),
-            MovementKernelDecoder(32, (17, 17), num_filters=2),
+            MovementKernelDecoder(32, (17, 17), ["gamma/von_mises=2"]),
         ).eval()
 
         def predict(targets):
@@ -299,6 +300,45 @@ class EncoderIntegrationTest(unittest.TestCase):
         gradient = model.decoder.parameter_head.weight.grad
         self.assertTrue(torch.isfinite(gradient).all())
         self.assertGreater(float(gradient.abs().sum()), 0)
+
+    def test_heterogeneous_movement_bank_trains_through_model(self):
+        dataset = SimpleNamespace(band_ids=["band"], output_hw=(9, 9))
+        args = make_args("trajectory", "movement", sequence_len=3)
+        args.movement_filter_bank = [
+            "gamma/von_mises=2",
+            "weibull/wrapped_cauchy=1",
+            "gaussian=1",
+            "student_t=1",
+            "stay=1",
+        ]
+        model = build_model(
+            dataset,
+            FakeTaxonomy(),
+            args,
+            torch.device("cpu"),
+        )
+        batch = make_batch(
+            (9, 9),
+            include_environment=False,
+            batch_size=2,
+            timesteps=3,
+        )
+
+        out = forward_batch(model, batch, torch.device("cpu"))
+        out["loss"].backward()
+
+        self.assertEqual(model.decoder.num_filters, 6)
+        self.assertEqual(
+            [group.name for group in model.decoder.filter_bank],
+            [
+                specification.rsplit("=", 1)[0]
+                for specification in args.movement_filter_bank
+            ],
+        )
+        self.assertEqual(out["next_step_logits"].shape, (2, 3, 81))
+        self.assertTrue(torch.isfinite(out["loss"]))
+        gradient = model.decoder.parameter_head.weight.grad
+        self.assertTrue(torch.isfinite(gradient).all())
 
     def test_meter_decoder_receives_scale_for_every_timestep(self):
         dataset = SimpleNamespace(
@@ -518,7 +558,7 @@ class EncoderIntegrationTest(unittest.TestCase):
         for decoder in ("movement", "categorical_movement"):
             with self.subTest(decoder=decoder), self.assertRaisesRegex(
                 ValueError,
-                "num_filters must be positive",
+                "(movement filter counts|num_filters) must be positive",
             ):
                 build_model(
                     dataset,
@@ -609,9 +649,9 @@ class EncoderIntegrationTest(unittest.TestCase):
 
         self.assertEqual(resumed, uninterrupted[5:])
 
-    def test_version7_checkpoint_round_trips_both_encodings(self):
+    def test_version8_checkpoint_round_trips_both_encodings(self):
         taxonomy = FakeTaxonomy()
-        self.assertEqual(CHECKPOINT_VERSION, 7)
+        self.assertEqual(CHECKPOINT_VERSION, 8)
 
         with tempfile.TemporaryDirectory() as directory:
             for encoding, decoder in (
@@ -632,6 +672,12 @@ class EncoderIntegrationTest(unittest.TestCase):
                         sequence_len=2,
                         next_location_encoding=encoding,
                     )
+                    if decoder == "movement":
+                        args.movement_filter_bank = [
+                            "gamma/von_mises=1",
+                            "student_t=1",
+                            "stay=1",
+                        ]
                     batch = make_batch(
                         (17, 17),
                         include_environment=False,
@@ -679,6 +725,7 @@ class EncoderIntegrationTest(unittest.TestCase):
                         "decoder": decoder,
                         "next_location_encoding": encoding,
                         "num_filters": 2,
+                        "movement_filter_bank": args.movement_filter_bank,
                         "movement_wta_loss": False,
                     }
                     save_checkpoint(
@@ -705,7 +752,7 @@ class EncoderIntegrationTest(unittest.TestCase):
                             "model",
                         },
                     )
-                    self.assertEqual(checkpoint["checkpoint_version"], 7)
+                    self.assertEqual(checkpoint["checkpoint_version"], 8)
                     self.assertEqual(checkpoint["step"], 1)
                     self.assertEqual(checkpoint["train_dataset_size"], 1)
                     self.assertEqual(checkpoint["config"], config)
@@ -776,16 +823,16 @@ class EncoderIntegrationTest(unittest.TestCase):
                                     value,
                                 )
 
-            version6_path = f"{directory}/version6.pt"
+            version7_path = f"{directory}/version7.pt"
             torch.save(
-                {"checkpoint_version": 6},
-                version6_path,
+                {"checkpoint_version": 7},
+                version7_path,
             )
             with self.assertRaisesRegex(
                 ValueError,
                 "unsupported checkpoint format",
             ):
-                load_checkpoint(version6_path)
+                load_checkpoint(version7_path)
 
 
 if __name__ == "__main__":

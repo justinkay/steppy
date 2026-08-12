@@ -6,17 +6,105 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-def _subcell_polar_coordinates(output_hw):
+_POSITIVE_EPS = 1e-4
+_LENGTH_PARAMETERS = {
+    "gamma": 2,
+    "weibull": 2,
+    "exponential": 1,
+    "lognormal": 2,
+}
+_TURN_PARAMETERS = {
+    "von_mises": 2,
+    "wrapped_cauchy": 2,
+    "uniform": 0,
+}
+_JOINT_PARAMETERS = {
+    "gaussian": 5,
+    "student_t": 6,
+    "stay": 0,
+}
+
+
+def _subcell_coordinates(output_hw):
     height, width = output_hw
     north = (height - 1) / 2 - torch.arange(height, dtype=torch.float32)
     east = torch.arange(width, dtype=torch.float32) - (width - 1) / 2
     north, east = torch.meshgrid(north, east, indexing="ij")
     east_offsets = torch.tensor([-0.25, -0.25, 0.25, 0.25])
     north_offsets = torch.tensor([-0.25, 0.25, -0.25, 0.25])
-    subcell_east = east[None] + east_offsets[:, None, None]
-    subcell_north = north[None] + north_offsets[:, None, None]
+    return (
+        east[None] + east_offsets[:, None, None],
+        north[None] + north_offsets[:, None, None],
+    )
+
+
+def _subcell_polar_coordinates(output_hw):
+    subcell_east, subcell_north = _subcell_coordinates(output_hw)
     radius = torch.sqrt(subcell_east.square() + subcell_north.square())
     return radius, radius.log(), torch.atan2(subcell_east, subcell_north)
+
+
+@dataclass(frozen=True)
+class MovementFilterGroup:
+    kind: str
+    count: int
+    length_distribution: str | None = None
+    turn_distribution: str | None = None
+
+    @property
+    def name(self):
+        if self.kind == "polar":
+            return f"{self.length_distribution}/{self.turn_distribution}"
+        return self.kind
+
+    @property
+    def num_distribution_parameters(self):
+        if self.kind == "polar":
+            return (
+                _LENGTH_PARAMETERS[self.length_distribution]
+                + _TURN_PARAMETERS[self.turn_distribution]
+            )
+        return _JOINT_PARAMETERS[self.kind]
+
+
+def parse_movement_filter_bank(specifications):
+    if isinstance(specifications, str):
+        specifications = [specifications]
+    groups = []
+    for specification in specifications:
+        try:
+            name, count_text = specification.rsplit("=", 1)
+            count = int(count_text)
+        except (AttributeError, TypeError, ValueError):
+            raise ValueError(
+                f"Invalid movement filter specification: {specification!r}"
+            ) from None
+        name = name.strip()
+        if count < 1:
+            raise ValueError("movement filter counts must be positive")
+        if "/" in name:
+            parts = name.split("/")
+            if (
+                len(parts) != 2
+                or parts[0] not in _LENGTH_PARAMETERS
+                or parts[1] not in _TURN_PARAMETERS
+            ):
+                raise ValueError(f"Unknown movement filter: {name}")
+            groups.append(
+                MovementFilterGroup(
+                    "polar",
+                    count,
+                    length_distribution=parts[0],
+                    turn_distribution=parts[1],
+                )
+            )
+        elif name in _JOINT_PARAMETERS:
+            groups.append(MovementFilterGroup(name, count))
+        else:
+            raise ValueError(f"Unknown movement filter: {name}")
+    if not groups:
+        raise ValueError("movement filter bank must not be empty")
+    return tuple(groups)
 
 
 def build_decoder(
@@ -26,7 +114,8 @@ def build_decoder(
     *,
     classifier_weight=None, # for decoder_type='linear' only, if weight sharing with encoder
     input_channels=None,    # for decoder_type='unet' only
-    num_filters=4,          # for movement decoders only
+    num_filters=4,          # for categorical_movement only
+    movement_filter_bank=("gamma/von_mises=4",),
     movement_length_units="pixels",
     movement_length_parameterization="softplus",
     movement_initial_meters_per_pixel=1.0,
@@ -39,7 +128,7 @@ def build_decoder(
         return MovementKernelDecoder(
             d_model,
             output_hw,
-            num_filters=num_filters,
+            filter_bank=movement_filter_bank,
             length_units=movement_length_units,
             length_parameterization=movement_length_parameterization,
             initial_meters_per_pixel=movement_initial_meters_per_pixel,
@@ -95,33 +184,25 @@ class LinearCellDecoder(nn.Module):
 
 
 class MovementKernelDecoder(nn.Module):
-    """
-    Predict next-step as a mixture of k gamma/von-mises distributions.
-    """
+    """Predict next-step as a configurable mixture of movement kernels."""
     requires_spatial_features = False
 
     def __init__(
         self,
         d_model,
         output_hw,
-        num_filters=4,
+        filter_bank=("gamma/von_mises=4",),
         *,
         length_units="pixels",
         length_parameterization="softplus",
         initial_meters_per_pixel=1.0,
     ):
-        """
-        Args:
-            d_model: hidden dim of model/encoder
-            output_hw: logits output size (e.g. (101,101))
-        """
         super().__init__()
         self.output_hw = tuple(output_hw)
-        self.num_filters = int(num_filters)
+        self.filter_bank = parse_movement_filter_bank(filter_bank)
+        self.num_filters = sum(group.count for group in self.filter_bank)
         self.length_units = str(length_units)
         self.length_parameterization = str(length_parameterization)
-        if self.num_filters < 1:
-            raise ValueError("num_filters must be positive")
         if self.length_units not in ("pixels", "meters"):
             raise ValueError(f"Unknown length units: {self.length_units}")
         if self.length_parameterization not in ("softplus", "log-mean"):
@@ -129,22 +210,29 @@ class MovementKernelDecoder(nn.Module):
                 f"Unknown length parameterization: {self.length_parameterization}"
             )
 
-        # 5 params per gamma/vonmises filter:
-        # (mixture weight, gamma mean, gamma shape, von mises mean, von mises concentration)
-        self.parameter_head = nn.Linear(d_model, 5 * self.num_filters) 
+        num_outputs = sum(
+            group.count * (1 + group.num_distribution_parameters)
+            for group in self.filter_bank
+        )
+        self.parameter_head = nn.Linear(d_model, num_outputs)
 
         height, width = self.output_hw
-        subcell_radius, subcell_log_radius, subcell_bearing = (
-            _subcell_polar_coordinates(self.output_hw)
+        subcell_east, subcell_north = _subcell_coordinates(self.output_hw)
+        subcell_radius = torch.sqrt(subcell_east.square() + subcell_north.square())
+        subcell_bearing = torch.atan2(subcell_east, subcell_north)
+        self.register_buffer(
+            "subcell_east",
+            subcell_east,
+            persistent=False,
         )
         self.register_buffer(
-            "subcell_radius",
-            subcell_radius,
+            "subcell_north",
+            subcell_north,
             persistent=False,
         )
         self.register_buffer(
             "subcell_log_radius",
-            subcell_log_radius,
+            subcell_radius.log(),
             persistent=False,
         )
         self.register_buffer(
@@ -153,64 +241,185 @@ class MovementKernelDecoder(nn.Module):
             persistent=False,
         )
 
-        # initialize filters with step lengths logarithmically spaced on the grid
-        if self.num_filters == 1:
+        num_continuous = sum(
+            group.count for group in self.filter_bank if group.kind != "stay"
+        )
+        if num_continuous == 1:
             mean_lengths = torch.ones(1)
-        else:
+        elif num_continuous:
             max_mean = (min(height, width) - 1) / 4
             mean_lengths = torch.logspace(
                 0,
                 math.log10(max_mean),
-                self.num_filters,
+                num_continuous,
             )
+        else:
+            mean_lengths = torch.empty(0)
         if self.length_units == "meters":
             mean_lengths *= float(initial_meters_per_pixel)
 
-        if self.length_parameterization == "softplus":
-            mean_targets = mean_lengths - 1e-4
-            mean_bias = mean_targets + torch.log(-torch.expm1(-mean_targets))
-        else:
-            mean_bias = mean_lengths.log()
+        def inverse_softplus(value):
+            return value + math.log(-math.expm1(-value))
 
-        # initialize the bias for the different components of each filter to sensible priors
-        bias = torch.stack(
-            [
-                torch.zeros(self.num_filters),                  # mixture weight - prior is uniform
-                mean_bias,                                      # gamma mean
-                torch.full(                                     # gamma shape = 2.0
-                    (self.num_filters,),
-                    math.log(math.expm1(2.0 - 1e-4)),
-                ),
-                torch.zeros(self.num_filters),                  # von mises direction - straight ahead
-                torch.full(                                     # von mises concentration = 1.0
-                    (self.num_filters,),
-                    math.log(math.expm1(1.0)),
-                ),
-            ],
-            dim=1,
-        )
+        bias = []
+        mean_index = 0
+        for group in self.filter_bank:
+            for _ in range(group.count):
+                values = [0.0]
+                if group.kind == "stay":
+                    bias.extend(values)
+                    continue
+                mean = float(mean_lengths[mean_index])
+                mean_index += 1
+                if group.kind == "polar":
+                    mean_bias = (
+                        inverse_softplus(mean - _POSITIVE_EPS)
+                        if self.length_parameterization == "softplus"
+                        else math.log(mean)
+                    )
+                    values.append(mean_bias)
+                    if group.length_distribution in ("gamma", "weibull"):
+                        values.append(inverse_softplus(2.0 - _POSITIVE_EPS))
+                    elif group.length_distribution == "lognormal":
+                        values.append(inverse_softplus(0.5 - _POSITIVE_EPS))
+                    if group.turn_distribution == "von_mises":
+                        values.extend([0.0, inverse_softplus(1.0)])
+                    elif group.turn_distribution == "wrapped_cauchy":
+                        values.extend([0.0, 0.0])
+                else:
+                    scale = mean / 2
+                    values.extend(
+                        [
+                            mean,
+                            0.0,
+                            inverse_softplus(scale - _POSITIVE_EPS),
+                            0.0,
+                            inverse_softplus(scale - _POSITIVE_EPS),
+                        ]
+                    )
+                    if group.kind == "student_t":
+                        values.append(inverse_softplus(3.0))
+                bias.extend(values)
         nn.init.normal_(self.parameter_head.weight, std=0.01)
         with torch.no_grad():
-            self.parameter_head.bias.copy_(bias.flatten())
+            self.parameter_head.bias.copy_(torch.tensor(bias))
 
-    def _transform_parameters(self, logits):
-        """
-        Transform logits to filter (gamma/vonmises) parameter values.
-        """
-        raw = logits.reshape(
-            -1,
-            self.num_filters,
-            5,
-        )
-        mean_parameter = raw[..., 1]
+    def _log_mean(self, raw_mean):
         if self.length_parameterization == "softplus":
-            mean_parameter = F.softplus(mean_parameter) + 1e-4
+            return (F.softplus(raw_mean) + _POSITIVE_EPS).log()
+        return raw_mean
+
+    def _length_log_prob(self, distribution, raw, log_radius):
+        log_mean = self._log_mean(raw[..., 0])[..., None, None, None]
+        if distribution == "gamma":
+            shape = (F.softplus(raw[..., 1]) + _POSITIVE_EPS)[
+                ..., None, None, None
+            ]
+            log_rate = shape.log() - log_mean
+            return (
+                shape * log_rate
+                - torch.lgamma(shape)
+                + (shape - 1) * log_radius
+                - (log_rate + log_radius).exp()
+            )
+        if distribution == "weibull":
+            shape = (F.softplus(raw[..., 1]) + _POSITIVE_EPS)[
+                ..., None, None, None
+            ]
+            log_scale = log_mean - torch.lgamma(1 + shape.reciprocal())
+            log_scaled_radius = log_radius - log_scale
+            return (
+                shape.log()
+                - log_scale
+                + (shape - 1) * log_scaled_radius
+                - (shape * log_scaled_radius).exp()
+            )
+        if distribution == "exponential":
+            return -log_mean - (log_radius - log_mean).exp()
+        sigma = (F.softplus(raw[..., 1]) + _POSITIVE_EPS)[
+            ..., None, None, None
+        ]
+        location = log_mean - sigma.square() / 2
         return (
-            F.log_softmax(raw[..., 0], dim=-1),
-            mean_parameter,
-            F.softplus(raw[..., 2]) + 1e-4,
-            raw[..., 3],
-            F.softplus(raw[..., 4]),
+            -log_radius
+            - sigma.log()
+            - 0.5 * math.log(2 * math.pi)
+            - 0.5 * ((log_radius - location) / sigma).square()
+        )
+
+    def _turn_log_prob(self, distribution, raw, bearing, start_bearing):
+        if distribution == "uniform":
+            return bearing.new_full(
+                (raw.shape[0], raw.shape[1], *bearing.shape[1:]),
+                -math.log(2 * math.pi),
+            )
+        mean_turn = raw[..., 0]
+        direction = (start_bearing[:, None] + mean_turn)[..., None, None, None]
+        delta = bearing[:, None] - direction
+        if distribution == "von_mises":
+            concentration = F.softplus(raw[..., 1])[..., None, None, None]
+            log_i0 = (
+                torch.special.i0e(concentration).log() + concentration.abs()
+            )
+            return (
+                concentration * delta.cos()
+                - math.log(2 * math.pi)
+                - log_i0
+            )
+        rho = ((1 - _POSITIVE_EPS) * raw[..., 1].sigmoid())[
+            ..., None, None, None
+        ]
+        denominator = (1 - rho).square() + 2 * rho * (1 - delta.cos())
+        return (
+            torch.log1p(-rho.square())
+            - math.log(2 * math.pi)
+            - denominator.log()
+        )
+
+    def _joint_log_prob(
+        self,
+        distribution,
+        raw,
+        east,
+        north,
+        start_bearing,
+    ):
+        sine = start_bearing.sin()[:, None, None, None]
+        cosine = start_bearing.cos()[:, None, None, None]
+        forward = east * sine + north * cosine
+        lateral = east * cosine - north * sine
+        centered_forward = forward[:, None] - raw[..., 0, None, None, None]
+        centered_lateral = lateral[:, None] - raw[..., 1, None, None, None]
+        diagonal_1 = (F.softplus(raw[..., 2]) + _POSITIVE_EPS)[
+            ..., None, None, None
+        ]
+        lower_21 = raw[..., 3, None, None, None]
+        diagonal_2 = (F.softplus(raw[..., 4]) + _POSITIVE_EPS)[
+            ..., None, None, None
+        ]
+        standardized_1 = centered_forward / diagonal_1
+        standardized_2 = (
+            centered_lateral - lower_21 * standardized_1
+        ) / diagonal_2
+        squared_distance = standardized_1.square() + standardized_2.square()
+        log_determinant = diagonal_1.log() + diagonal_2.log()
+        if distribution == "gaussian":
+            return (
+                -math.log(2 * math.pi)
+                - log_determinant
+                - squared_distance / 2
+            )
+        degrees_of_freedom = (2 + F.softplus(raw[..., 5]))[
+            ..., None, None, None
+        ]
+        return (
+            torch.lgamma((degrees_of_freedom + 2) / 2)
+            - torch.lgamma(degrees_of_freedom / 2)
+            - torch.log(degrees_of_freedom * math.pi)
+            - log_determinant
+            - (degrees_of_freedom + 2)
+            / 2
+            * torch.log1p(squared_distance / degrees_of_freedom)
         )
 
     def forward(
@@ -227,91 +436,146 @@ class MovementKernelDecoder(nn.Module):
             enabled=False,
         ):
             logits = self.parameter_head(query_hidden.float())
-            (
-                log_mixture,
-                mean_parameter,
-                gamma_shape,
-                mean_turn,
-                concentration,
-            ) = self._transform_parameters(logits)
             start_bearing = torch.atan2(
                 movement_features[..., 0].float(),
                 movement_features[..., 1].float(),
             )
-
-            # filter values -> probability distribution over output grid
-            radius = self.subcell_radius[None, None]
-            log_radius = self.subcell_log_radius[None, None]
-            bearing = self.subcell_bearing[None, None]
+            num_rows = query_hidden.shape[0]
+            east = self.subcell_east[None]
+            north = self.subcell_north[None]
+            log_radius = self.subcell_log_radius[None]
+            bearing = self.subcell_bearing[None]
+            log_cell_area = logits.new_zeros(1, 1, 1, 1)
             if self.length_units == "meters":
                 if features.log_meters_per_pixel is None:
                     raise ValueError(
                         "meter-space movement decoding requires meters per pixel"
                     )
-                log_meters_per_pixel = (
-                    features.log_meters_per_pixel.float().reshape(-1, 1, 1, 1, 1)
+                log_meters_per_pixel = features.log_meters_per_pixel.float().reshape(
+                    -1, 1, 1, 1
                 )
-                radius = radius * log_meters_per_pixel.exp()
+                scale = log_meters_per_pixel.exp()
+                east = east * scale
+                north = north * scale
                 log_radius = log_radius + log_meters_per_pixel
-            shape = gamma_shape[..., None, None, None]
-            if self.length_parameterization == "softplus":
-                rate = (gamma_shape / mean_parameter)[..., None, None, None]
-                log_rate = rate.log()
-                rate_radius = rate * radius
-            else:
-                log_rate = (
-                    gamma_shape.log() - mean_parameter
-                )[..., None, None, None]
-                rate_radius = (log_rate + log_radius).exp()
-            direction = (start_bearing[:, None] + mean_turn)[..., None, None, None]
-            concentration = concentration[..., None, None, None]
+                log_cell_area = 2 * log_meters_per_pixel
 
-            # don't use torch.distributions.VonMises - NaN gradient issue near 0
-            log_i0 = (
-                torch.special.i0e(concentration).log()
-                + concentration.abs()
-            )
-            log_density = (
-                shape * log_rate
-                - torch.lgamma(shape)
-                + (shape - 2.0) * log_radius
-                - rate_radius
-                + concentration * (bearing - direction).cos()
-                - math.log(2 * math.pi)
-                - log_i0
-            )
-            if return_components or component_targets is not None:
-                component_log_cells = (
-                    torch.logsumexp(log_density, dim=2)
-                    - math.log(4)
-                ).flatten(2)
-                if component_targets is not None:
-                    target_log_probs = component_log_cells.gather(
-                        2,
-                        component_targets[:, None, None].expand(
-                            -1, self.num_filters, 1
-                        ),
-                    ).squeeze(2)
-                    return (
-                        target_log_probs
-                        - torch.logsumexp(component_log_cells, dim=2),
-                        log_mixture,
-                    )
-                component_log_probs = F.log_softmax(component_log_cells, dim=2)
-
-            log_cells = (
-                torch.logsumexp(
-                    log_mixture[..., None, None, None] + log_density,
-                    dim=(1, 2),
+            log_cells = None
+            component_log_probs = []
+            target_log_probs = []
+            effective_mixture_logits = []
+            offset = 0
+            for group in self.filter_bank:
+                component_size = 1 + group.num_distribution_parameters
+                group_size = group.count * component_size
+                raw = logits[:, offset : offset + group_size].reshape(
+                    num_rows,
+                    group.count,
+                    component_size,
                 )
-                - math.log(4)
+                offset += group_size
+                mixture_logits = raw[..., 0]
+                parameters = raw[..., 1:]
+                if group.kind == "polar":
+                    length_size = _LENGTH_PARAMETERS[group.length_distribution]
+                    log_density = self._length_log_prob(
+                        group.length_distribution,
+                        parameters[..., :length_size],
+                        log_radius[:, None],
+                    )
+                    log_density += self._turn_log_prob(
+                        group.turn_distribution,
+                        parameters[..., length_size:],
+                        bearing,
+                        start_bearing,
+                    ) - log_radius[:, None]
+                    group_log_cells = (
+                        torch.logsumexp(log_density, dim=2)
+                        - math.log(4)
+                        + log_cell_area
+                    )
+                elif group.kind == "stay":
+                    group_log_cells = logits.new_full(
+                        (num_rows, group.count, *self.output_hw),
+                        -torch.inf,
+                    )
+                    group_log_cells[
+                        :,
+                        :,
+                        self.output_hw[0] // 2,
+                        self.output_hw[1] // 2,
+                    ] = 0
+                else:
+                    log_density = self._joint_log_prob(
+                        group.kind,
+                        parameters,
+                        east,
+                        north,
+                        start_bearing,
+                    )
+                    group_log_cells = (
+                        torch.logsumexp(log_density, dim=2)
+                        - math.log(4)
+                        + log_cell_area
+                    )
+
+                if component_targets is None:
+                    if group.kind == "stay":
+                        group_mixture = group_log_cells[:, 0] + torch.logsumexp(
+                            mixture_logits,
+                            dim=1,
+                        )[:, None, None]
+                    else:
+                        group_mixture = torch.logsumexp(
+                            mixture_logits[..., None, None] + group_log_cells,
+                            dim=1,
+                        )
+                    log_cells = (
+                        group_mixture
+                        if log_cells is None
+                        else torch.logaddexp(log_cells, group_mixture)
+                    )
+                if return_components or component_targets is not None:
+                    flat_group_cells = group_log_cells.flatten(2)
+                    log_mass = torch.logsumexp(flat_group_cells, dim=2)
+                    effective_mixture_logits.append(mixture_logits + log_mass)
+                    if component_targets is not None:
+                        target_log_probs.append(
+                            flat_group_cells.gather(
+                                2,
+                                component_targets[:, None, None].expand(
+                                    -1,
+                                    group.count,
+                                    1,
+                                ),
+                            ).squeeze(2)
+                            - log_mass
+                        )
+                    else:
+                        component_log_probs.append(
+                            flat_group_cells - log_mass[..., None]
+                        )
+
+            if component_targets is not None:
+                return (
+                    torch.cat(target_log_probs, dim=1),
+                    F.log_softmax(
+                        torch.cat(effective_mixture_logits, dim=1),
+                        dim=1,
+                    ),
+                )
+            heatmaps = F.log_softmax(log_cells.flatten(1), dim=1).reshape(
+                -1, 1, *self.output_hw
             )
-            heatmaps = F.log_softmax(
-                log_cells.flatten(1),
-                dim=1,
-            ).reshape(-1, 1, *self.output_hw)
             if return_components:
-                return heatmaps, component_log_probs, log_mixture
+                return (
+                    heatmaps,
+                    torch.cat(component_log_probs, dim=1),
+                    F.log_softmax(
+                        torch.cat(effective_mixture_logits, dim=1),
+                        dim=1,
+                    ),
+                )
             return heatmaps
 
 

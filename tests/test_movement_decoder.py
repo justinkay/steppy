@@ -105,7 +105,9 @@ class MovementKernelDecoderTest(unittest.TestCase):
         mean_turn = -0.45
         concentration = 1.7
 
-        decoder = MovementKernelDecoder(d_model, output_hw, num_filters=1).eval()
+        decoder = MovementKernelDecoder(
+            d_model, output_hw, ["gamma/von_mises=1"]
+        ).eval()
         set_parameters(
             decoder,
             [
@@ -118,15 +120,6 @@ class MovementKernelDecoderTest(unittest.TestCase):
                 )
             ],
         )
-        with torch.no_grad():
-            logits = decoder.parameter_head(torch.zeros(1, d_model))
-            _, mean, shape, turn, kappa = decoder._transform_parameters(
-                logits
-            )
-        torch.testing.assert_close(mean[0, 0], torch.tensor(gamma_mean))
-        torch.testing.assert_close(shape[0, 0], torch.tensor(gamma_shape))
-        torch.testing.assert_close(turn[0, 0], torch.tensor(mean_turn))
-        torch.testing.assert_close(kappa[0, 0], torch.tensor(concentration))
 
         movement_features = torch.tensor(
             [[math.sin(start_bearing), math.cos(start_bearing), 0.0, 1.0, 0.0]]
@@ -168,7 +161,7 @@ class MovementKernelDecoderTest(unittest.TestCase):
                     decoder = MovementKernelDecoder(
                         3,
                         output_hw,
-                        num_filters=2,
+                        filter_bank=["gamma/von_mises=2"],
                         length_units=length_units,
                         length_parameterization=length_parameterization,
                         initial_meters_per_pixel=meters_per_pixel,
@@ -215,7 +208,7 @@ class MovementKernelDecoderTest(unittest.TestCase):
         meter_decoder = MovementKernelDecoder(
             2,
             output_hw,
-            num_filters=1,
+            filter_bank=["gamma/von_mises=1"],
             length_units="meters",
             length_parameterization="log-mean",
             initial_meters_per_pixel=100.0,
@@ -236,7 +229,7 @@ class MovementKernelDecoderTest(unittest.TestCase):
         pixel_decoder = MovementKernelDecoder(
             2,
             output_hw,
-            num_filters=1,
+            filter_bank=["gamma/von_mises=1"],
             length_parameterization="log-mean",
         ).eval()
         expected = []
@@ -263,7 +256,7 @@ class MovementKernelDecoderTest(unittest.TestCase):
         )
 
     def test_orientation_center_and_normalization(self):
-        decoder = MovementKernelDecoder(2, (21, 21), num_filters=1).eval()
+        decoder = MovementKernelDecoder(2, (21, 21), ["gamma/von_mises=1"]).eval()
         set_parameters(decoder, [(0.0, 5.0, 6.0, 0.0, 15.0)])
         query = torch.zeros(1, 2)
 
@@ -307,7 +300,7 @@ class MovementKernelDecoderTest(unittest.TestCase):
 
     def test_component_permutation_is_invariant(self):
         torch.manual_seed(0)
-        decoder = MovementKernelDecoder(4, (9, 9), num_filters=3).eval()
+        decoder = MovementKernelDecoder(4, (9, 9), ["gamma/von_mises=3"]).eval()
         query = torch.randn(2, 4)
         movement = torch.tensor(
             [
@@ -337,7 +330,7 @@ class MovementKernelDecoderTest(unittest.TestCase):
         torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-7)
 
     def test_returns_normalized_components_without_changing_mixture(self):
-        decoder = MovementKernelDecoder(2, (9, 9), num_filters=2).eval()
+        decoder = MovementKernelDecoder(2, (9, 9), ["gamma/von_mises=2"]).eval()
         set_parameters(
             decoder,
             [
@@ -376,8 +369,8 @@ class MovementKernelDecoderTest(unittest.TestCase):
         torch.testing.assert_close(target_log_probs, component_log_probs[..., 17])
         torch.testing.assert_close(target_log_mixture, log_mixture)
 
-    def test_wta_only_updates_winner_density_and_mixture_logits(self):
-        decoder = MovementKernelDecoder(2, (9, 9), num_filters=2)
+    def test_wta_uses_effective_on_grid_mixture_weights(self):
+        decoder = MovementKernelDecoder(2, (9, 9), ["gamma/von_mises=2"])
         set_parameters(
             decoder,
             [
@@ -402,11 +395,9 @@ class MovementKernelDecoderTest(unittest.TestCase):
         loss.backward()
 
         bias_grad = decoder.parameter_head.bias.grad.reshape(2, 5)
+        self.assertTrue(torch.isfinite(bias_grad).all())
         self.assertTrue(torch.all(bias_grad[:, 0] != 0))
-        torch.testing.assert_close(
-            bias_grad[0, 1:],
-            torch.zeros(4),
-        )
+        self.assertGreater(float(bias_grad[0, 1:].abs().sum()), 0)
         self.assertTrue(torch.all(bias_grad[1, 1:] != 0))
 
     def test_gradients_reach_every_parameter_group(self):
@@ -414,7 +405,7 @@ class MovementKernelDecoderTest(unittest.TestCase):
         decoder = MovementKernelDecoder(
             4,
             (9, 9),
-            num_filters=2,
+            filter_bank=["gamma/von_mises=2"],
             length_parameterization="log-mean",
         )
         query = torch.randn(1, 4, requires_grad=True)
@@ -447,7 +438,7 @@ class MovementKernelDecoderTest(unittest.TestCase):
             )
 
     def test_near_zero_concentration_gradient_is_finite(self):
-        decoder = MovementKernelDecoder(1, (9, 9), num_filters=1)
+        decoder = MovementKernelDecoder(1, (9, 9), ["gamma/von_mises=1"])
         with torch.no_grad():
             decoder.parameter_head.weight.zero_()
             decoder.parameter_head.bias[4] = -20.0
