@@ -8,6 +8,7 @@ import torch
 from pyproj import Geod, Transformer
 from rasterio.transform import from_bounds, xy
 
+from movebench.geometry import geodesic_inverse
 from movebench.rasters import Raster
 from movebench.trajectories import (
     INDIVIDUAL_COL,
@@ -15,7 +16,6 @@ from movebench.trajectories import (
     LON_COL,
     POINT_ID_COL,
     TIME_COL,
-    bearing_rad,
 )
 
 from step_lvm.data import (
@@ -184,11 +184,11 @@ class IncomingMovementTest(unittest.TestCase):
                 "step_length_m": np.full(len(starts), 100.0),
             }
         )
-        steps["turn_angle_rad"] = bearing_rad(
-            steps["start_lat"].to_numpy(),
+        _, steps["turn_angle_rad"] = geodesic_inverse(
             steps["start_lon"].to_numpy(),
-            steps["end_lat"].to_numpy(),
+            steps["start_lat"].to_numpy(),
             steps["end_lon"].to_numpy(),
+            steps["end_lat"].to_numpy(),
         )
 
         metadata = _incoming_movement_metadata(
@@ -227,12 +227,12 @@ class IncomingMovementTest(unittest.TestCase):
             float(metadata["start_bearing"][-1]), np.pi / 2, places=5
         )
         raw_immediate_bearing = float(
-            bearing_rad(
-                np.array([0.001]),
+            geodesic_inverse(
                 np.array([-0.001]),
                 np.array([0.001]),
                 np.array([0.0]),
-            )[0]
+                np.array([0.001]),
+            )[1][0]
         )
         delta = (raw_immediate_bearing - metadata["start_bearing"][0] + np.pi) % (
             2 * np.pi

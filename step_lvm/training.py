@@ -42,7 +42,9 @@ def shuffled_batches(dataset, batch_size, seed, start_step):
 def build_model(dataset, taxonomy, args, device):
     channels = len(dataset.band_ids) + 1
     height, width = dataset.output_hw
-    
+
+    if args.decoder == "unet" and args.encoder != "spatial":
+        raise ValueError("decoder 'unet' requires encoder 'spatial'")
     stem = None
     if args.encoder == "spatial":
         if args.decoder == "unet" and args.image_stem != "vitc":

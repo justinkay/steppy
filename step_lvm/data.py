@@ -28,9 +28,10 @@ os.environ.setdefault("CPL_LOG", os.devnull)
 from movebench import Study, paths
 from movebench.bench import config as bench_config
 from movebench.datasets.chips import ChipDataset as MoveBenchChipDataset
+from movebench.geometry import geodesic_inverse
 from movebench.layers import REGISTRY
 from movebench.layers.config import load_layers_config
-from movebench.rasters import reproject_to_meters
+from movebench.rasters import reproject_rasters
 from movebench.study import resolve_study_selection
 from movebench.trajectories import (
     INDIVIDUAL_COL,
@@ -39,9 +40,7 @@ from movebench.trajectories import (
     POINT_ID_COL,
     SET_COL,
     TIME_COL,
-    bearing_rad,
     fit_interval_gap_cutoffs,
-    haversine_distance_m,
     load_trajectories_csv,
     prepare_interval_step_starts,
 )
@@ -122,26 +121,22 @@ class ChipDataset(MoveBenchChipDataset):
         )
         height, width = self.output_hw
 
-        values = None
-        for bounds in source_bounds:
-            raster = self.io.load_layer(
+        rasters = [
+            self.io.load_layer(
                 self.plan.layers_in_order[0],
                 bounds_latlon=bounds,
                 timestamp=step["timestamp"],
             )
-            (aligned,), _, _ = reproject_to_meters(
-                [raster],
-                dst_crs=target_crs,
-                resampling=Resampling.bilinear,
-                dst_height=height,
-                dst_width=width,
-                dst_transform=dst_transform,
-            )
-            values = (
-                aligned
-                if values is None
-                else np.where(np.isfinite(values), values, aligned)
-            )
+            for bounds in source_bounds
+        ]
+        (values,), _, _ = reproject_rasters(
+            [rasters],
+            dst_crs=target_crs,
+            resampling=Resampling.bilinear,
+            dst_height=height,
+            dst_width=width,
+            dst_transform=dst_transform,
+        )
 
         env = torch.from_numpy(values.astype(np.float32, copy=False))
         valid = torch.isfinite(env)
@@ -261,17 +256,11 @@ def _incoming_movement_metadata(
         )
 
         selected = steps.iloc[output_indices]
-        lengths = haversine_distance_m(
-            candidates[LAT_COL].to_numpy(dtype=np.float64, copy=False),
+        lengths, incoming_bearings = geodesic_inverse(
             candidates[LON_COL].to_numpy(dtype=np.float64, copy=False),
-            selected["start_lat"].to_numpy(dtype=np.float64, copy=False),
-            selected["start_lon"].to_numpy(dtype=np.float64, copy=False),
-        )
-        incoming_bearings = bearing_rad(
             candidates[LAT_COL].to_numpy(dtype=np.float64, copy=False),
-            candidates[LON_COL].to_numpy(dtype=np.float64, copy=False),
-            selected["start_lat"].to_numpy(dtype=np.float64, copy=False),
             selected["start_lon"].to_numpy(dtype=np.float64, copy=False),
+            selected["start_lat"].to_numpy(dtype=np.float64, copy=False),
         )
         outgoing_bearings = selected["start_bearing"].to_numpy(
             dtype=np.float64, copy=False
@@ -388,7 +377,9 @@ class AllStudyStepSequenceDataset(Dataset):
         self.alphaearth_gpu_cache = bool(alphaearth_gpu_cache)
         self.loss_boundary = loss_boundary
         self.target_split = str(split)
-        self.context_splits = list(dict.fromkeys([str(x) for x in (context_splits or [split])]))
+        self.context_splits = list(
+            dict.fromkeys(str(x) for x in (context_splits or [split]))
+        )
         if self.target_split not in self.context_splits:
             self.context_splits.append(self.target_split)
         self.sequence_len = int(sequence_len)
@@ -750,7 +741,13 @@ def collate_step_sequences(items):
     batch["scale_features"] = torch.stack([item["scale_features"] for item in items])
     batch["point_id_start"] = torch.stack([item["point_id_start"] for item in items])
     batch["study_id"] = [item["study_id"] for item in items]
-    batch["individual_id"] = [item["individual_id"] + [""] * (max_len - len(item["individual_id"])) for item in items]
-    batch["taxon_name"] = [item["taxon_name"] + [""] * (max_len - len(item["taxon_name"])) for item in items]
+    batch["individual_id"] = [
+        item["individual_id"] + [""] * (max_len - len(item["individual_id"]))
+        for item in items
+    ]
+    batch["taxon_name"] = [
+        item["taxon_name"] + [""] * (max_len - len(item["taxon_name"]))
+        for item in items
+    ]
     batch["band_ids"] = items[0]["band_ids"]
     return batch

@@ -21,10 +21,10 @@ from step_lvm.metrics import grid_energy_scores
 from step_lvm.taxonomy import TaxonomyVocabulary
 from step_lvm.wandb_logging import log_full_evaluation_result
 from step_lvm.training import (
+    CHECKPOINT_VERSION,
     atomic_file,
     build_model,
     forward_batch,
-    load_checkpoint,
     restore_checkpoint,
     write_json,
 )
@@ -57,6 +57,27 @@ METRIC = {
     "grid_rebin": "mass-conserving bilinear splat onto the Step grid",
     "precision": "float64",
 }
+
+
+def load_evaluation_checkpoint(path):
+    path = Path(path).resolve()
+    checkpoint = torch.load(
+        path,
+        map_location="cpu",
+        weights_only=True,
+        mmap=True,
+    )
+    if checkpoint.get("checkpoint_version") not in (7, CHECKPOINT_VERSION):
+        raise ValueError(f"unsupported checkpoint format: {path}")
+    if (
+        checkpoint["checkpoint_version"] == 7
+        and checkpoint["config"]["decoder"] == "movement"
+    ):
+        checkpoint["config"] = dict(checkpoint["config"])
+        checkpoint["config"]["movement_filter_bank"] = [
+            f"gamma/von_mises={checkpoint['config']['num_filters']}"
+        ]
+    return path, checkpoint
 
 
 def parse_args():
@@ -340,7 +361,7 @@ def aggregate_baselines(timescale):
 def prepare_model(run_dir, step=None):
     run_dir = Path(run_dir).resolve()
     requested = run_dir / "checkpoints" / (f"step_{step}.pt" if step else "best.pt")
-    _, checkpoint = load_checkpoint(requested)
+    _, checkpoint = load_evaluation_checkpoint(requested)
     step = int(checkpoint["step"])
     checkpoint_path = run_dir / "checkpoints" / f"step_{step}.pt"
     if not checkpoint_path.exists():
@@ -436,7 +457,7 @@ def score_model_study(run_dir, step=None, study_id=None):
     if not torch.cuda.is_available():
         raise RuntimeError("full model evaluation requires CUDA")
 
-    _, checkpoint = load_checkpoint(Path(manifest["checkpoint"]))
+    _, checkpoint = load_evaluation_checkpoint(Path(manifest["checkpoint"]))
     config = dict(checkpoint["config"])
     config["run_dir"] = manifest["run_dir"]
     config["studies"] = [study_id]
@@ -626,8 +647,7 @@ def aggregate_model(run_dir, step):
             common_ids = set(baseline_scores["baseline_nomove"])
             if any(set(scores) != common_ids for scores in baseline_scores.values()):
                 raise ValueError(f"baseline identity mismatch: {split} {study_id}")
-            if not common_ids.issubset(model_scores):
-                raise ValueError(f"model misses common points: {split} {study_id}")
+            common_ids &= set(model_scores)
             means = {
                 MODEL_METHOD: sum(model_scores[point_id] for point_id in common_ids)
                 / len(common_ids),

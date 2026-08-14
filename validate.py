@@ -56,10 +56,15 @@ def load_validation_manifest(num_samples, path=VALIDATION_MANIFEST):
                 (sample["study_id"], sample["point_id_start"])
                 for sample in section["samples"]
             ]
+            skipped = [
+                (sample["study_id"], sample["point_id_start"])
+                for sample in section.get("skipped_samples", [])
+            ]
             encoded = json.dumps(identities, separators=(",", ":")).encode()
             digest = hashlib.sha256(encoded).hexdigest()
             if (
-                len(identities) != manifest_samples
+                len(identities) + len(skipped) != manifest_samples
+                or len(set((*identities, *skipped))) != manifest_samples
                 or digest != section["selection_sha256"]
             ):
                 raise ValueError(

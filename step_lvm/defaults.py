@@ -6,7 +6,7 @@ MOVEBENCH_DATA_ROOT = os.environ.get("MOVEBENCH_DATA_ROOT", "/archive/vision/bee
 RUNS_DIR = Path("runs")
 WANDB_ENTITY = "justinkay"
 WANDB_PROJECT = "steppy3"
-VALIDATION_MANIFEST = "fixed_validation_v2.json"
+VALIDATION_MANIFEST = "fixed_validation_v2_1.json"
 
 STUDY_SELECTION = "all"
 TIMESCALE = "1h"
