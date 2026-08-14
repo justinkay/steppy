@@ -9,9 +9,9 @@ from statistics import median
 
 import torch
 import torch.nn.functional as F
+from movebench.geometry import METRIC_GEOMETRY
 from torch.utils.data import BatchSampler, RandomSampler
 
-from step_lvm import defaults
 from step_lvm.decoder import MovementKernelDecoder, build_decoder
 from step_lvm.encoder import (
     AlphaEarthViTCStem,
@@ -23,7 +23,7 @@ from step_lvm.model import Steppy, build_transformer_encoder
 from step_lvm.sequence import StepSequenceBuilder, StepSequenceLayout
 
 
-CHECKPOINT_VERSION = 8
+CHECKPOINT_VERSION = 9
 
 
 def shuffled_batches(dataset, batch_size, seed, start_step):
@@ -87,14 +87,8 @@ def build_model(dataset, taxonomy, args, device):
         else None
     )
 
-    movement_length_units = getattr(
-        args, "movement_length_units", defaults.MOVEMENT_LENGTH_UNITS
-    )
-    movement_length_parameterization = getattr(
-        args,
-        "movement_length_parameterization",
-        defaults.MOVEMENT_LENGTH_PARAMETERIZATION,
-    )
+    movement_length_units = args.movement_length_units
+    movement_length_parameterization = args.movement_length_parameterization
     movement_initial_meters_per_pixel = 1.0
     if args.decoder == "movement" and movement_length_units == "meters":
         movement_initial_meters_per_pixel = median(
@@ -108,11 +102,7 @@ def build_model(dataset, taxonomy, args, device):
         classifier_weight=classifier_weight,
         input_channels=channels,
         num_filters=args.num_filters,
-        movement_filter_bank=getattr(
-            args,
-            "movement_filter_bank",
-            defaults.MOVEMENT_FILTER_BANK,
-        ),
+        movement_filter_bank=args.movement_filter_bank,
         movement_length_units=movement_length_units,
         movement_length_parameterization=movement_length_parameterization,
         movement_initial_meters_per_pixel=movement_initial_meters_per_pixel,
@@ -232,6 +222,11 @@ def load_checkpoint(path):
     )
     if checkpoint.get("checkpoint_version") != CHECKPOINT_VERSION:
         raise ValueError(f"unsupported checkpoint format: {path}")
+    if (
+        checkpoint.get("metric_geometry") != METRIC_GEOMETRY
+        or checkpoint.get("config", {}).get("metric_geometry") != METRIC_GEOMETRY
+    ):
+        raise ValueError(f"checkpoint metric geometry mismatch: {path}")
     return path, checkpoint
 
 
@@ -249,13 +244,14 @@ def save_checkpoint(
         path,
         {
             "checkpoint_version": CHECKPOINT_VERSION,
+            "metric_geometry": METRIC_GEOMETRY,
             "step": int(step),
             "train_dataset_size": int(train_dataset_size),
             "torch_rng_state": torch.get_rng_state(),
             "cuda_rng_states": torch.cuda.get_rng_state_all()
             if torch.cuda.is_available()
             else [],
-            "config": config,
+            "config": {**config, "metric_geometry": METRIC_GEOMETRY},
             "taxonomy": taxonomy.to_dict(),
             "optimizer": optimizer.state_dict(),
             "model": model.state_dict(),

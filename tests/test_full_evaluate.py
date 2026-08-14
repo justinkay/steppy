@@ -4,74 +4,131 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import torch
+from movebench.geometry import METRIC_GEOMETRY
 
 from full_evaluate import (
-    BASELINES,
-    SPLITS,
-    aggregate_baselines,
+    SCORE_FIELDS,
+    VERSION,
     aggregate_model,
+    atomic_csv,
     identity_sha256,
     read_scores,
-    write_scores,
 )
-from scripts.build_validation_manifest import (
-    grid_mean_energy_scores,
-    load_run_dirs,
+from scripts.build_validation_manifest import select_rows, selection_sha256
+from step_lvm.movebench_results import (
+    BASELINES,
+    BASELINE_SPECS,
+    SPLITS,
+    read_baseline_study_scores,
+    read_metric_scores,
+    resolve_baseline_runs,
 )
 from step_lvm.training import write_json
 
 
-class FullEvaluateTest(unittest.TestCase):
-    def test_score_shard_round_trip(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "scores.csv.gz"
-            write_scores(
-                path,
-                [
-                    {
-                        "study_id": "study",
-                        "point_id_start": 7,
-                        "energy_score_m": 12.5,
-                    }
-                ],
+NATIVE_FIELDS = (
+    "step_index",
+    "point_id_start",
+    "energy_score",
+    "accuracy",
+    "calibration",
+)
+
+
+def write_model_scores(path, study_id, scores):
+    with atomic_csv(path, SCORE_FIELDS) as writer:
+        for point_id, score in scores.items():
+            writer.writerow(
+                {
+                    "study_id": study_id,
+                    "point_id_start": point_id,
+                    "energy_score_m": score,
+                }
             )
 
-            self.assertEqual(read_scores(path, "study"), {7: 12.5})
 
-    def test_score_shard_is_byte_deterministic(self):
+def write_native_run(run_dir, method, study_id, split, scores, timescale="12h"):
+    write_json(
+        run_dir / "resolved_run.json",
+        {
+            "method": method,
+            "timescale": timescale,
+            "study_id": study_id,
+            "metric_geometry": METRIC_GEOMETRY,
+        },
+    )
+    final_dir = run_dir / "final_metrics" / split
+    write_json(
+        final_dir / "summary.json",
+        {
+            "split_key": split,
+            "n_steps_scored": len(scores),
+            "metric_geometry": METRIC_GEOMETRY,
+        },
+    )
+    with atomic_csv(final_dir / "energy_by_step.csv.gz", NATIVE_FIELDS) as writer:
+        for step_index, (point_id, score) in enumerate(scores.items()):
+            writer.writerow(
+                {
+                    "step_index": step_index,
+                    "point_id_start": point_id,
+                    "energy_score": score,
+                    "accuracy": "",
+                    "calibration": "",
+                }
+            )
+
+
+class FullEvaluateTest(unittest.TestCase):
+    def test_model_score_shard_is_deterministic_and_round_trips(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "scores.csv.gz"
-            rows = [
-                {
-                    "study_id": "study",
-                    "point_id_start": 7,
-                    "energy_score_m": 12.5,
-                }
-            ]
-            write_scores(path, rows)
+            write_model_scores(path, "study", {7: 12.5})
             first = path.read_bytes()
-            write_scores(path, rows)
+            write_model_scores(path, "study", {7: 12.5})
+
             self.assertEqual(path.read_bytes(), first)
+            self.assertEqual(read_scores(path, "study"), {7: 12.5})
 
     def test_identity_hash_ignores_input_order(self):
         rows = [("b", 2), ("a", 1)]
         self.assertEqual(identity_sha256(rows), identity_sha256(reversed(rows)))
 
-    def test_grid_mean_energy_score_is_distance_from_expected_endpoint(self):
-        probs = torch.zeros((2, 3, 3), dtype=torch.float64)
-        probs[0, 1, 0] = 0.5
-        probs[0, 1, 2] = 0.5
-        probs[1, 0, 1] = 1.0
-        truth = torch.tensor([[3.0, 4.0], [0.0, 4.0]], dtype=torch.float64)
+    def test_native_metric_reader_requires_wgs84_geometry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run_dir = Path(directory) / "run"
+            write_native_run(
+                run_dir,
+                "baseline_nomove",
+                "study",
+                "test_temporal",
+                {7: 12.5},
+            )
 
-        actual = grid_mean_energy_scores(probs, truth, 10.0)
+            scores, provenance = read_metric_scores(
+                run_dir,
+                "test_temporal",
+                method="baseline_nomove",
+                timescale="12h",
+                study_id="study",
+            )
 
-        torch.testing.assert_close(
-            actual, torch.tensor([5.0, 6.0], dtype=torch.float64)
-        )
+            self.assertEqual(scores, {7: 12.5})
+            self.assertIn("energy_by_step_sha256", provenance)
+            summary_path = run_dir / "final_metrics/test_temporal/summary.json"
+            summary = json.loads(summary_path.read_text())
+            summary["metric_geometry"] = "legacy"
+            write_json(summary_path, summary)
+            with self.assertRaisesRegex(ValueError, "geometry mismatch"):
+                read_metric_scores(
+                    run_dir,
+                    "test_temporal",
+                    method="baseline_nomove",
+                    timescale="12h",
+                    study_id="study",
+                )
 
-    def test_shared_baseline_predictions_use_study_score_directories(self):
+    def test_shared_runs_resolve_to_each_study_score_directory(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             manifest = {
@@ -81,20 +138,14 @@ class FullEvaluateTest(unittest.TestCase):
                         "covariate_set": "alphaearth_only",
                         "timescale": "12h",
                         "study_id": study_id,
-                        "run_key": run_key,
-                        "full_shared_training_run": study_id == "a",
+                        "run_key": "shared",
+                        "full_shared_training_run": True,
                     }
-                    for study_id, run_key in (("a", "shared"), ("b", "unused"))
+                    for study_id in ("a", "b")
                 ]
             }
             write_json(root / "manifests/source.json", manifest)
-            prediction = (
-                root
-                / "runs/shared/study_scores/a/predictions/test_temporal.pt"
-            )
-            prediction.parent.mkdir(parents=True)
-            prediction.write_bytes(b"a")
-            baselines = {
+            specs = {
                 "moveformer_full_alphaearth_only": {
                     "method": "moveformer-full",
                     "covariate_set": "alphaearth_only",
@@ -103,156 +154,120 @@ class FullEvaluateTest(unittest.TestCase):
                 }
             }
 
-            with patch(
-                "scripts.build_validation_manifest.BASELINES", baselines
+            with (
+                patch(
+                    "step_lvm.movebench_results.BASELINE_SPECS",
+                    specs,
+                ),
+                patch(
+                    "step_lvm.movebench_results.BASELINES",
+                    tuple(specs),
+                ),
             ):
-                run_dirs, first = load_run_dirs(root, ("12h",))
-                second_prediction = (
-                    root
-                    / "runs/shared/study_scores/b/predictions/test_temporal.pt"
-                )
-                second_prediction.parent.mkdir(parents=True)
-                second_prediction.write_bytes(b"b")
-                _, second = load_run_dirs(root, ("12h",))
+                run_dirs, _ = resolve_baseline_runs(root, ("12h",))
 
             key = "moveformer_full_alphaearth_only"
+            self.assertEqual(
+                run_dirs[key][("12h", "a")],
+                root / "runs/shared/study_scores/a",
+            )
             self.assertEqual(
                 run_dirs[key][("12h", "b")],
                 root / "runs/shared/study_scores/b",
             )
-            self.assertNotEqual(
-                first[key]["source_predictions_sha256"],
-                second[key]["source_predictions_sha256"],
+
+    def test_native_baseline_reader_intersects_all_methods(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run_dirs = {baseline: {} for baseline in BASELINES}
+            for index, (baseline, spec) in enumerate(BASELINE_SPECS.items()):
+                run_dir = root / baseline
+                scores = {1: float(index + 1), 2: float(index + 2)}
+                if baseline == BASELINES[-1]:
+                    scores.pop(2)
+                write_native_run(
+                    run_dir,
+                    spec["method"],
+                    "study",
+                    "test_temporal",
+                    scores,
+                )
+                run_dirs[baseline][("12h", "study")] = run_dir
+
+            scores, common_ids, provenance = read_baseline_study_scores(
+                run_dirs, "12h", "study", "test_temporal"
             )
 
-    def test_baseline_aggregate_finalizes_common_cohort(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory) / "baselines"
-            staging = root / "12h/.source.staging"
-            source = {"baselines": {method: {} for method in BASELINES}}
-            for split in SPLITS:
-                write_json(
-                    staging / "status" / split / "study.json",
-                    {
-                        "source_sha256": "source",
-                        "eligible_points": 1,
-                        "rejected_nonfinite_points": 0,
-                        "num_points": 1,
-                    },
-                )
-                for method in BASELINES:
-                    write_scores(
-                        staging / split / method / "study.csv.gz",
-                        [
-                            {
-                                "study_id": "study",
-                                "point_id_start": 1,
-                                "energy_score_m": 2.0,
-                            }
-                        ],
-                    )
+            self.assertEqual(set(scores), set(BASELINES))
+            self.assertEqual(common_ids, {1})
+            self.assertEqual(set(provenance), set(BASELINES))
 
-            with (
-                patch("full_evaluate.BASELINE_ROOT", root),
-                patch(
-                    "full_evaluate.baseline_context",
-                    return_value=(None, source, "source", staging),
-                ),
-                patch("full_evaluate.find_baseline_result", return_value=None),
-                patch("full_evaluate.resolve_study_selection", return_value=["study"]),
-            ):
-                result_dir = aggregate_baselines("12h")
-
-            summary = json.loads((result_dir / "summary.json").read_text())
-            self.assertEqual(summary["splits"]["test_temporal"]["num_points"], 1)
-            self.assertEqual(summary["splits"]["test_individual"]["num_points"], 1)
-            self.assertEqual(summary["result_sha256"], result_dir.name)
-            self.assertTrue((root / "12h/index.json").exists())
-
-    def test_aggregate_is_macro_mean_of_study_normalized_scores(self):
+    def test_aggregate_is_macro_mean_of_native_common_cohort(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             run_dir = root / "run"
             output = run_dir / "full_evaluation/step_1"
-            baseline = root / "baselines"
             studies = ["large", "small"]
             manifest = {
-                "version": 1,
+                "version": VERSION,
                 "run_dir": str(run_dir),
                 "step": 1,
                 "checkpoint_sha256": "checkpoint",
                 "timescale": "12h",
+                "metric_geometry": METRIC_GEOMETRY,
                 "mean_loss": 3.0,
                 "studies": studies,
             }
             write_json(run_dir / "config.json", {"wandb_project": None})
-            write_json(
-                baseline / "summary.json",
-                {
-                    "cohort_sha256": "cohort",
-                    "result_sha256": "result",
-                },
-            )
-
             model_values = {
                 "small": {1: 2.0},
                 "large": {1: 0.0, 2: 0.0, 3: 0.0},
             }
+            baseline_runs = {baseline: {} for baseline in BASELINES}
             for split in SPLITS:
                 for study_id, values in model_values.items():
-                    rows = [
-                        {
-                            "study_id": study_id,
-                            "point_id_start": point_id,
-                            "energy_score_m": score,
-                        }
-                        for point_id, score in values.items()
-                    ]
-                    write_scores(output / split / f"{study_id}.csv.gz", rows)
+                    write_model_scores(
+                        output / split / f"{study_id}.csv.gz",
+                        study_id,
+                        values,
+                    )
                     write_json(
                         output / split / f"{study_id}.json",
                         {
+                            "version": VERSION,
+                            "metric_geometry": METRIC_GEOMETRY,
                             "checkpoint_sha256": "checkpoint",
-                            "num_points": len(rows),
+                            "num_points": len(values),
                         },
                     )
-                    write_json(
-                        baseline / "status" / split / f"{study_id}.json",
-                        {"num_points": len(rows)},
-                    )
-                    for method in BASELINES:
-                        point_ids = [*values]
+                    for baseline, spec in BASELINE_SPECS.items():
+                        native_scores = {point_id: 1.0 for point_id in values}
                         if study_id == "small":
-                            point_ids.append(99)
-                        baseline_rows = [
-                            {
-                                "study_id": study_id,
-                                "point_id_start": point_id,
-                                "energy_score_m": 1.0,
-                            }
-                            for point_id in point_ids
-                        ]
-                        write_scores(
-                            baseline / split / method / f"{study_id}.csv.gz",
-                            baseline_rows,
+                            native_scores[99] = 1.0
+                        native_run = root / "native" / baseline / study_id
+                        write_native_run(
+                            native_run,
+                            spec["method"],
+                            study_id,
+                            split,
+                            native_scores,
                         )
+                        baseline_runs[baseline][("12h", study_id)] = native_run
 
             with (
                 patch("full_evaluate.load_model_manifest", return_value=manifest),
                 patch(
-                    "full_evaluate.baseline_context",
-                    return_value=(None, None, "source", None),
-                ),
-                patch(
-                    "full_evaluate.find_baseline_result", return_value=baseline
+                    "full_evaluate.resolve_baseline_runs",
+                    return_value=(baseline_runs, {"source": "native"}),
                 ),
                 patch("full_evaluate.log_full_evaluation_result"),
             ):
                 result = aggregate_model(run_dir, 1)
 
+            self.assertEqual(result["metric_geometry"], METRIC_GEOMETRY)
+            self.assertNotIn("baseline_result_sha256", result)
             for split in SPLITS:
                 split_result = result["splits"][split]
-                self.assertEqual(result["baseline_result_sha256"], "result")
                 self.assertEqual(split_result["full"]["num_points"], 4)
                 self.assertEqual(split_result["common"]["num_points"], 4)
                 self.assertEqual(split_result["common"]["num_studies"], 2)
@@ -268,6 +283,18 @@ class FullEvaluateTest(unittest.TestCase):
                     ],
                     1.0,
                 )
+
+    def test_validation_selection_is_deterministic(self):
+        rows = [
+            {"study_id": "study", "point_id_start": point_id}
+            for point_id in range(10)
+        ]
+
+        first = select_rows(rows, 4, 7)
+        second = select_rows(reversed(rows), 4, 7)
+
+        self.assertEqual(first, second)
+        self.assertEqual(selection_sha256(first), selection_sha256(second))
 
 
 if __name__ == "__main__":

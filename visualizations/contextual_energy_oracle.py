@@ -9,9 +9,9 @@ from pathlib import Path
 
 import numpy as np
 from scipy.spatial import cKDTree
-
-from full_evaluate import read_scores
 from movebench import Study
+from movebench.bench import config as bench_config
+from movebench.geometry import METRIC_GEOMETRY, local_xy_m
 from movebench.trajectories import (
     INDIVIDUAL_COL,
     POINT_ID_COL,
@@ -22,18 +22,21 @@ from movebench.trajectories import (
     prepare_interval_step_starts,
     select_step_starts_with_support,
 )
-from scripts.build_validation_manifest import SPLITS, study_plan
+
+from full_evaluate import read_scores
+from step_lvm.movebench_results import (
+    BASELINES,
+    SPLITS,
+    read_baseline_study_scores,
+    resolve_baseline_runs,
+)
 from step_lvm.data import (
     TAXON_COL,
     _incoming_movement_metadata,
     time_features,
 )
 from step_lvm.training import write_json
-from visualizations.marginal_energy_lower_bounds import (
-    SPHERE,
-    TIMESCALES,
-    metric_rows,
-)
+from visualizations.marginal_energy_lower_bounds import TIMESCALES, metric_rows
 
 
 SEQUENCE_LENGTHS = {"1h": 128, "12h": 64, "1d": 16, "7d": 8}
@@ -177,8 +180,17 @@ def score_split(
     steps = steps.set_index("point_id_start", verify_integrity=True)
 
     model_ids = set(read_scores(Path(config["model_scores"]), study_id))
-    no_move_scores = read_scores(Path(config["baseline_scores"]), study_id)
-    common_ids = sorted(model_ids & set(no_move_scores))
+    run_dirs = {
+        baseline: {
+            (timescale, study_id): Path(config["baseline_run_dirs"][baseline])
+        }
+        for baseline in BASELINES
+    }
+    baseline_scores, baseline_ids, _ = read_baseline_study_scores(
+        run_dirs, timescale, study_id, split
+    )
+    no_move_scores = baseline_scores["baseline_nomove"]
+    common_ids = sorted(model_ids & baseline_ids)
     if len(common_ids) != config["num_points"]:
         raise ValueError(f"common cohort mismatch: {timescale} {split} {study_id}")
     selected = steps.loc[common_ids]
@@ -192,14 +204,13 @@ def score_split(
         metadata["incoming_interval_feature"][row_indices].numpy().astype(np.float64)
     )
 
-    azimuth, _, distance = SPHERE.inv(
+    x_m, y_m = local_xy_m(
         selected["start_lon"].to_numpy(),
         selected["start_lat"].to_numpy(),
         selected["end_lon"].to_numpy(),
         selected["end_lat"].to_numpy(),
     )
-    azimuth = np.deg2rad(azimuth)
-    xy = np.column_stack((distance * np.sin(azimuth), distance * np.cos(azimuth)))
+    xy = np.column_stack((x_m, y_m))
     outcomes = canonical_steps(xy, bearings, valid)
     velocity = standardized_velocity(previous_length, interval, valid)
     time = time_features(selected["timestamp"], selected["start_lon"]).numpy()
@@ -266,7 +277,7 @@ def score_split(
 def score_study(task):
     timescale, study_id, split_configs, neighbors = task
     study = Study(study_id)
-    plan = study_plan(study, timescale)
+    plan = bench_config.resolve_timescale(timescale, study_id=study_id)["plan"]
     trajectories = load_trajectories_csv(study.trajectories_path)
     spec = plan.step_spec
     support = fit_interval_step_support(
@@ -310,11 +321,9 @@ def main():
         if summary["timescale"] != timescale:
             raise ValueError(f"expected {timescale}, got {summary['timescale']}")
         output_dir = summary_path.parent.resolve()
-        baseline_dir = (
-            Path("runs/full_evaluation/baselines")
-            / timescale
-            / summary["baseline_result_sha256"]
-        ).resolve()
+        baseline_runs, _ = resolve_baseline_runs(
+            args.data_root / "results/bench", (timescale,)
+        )
         rows = metric_rows(output_dir / "study_metrics.csv.gz")
         study_ids = sorted(set().union(*(set(rows[split]) for split in SPLITS)))
         for study_id in study_ids:
@@ -325,12 +334,12 @@ def main():
                 configs[split] = {
                     **rows[split][study_id],
                     "model_scores": str(output_dir / split / f"{study_id}.csv.gz"),
-                    "baseline_scores": str(
-                        baseline_dir
-                        / split
-                        / "baseline_nomove"
-                        / f"{study_id}.csv.gz"
-                    ),
+                    "baseline_run_dirs": {
+                        baseline: str(
+                            baseline_runs[baseline][(timescale, study_id)]
+                        )
+                        for baseline in BASELINES
+                    },
                 }
             tasks.append((timescale, study_id, configs, neighbors))
 
@@ -350,6 +359,7 @@ def main():
             "donor_exclusion": "different individual/burst or beyond full context span",
         },
         "neighbors": neighbors,
+        "metric_geometry": METRIC_GEOMETRY,
         "timescales": {},
     }
     for timescale in TIMESCALES:

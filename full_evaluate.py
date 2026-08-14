@@ -12,39 +12,34 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import torch
+from movebench.bench import config as bench_config
+from movebench.geometry import METRIC_GEOMETRY
 from torch.utils.data import DataLoader
 
 from step_lvm.alphaearth import AlphaEarthGPUCache
 from step_lvm.data import collate_step_sequences, load_dataset
-from step_lvm.defaults import OUTPUT_HW
 from step_lvm.metrics import grid_energy_scores
+from step_lvm.movebench_results import (
+    BASELINES,
+    SPLITS,
+    read_baseline_study_scores,
+    resolve_baseline_runs,
+    sha256,
+)
 from step_lvm.taxonomy import TaxonomyVocabulary
-from step_lvm.wandb_logging import log_full_evaluation_result
 from step_lvm.training import (
-    CHECKPOINT_VERSION,
     atomic_file,
     build_model,
     forward_batch,
+    load_checkpoint,
     restore_checkpoint,
     write_json,
 )
-from scripts.build_validation_manifest import (
-    BASELINES,
-    SPLITS,
-    TIMESCALES,
-    eligible_rows,
-    load_run_dirs,
-    prediction_path,
-    score_rows,
-    sha256,
-)
-from movebench.study import resolve_study_selection
+from step_lvm.wandb_logging import log_full_evaluation_result
 
 
-VERSION = 1
+VERSION = 2
 REPO_DIR = Path(__file__).resolve().parent
-FULL_ROOT = REPO_DIR / "runs/full_evaluation"
-BASELINE_ROOT = FULL_ROOT / "baselines"
 DATA_ROOT = Path("/archive/vision/beery/movebench")
 RESULTS_ROOT = DATA_ROOT / "results/bench"
 os.environ.setdefault("MOVEBENCH_DATA_ROOT", str(DATA_ROOT))
@@ -52,32 +47,9 @@ MODEL_METHOD = "step_lvm"
 SCORE_FIELDS = ("study_id", "point_id_start", "energy_score_m")
 METRIC = {
     "name": "energy_score",
-    "coordinates": "spherical AEQD centered on each step start",
-    "earth_radius_m": 6_371_000.0,
-    "grid_rebin": "mass-conserving bilinear splat onto the Step grid",
+    "metric_geometry": METRIC_GEOMETRY,
     "precision": "float64",
 }
-
-
-def load_evaluation_checkpoint(path):
-    path = Path(path).resolve()
-    checkpoint = torch.load(
-        path,
-        map_location="cpu",
-        weights_only=True,
-        mmap=True,
-    )
-    if checkpoint.get("checkpoint_version") not in (7, CHECKPOINT_VERSION):
-        raise ValueError(f"unsupported checkpoint format: {path}")
-    if (
-        checkpoint["checkpoint_version"] == 7
-        and checkpoint["config"]["decoder"] == "movement"
-    ):
-        checkpoint["config"] = dict(checkpoint["config"])
-        checkpoint["config"]["movement_filter_bank"] = [
-            f"gamma/von_mises={checkpoint['config']['num_filters']}"
-        ]
-    return path, checkpoint
 
 
 def parse_args():
@@ -85,13 +57,6 @@ def parse_args():
         description="Score and aggregate full Step-LVM test-set energy metrics."
     )
     commands = parser.add_subparsers(dest="command", required=True)
-
-    baseline = commands.add_parser("baseline-study")
-    baseline.add_argument("--timescale", required=True, choices=TIMESCALES)
-    baseline.add_argument("--study-id")
-
-    baseline_aggregate = commands.add_parser("baseline-aggregate")
-    baseline_aggregate.add_argument("--timescale", required=True, choices=TIMESCALES)
 
     model = commands.add_parser("model-study")
     model.add_argument("--run-dir", type=Path, required=True)
@@ -102,11 +67,6 @@ def parse_args():
     model_aggregate.add_argument("--run-dir", type=Path, required=True)
     model_aggregate.add_argument("--step", type=int, required=True)
     return parser.parse_args()
-
-
-def json_sha256(payload):
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def identity_sha256(rows):
@@ -127,23 +87,6 @@ def atomic_csv(path, fields):
                 writer = csv.DictWriter(text, fieldnames=fields)
                 writer.writeheader()
                 yield writer
-
-
-def write_scores(path, rows, method=None):
-    with atomic_csv(path, SCORE_FIELDS) as writer:
-        for row in rows:
-            score = (
-                row["energy_score_m"]
-                if method is None
-                else row["energy_score_m"][method]
-            )
-            writer.writerow(
-                {
-                    "study_id": row["study_id"],
-                    "point_id_start": row["point_id_start"],
-                    "energy_score_m": repr(float(score)),
-                }
-            )
 
 
 def read_scores(path, study_id):
@@ -170,198 +113,10 @@ def selected_study(study_id, studies):
     return studies[index]
 
 
-def baseline_context(timescale):
-    run_dirs, metadata = load_run_dirs(RESULTS_ROOT, (timescale,))
-    source = {
-        "version": VERSION,
-        "timescale": timescale,
-        "baselines": metadata,
-    }
-    key = json_sha256(source)
-    return run_dirs, source, key, BASELINE_ROOT / timescale / f".{key}.staging"
-
-
-def find_baseline_result(timescale, source_key):
-    root = BASELINE_ROOT / timescale
-    index_path = root / "index.json"
-    if index_path.exists():
-        index = json.loads(index_path.read_text())
-        if index["source_sha256"] == source_key:
-            path = root / index["result_sha256"]
-            if path.exists():
-                return path
-    for summary_path in root.glob("*/summary.json"):
-        if summary_path.parent.name.startswith("."):
-            continue
-        summary = json.loads(summary_path.read_text())
-        if summary["source_sha256"] == source_key:
-            return summary_path.parent
-    return None
-
-
-def baseline_status_valid(path, source_key, files):
-    if not path.exists():
-        return False
-    status = json.loads(path.read_text())
-    return (
-        status["version"] == VERSION
-        and status["source_sha256"] == source_key
-        and (status["num_points"] == 0 or all(path.exists() for path in files))
-    )
-
-
-def score_baseline_study(timescale, study_id=None):
-    studies = list(resolve_study_selection("all"))
-    study_id = selected_study(study_id, studies)
-    run_dirs, source, source_key, staging = baseline_context(timescale)
-    result = find_baseline_result(timescale, source_key)
-    if result is not None:
-        print(f"baseline result already complete: {result}")
-        return
-
-    statuses = {
-        split: staging / "status" / split / f"{study_id}.json" for split in SPLITS
-    }
-    outputs = {
-        split: [
-            staging / split / method / f"{study_id}.csv.gz" for method in BASELINES
-        ]
-        for split in SPLITS
-    }
-    if all(
-        baseline_status_valid(statuses[split], source_key, outputs[split])
-        for split in SPLITS
-    ):
-        print(f"baseline study already complete: {timescale} {study_id}")
-        return
-
-    pools = eligible_rows(timescale, [study_id], run_dirs)
-    for split in SPLITS:
-        if baseline_status_valid(statuses[split], source_key, outputs[split]):
-            continue
-        eligible = pools[split]
-        scored = [
-            row
-            for row in score_rows(timescale, split, eligible, run_dirs)
-            if row is not None
-        ]
-        for method, path in zip(BASELINES, outputs[split]):
-            write_scores(path, scored, method)
-        sources = {
-            method: (
-                str(path)
-                if (path := prediction_path(
-                    run_dirs, method, timescale, study_id, split
-                ))
-                else None
-            )
-            for method in BASELINES
-        }
-        identities = [(study_id, row["point_id_start"]) for row in scored]
-        write_json(
-            statuses[split],
-            {
-                "version": VERSION,
-                "source_sha256": source_key,
-                "timescale": timescale,
-                "split": split,
-                "study_id": study_id,
-                "eligible_points": len(eligible),
-                "rejected_nonfinite_points": len(eligible) - len(scored),
-                "num_points": len(scored),
-                "identity_sha256": identity_sha256(identities),
-                "source_predictions": sources,
-            },
-        )
-        print(f"baseline {timescale} {split} {study_id}: {len(scored)} points")
-
-
-def aggregate_baselines(timescale):
-    studies = sorted(resolve_study_selection("all"))
-    _, source, source_key, staging = baseline_context(timescale)
-    existing = find_baseline_result(timescale, source_key)
-    if existing is not None:
-        print(f"baseline result already complete: {existing}")
-        return existing
-
-    summary = {
-        "version": VERSION,
-        "source_sha256": source_key,
-        "timescale": timescale,
-        "metric": METRIC,
-        "baselines": source["baselines"],
-        "splits": {},
-    }
-    combined = hashlib.sha256()
-    for split in SPLITS:
-        split_rows = []
-        eligible = rejected = 0
-        for study_id in studies:
-            status_path = staging / "status" / split / f"{study_id}.json"
-            if not status_path.exists():
-                raise FileNotFoundError(f"missing baseline status: {status_path}")
-            status = json.loads(status_path.read_text())
-            if status["source_sha256"] != source_key:
-                raise ValueError(f"stale baseline status: {status_path}")
-            eligible += status["eligible_points"]
-            rejected += status["rejected_nonfinite_points"]
-            if status["num_points"] == 0:
-                continue
-            method_scores = {
-                method: read_scores(
-                    staging / split / method / f"{study_id}.csv.gz", study_id
-                )
-                for method in BASELINES
-            }
-            identities = set(next(iter(method_scores.values())))
-            if any(set(scores) != identities for scores in method_scores.values()):
-                raise ValueError(f"baseline identity mismatch: {split} {study_id}")
-            if len(identities) != status["num_points"]:
-                raise ValueError(f"baseline row-count mismatch: {split} {study_id}")
-            split_rows.extend((study_id, point_id) for point_id in identities)
-        split_hash = identity_sha256(split_rows)
-        combined.update(split.encode())
-        combined.update(split_hash.encode())
-        summary["splits"][split] = {
-            "eligible_points": eligible,
-            "rejected_nonfinite_points": rejected,
-            "num_points": len(split_rows),
-            "num_studies": len({study_id for study_id, _ in split_rows}),
-            "cohort_sha256": split_hash,
-        }
-    summary["cohort_sha256"] = combined.hexdigest()
-    summary["result_sha256"] = json_sha256(
-        {
-            "source_sha256": source_key,
-            "cohort_sha256": summary["cohort_sha256"],
-        }
-    )
-    write_json(staging / "summary.json", summary)
-    target = BASELINE_ROOT / timescale / summary["result_sha256"]
-    if target.exists():
-        current = json.loads((target / "summary.json").read_text())
-        if current != summary:
-            raise FileExistsError(f"conflicting baseline result: {target}")
-    else:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(staging, target)
-    write_json(
-        BASELINE_ROOT / timescale / "index.json",
-        {
-            "version": VERSION,
-            "source_sha256": source_key,
-            "cohort_sha256": summary["cohort_sha256"],
-            "result_sha256": summary["result_sha256"],
-        },
-    )
-    print(f"wrote {target}")
-    return target
-
-
 def prepare_model(run_dir, step=None):
     run_dir = Path(run_dir).resolve()
     requested = run_dir / "checkpoints" / (f"step_{step}.pt" if step else "best.pt")
-    _, checkpoint = load_evaluation_checkpoint(requested)
+    _, checkpoint = load_checkpoint(requested)
     step = int(checkpoint["step"])
     checkpoint_path = run_dir / "checkpoints" / f"step_{step}.pt"
     if not checkpoint_path.exists():
@@ -369,13 +124,18 @@ def prepare_model(run_dir, step=None):
     if requested.name == "best.pt" and not requested.samefile(checkpoint_path):
         raise ValueError(f"best.pt is not the selected step hardlink: {run_dir}")
     config = dict(checkpoint["config"])
-    if config["timescale"] not in TIMESCALES:
-        raise ValueError(f"unsupported timescale: {config['timescale']}")
-    validation = json.loads((run_dir / "validation" / f"step_{step}.json").read_text())
+    timescale = bench_config.resolve_timescale(config["timescale"])
+    if timescale["metric_geometry"] != METRIC_GEOMETRY:
+        raise ValueError(f"unsupported timescale geometry: {config['timescale']}")
+    validation = json.loads(
+        (run_dir / "validation" / f"step_{step}.json").read_text()
+    )
+    if validation.get("metric_geometry") != METRIC_GEOMETRY:
+        raise ValueError(f"validation metric geometry mismatch: {run_dir}")
     output_dir = run_dir / "full_evaluation" / f"step_{step}"
     manifest_path = output_dir / "manifest.json"
     if manifest_path.exists():
-        return json.loads(manifest_path.read_text())
+        return load_model_manifest(run_dir, step)
     manifest = {
         "version": VERSION,
         "run_dir": str(run_dir),
@@ -384,8 +144,9 @@ def prepare_model(run_dir, step=None):
         "checkpoint_sha256": sha256(checkpoint_path),
         "checkpoint_size": checkpoint_path.stat().st_size,
         "timescale": config["timescale"],
+        "metric_geometry": METRIC_GEOMETRY,
         "mean_loss": float(validation["mean_loss"]),
-        "validation_manifest_sha256": validation.get("validation_manifest_sha256"),
+        "validation_manifest_sha256": validation["validation_manifest_sha256"],
         "splits": list(config["validation_splits"]),
         "studies": list(config["studies"]),
     }
@@ -403,7 +164,13 @@ def load_model_manifest(run_dir, step):
     )
     if not path.exists():
         return prepare_model(run_dir, step)
-    return json.loads(path.read_text())
+    manifest = json.loads(path.read_text())
+    if (
+        manifest.get("version") != VERSION
+        or manifest.get("metric_geometry") != METRIC_GEOMETRY
+    ):
+        raise ValueError(f"model manifest geometry mismatch: {path}")
+    return manifest
 
 
 def model_status_valid(path, manifest, output):
@@ -411,22 +178,10 @@ def model_status_valid(path, manifest, output):
         return False
     status = json.loads(path.read_text())
     return (
-        status["version"] == VERSION
+        status.get("version") == VERSION
+        and status.get("metric_geometry") == METRIC_GEOMETRY
         and status["checkpoint_sha256"] == manifest["checkpoint_sha256"]
         and (status["num_points"] == 0 or output.exists())
-    )
-
-
-def dataset_geometry(dataset):
-    return torch.tensor(
-        [
-            (
-                *dataset.chips[record.chip_idx].target_xy_m(record.row_idx),
-                dataset.chips[record.chip_idx].pixel_size_m,
-            )
-            for record in dataset.windows
-        ],
-        dtype=torch.float64,
     )
 
 
@@ -457,12 +212,11 @@ def score_model_study(run_dir, step=None, study_id=None):
     if not torch.cuda.is_available():
         raise RuntimeError("full model evaluation requires CUDA")
 
-    _, checkpoint = load_evaluation_checkpoint(Path(manifest["checkpoint"]))
+    _, checkpoint = load_checkpoint(Path(manifest["checkpoint"]))
     config = dict(checkpoint["config"])
     config["run_dir"] = manifest["run_dir"]
     config["studies"] = [study_id]
     args = argparse.Namespace(**config)
-    args.alphaearth_gpu_cache = getattr(args, "alphaearth_gpu_cache", False)
     taxonomy = TaxonomyVocabulary.from_dict(checkpoint["taxonomy"])
     device = torch.device("cuda")
     model = None
@@ -480,6 +234,7 @@ def score_model_study(run_dir, step=None, study_id=None):
                 statuses[split],
                 {
                     "version": VERSION,
+                    "metric_geometry": METRIC_GEOMETRY,
                     "checkpoint_sha256": manifest["checkpoint_sha256"],
                     "split": split,
                     "study_id": study_id,
@@ -504,7 +259,7 @@ def score_model_study(run_dir, step=None, study_id=None):
             restore_checkpoint(checkpoint, model)
             model.eval()
 
-        geometry = dataset_geometry(dataset)
+        output_hw = dataset.output_hw
         loader_kwargs = {
             "batch_size": args.batch_size,
             "shuffle": False,
@@ -528,11 +283,12 @@ def score_model_study(run_dir, step=None, study_id=None):
                     model, batch, device, use_amp=True, loss_last_n=1
                 )
                 logits = out["next_step_logits"][out["loss_mask"]]
-                probs = torch.softmax(logits.double(), dim=-1).reshape(n, *OUTPUT_HW)
-                batch_geometry = geometry[count : count + n].to(device)
+                probs = torch.softmax(logits.double(), dim=-1).reshape(n, *output_hw)
                 scores = (
                     grid_energy_scores(
-                        probs, batch_geometry[:, :2], batch_geometry[:, 2]
+                        probs,
+                        batch["target_xy_m"].to(device),
+                        batch["scale_features"].exp().squeeze(-1).to(device),
                     )
                     .cpu()
                     .tolist()
@@ -560,6 +316,7 @@ def score_model_study(run_dir, step=None, study_id=None):
             statuses[split],
             {
                 "version": VERSION,
+                "metric_geometry": METRIC_GEOMETRY,
                 "checkpoint_sha256": manifest["checkpoint_sha256"],
                 "split": split,
                 "study_id": study_id,
@@ -579,13 +336,9 @@ def aggregate_model(run_dir, step):
     manifest = load_model_manifest(run_dir, step)
     run_dir = Path(manifest["run_dir"])
     output_dir = run_dir / "full_evaluation" / f"step_{step}"
-    _, _, source_key, _ = baseline_context(manifest["timescale"])
-    baseline_dir = find_baseline_result(manifest["timescale"], source_key)
-    if baseline_dir is None:
-        raise FileNotFoundError(
-            f"full baselines are not complete for {manifest['timescale']}"
-        )
-    baseline_summary = json.loads((baseline_dir / "summary.json").read_text())
+    run_dirs, baseline_sources = resolve_baseline_runs(
+        RESULTS_ROOT, (manifest["timescale"],)
+    )
     study_rows = []
     result = {
         "version": VERSION,
@@ -594,9 +347,9 @@ def aggregate_model(run_dir, step):
         "checkpoint_sha256": manifest["checkpoint_sha256"],
         "timescale": manifest["timescale"],
         "metric": METRIC,
+        "metric_geometry": METRIC_GEOMETRY,
         "mean_loss": manifest["mean_loss"],
-        "baseline_cohort_sha256": baseline_summary["cohort_sha256"],
-        "baseline_result_sha256": baseline_summary["result_sha256"],
+        "baseline_sources": baseline_sources,
         "splits": {},
     }
 
@@ -605,12 +358,18 @@ def aggregate_model(run_dir, step):
         common_rows = []
         method_ratios = {MODEL_METHOD: [], **{method: [] for method in BASELINES}}
         zero_nomove_studies = []
+        missing_baseline_studies = []
+        source_digest = hashlib.sha256()
         for study_id in sorted(manifest["studies"]):
             status_path = output_dir / split / f"{study_id}.json"
             if not status_path.exists():
                 raise FileNotFoundError(f"missing model status: {status_path}")
             status = json.loads(status_path.read_text())
-            if status["checkpoint_sha256"] != manifest["checkpoint_sha256"]:
+            if (
+                status.get("version") != VERSION
+                or status.get("metric_geometry") != METRIC_GEOMETRY
+                or status["checkpoint_sha256"] != manifest["checkpoint_sha256"]
+            ):
                 raise ValueError(f"stale model status: {status_path}")
             if status["num_points"] == 0:
                 continue
@@ -634,25 +393,37 @@ def aggregate_model(run_dir, step):
                 }
             )
 
-            baseline_status_path = baseline_dir / "status" / split / f"{study_id}.json"
-            baseline_status = json.loads(baseline_status_path.read_text())
-            if baseline_status["num_points"] == 0:
-                continue
-            baseline_scores = {
-                method: read_scores(
-                    baseline_dir / split / method / f"{study_id}.csv.gz", study_id
+            try:
+                baseline_scores, common_ids, provenance = (
+                    read_baseline_study_scores(
+                        run_dirs,
+                        manifest["timescale"],
+                        study_id,
+                        split,
+                    )
                 )
-                for method in BASELINES
-            }
-            common_ids = set(baseline_scores["baseline_nomove"])
-            if any(set(scores) != common_ids for scores in baseline_scores.values()):
-                raise ValueError(f"baseline identity mismatch: {split} {study_id}")
-            common_ids &= set(model_scores)
+            except FileNotFoundError:
+                missing_baseline_studies.append(study_id)
+                continue
+            for method, source in provenance.items():
+                source_digest.update(
+                    json.dumps(
+                        (study_id, method, source),
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ).encode()
+                )
+                source_digest.update(b"\n")
+
+            common_ids.intersection_update(model_scores)
+            if not common_ids:
+                continue
             means = {
                 MODEL_METHOD: sum(model_scores[point_id] for point_id in common_ids)
                 / len(common_ids),
                 **{
-                    method: sum(scores.values()) / len(scores)
+                    method: sum(scores[point_id] for point_id in common_ids)
+                    / len(common_ids)
                     for method, scores in baseline_scores.items()
                 },
             }
@@ -692,6 +463,11 @@ def aggregate_model(run_dir, step):
             for method, ratios in method_ratios.items()
             if ratios
         }
+        if MODEL_METHOD not in methods:
+            raise ValueError(
+                f"no common native MoveBench baseline cohort for "
+                f"{manifest['timescale']} {split}"
+            )
         result["splits"][split] = {
             "full": {
                 "num_points": len(full_rows),
@@ -703,6 +479,8 @@ def aggregate_model(run_dir, step):
                 "num_points": len(common_rows),
                 "num_studies": methods[MODEL_METHOD]["num_studies"],
                 "cohort_sha256": identity_sha256(common_rows),
+                "source_metrics_sha256": source_digest.hexdigest(),
+                "excluded_missing_baseline_studies": missing_baseline_studies,
                 "excluded_zero_nomove_studies": zero_nomove_studies,
                 "methods": methods,
             },
@@ -724,20 +502,14 @@ def aggregate_model(run_dir, step):
 
     config = json.loads((run_dir / "config.json").read_text())
     config["run_dir"] = str(run_dir)
-    log_full_evaluation_result(
-        config, result, output_dir / "wandb.lock"
-    )
+    log_full_evaluation_result(config, result, output_dir / "wandb.lock")
     print(json.dumps(result, indent=2))
     return result
 
 
 def main():
     args = parse_args()
-    if args.command == "baseline-study":
-        score_baseline_study(args.timescale, args.study_id)
-    elif args.command == "baseline-aggregate":
-        aggregate_baselines(args.timescale)
-    elif args.command == "model-study":
+    if args.command == "model-study":
         score_model_study(args.run_dir, args.step, args.study_id)
     else:
         aggregate_model(args.run_dir, args.step)

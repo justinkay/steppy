@@ -18,14 +18,81 @@ import time
 import numpy as np
 import rasterio
 import torch
-
+from movebench.geometry import lonlat_from_local_xy_m
 from movebench.layers.constants import GEE_NODATA_SENTINEL
 
-from step_lvm.defaults import OUTPUT_HW
 
-
-EARTH_RADIUS_M = 6_371_000.0
 NUM_BANDS = 64
+
+
+def alphaearth_query_geometry(centers_deg, pixel_size_m, output_hw):
+    centers = np.asarray(centers_deg, dtype=np.float64)
+    scales = np.asarray(pixel_size_m, dtype=np.float64)
+    height, width = (int(value) for value in output_hw)
+    rows = (height - 1) / 2.0 - np.arange(height, dtype=np.float64)
+    cols = np.arange(width, dtype=np.float64) - (width - 1) / 2.0
+    edge = np.linspace(-1.0, 1.0, 257)
+    longitude = np.empty((len(centers), height, width), dtype=np.float64)
+    latitude = np.empty_like(longitude)
+    bounds = np.empty((len(centers), 4), dtype=np.float64)
+
+    for start in range(0, len(centers), 32):
+        stop = start + 32
+        chunk_centers = centers[start:stop]
+        chunk_scales = scales[start:stop]
+        chunk_longitude, chunk_latitude = lonlat_from_local_xy_m(
+            chunk_centers[:, 0, None, None],
+            chunk_centers[:, 1, None, None],
+            chunk_scales[:, None, None] * cols[None, None, :],
+            chunk_scales[:, None, None] * rows[None, :, None],
+        )
+
+        edge_x = width * chunk_scales / 2.0
+        edge_y = height * chunk_scales / 2.0
+        ones = np.ones((len(chunk_scales), len(edge)))
+        boundary_x = np.concatenate(
+            (
+                edge_x[:, None] * edge,
+                edge_x[:, None] * edge,
+                -edge_x[:, None] * ones,
+                edge_x[:, None] * ones,
+            ),
+            axis=1,
+        )
+        boundary_y = np.concatenate(
+            (
+                edge_y[:, None] * ones,
+                -edge_y[:, None] * ones,
+                edge_y[:, None] * edge,
+                edge_y[:, None] * edge,
+            ),
+            axis=1,
+        )
+        bound_longitude, bound_latitude = lonlat_from_local_xy_m(
+            chunk_centers[:, 0, None],
+            chunk_centers[:, 1, None],
+            boundary_x,
+            boundary_y,
+        )
+        center_lon = chunk_centers[:, 0]
+        chunk_longitude = center_lon[:, None, None] + (
+            chunk_longitude - center_lon[:, None, None] + 180.0
+        ) % 360.0 - 180.0
+        bound_longitude = center_lon[:, None] + (
+            bound_longitude - center_lon[:, None] + 180.0
+        ) % 360.0 - 180.0
+        longitude[start:stop] = chunk_longitude
+        latitude[start:stop] = chunk_latitude
+        epsilon = 1e-10
+        bounds[start:stop] = np.column_stack(
+            (
+                bound_longitude.min(axis=1) - epsilon,
+                np.maximum(-90.0, bound_latitude.min(axis=1) - epsilon),
+                bound_longitude.max(axis=1) + epsilon,
+                np.minimum(90.0, bound_latitude.max(axis=1) + epsilon),
+            )
+        )
+    return longitude, latitude, bounds
 
 
 @dataclass(frozen=True)
@@ -410,67 +477,6 @@ class AlphaEarthGPUCache:
         ].view(runtime.height, runtime.width)
 
     @staticmethod
-    def _inverse_aeqd(centers_deg, pixel_size_m, bounds=False):
-        height, width = OUTPUT_HW
-        if bounds:
-            rows = torch.linspace(
-                height / 2,
-                -height / 2,
-                height + 2,
-                dtype=torch.float64,
-                device=centers_deg.device,
-            )
-            cols = torch.linspace(
-                -width / 2,
-                width / 2,
-                width + 2,
-                dtype=torch.float64,
-                device=centers_deg.device,
-            )
-        else:
-            rows = (
-                (height - 1) / 2
-                - torch.arange(
-                    height, dtype=torch.float64, device=centers_deg.device
-                )
-            )
-            cols = (
-                torch.arange(
-                    width, dtype=torch.float64, device=centers_deg.device
-                )
-                - (width - 1) / 2
-            )
-        height, width = len(rows), len(cols)
-        y = pixel_size_m[:, None, None] * rows[None, :, None]
-        x = pixel_size_m[:, None, None] * cols[None, None, :]
-        y = y.expand(-1, height, width)
-        x = x.expand(-1, height, width)
-        rho = torch.sqrt(x.square() + y.square())
-        c = rho / EARTH_RADIUS_M
-        rho_safe = torch.where(rho == 0, torch.ones_like(rho), rho)
-        lon0 = torch.deg2rad(centers_deg[:, 0])[:, None, None]
-        lat0 = torch.deg2rad(centers_deg[:, 1])[:, None, None]
-        sin_c, cos_c = torch.sin(c), torch.cos(c)
-        sin_lat0, cos_lat0 = torch.sin(lat0), torch.cos(lat0)
-        latitude = torch.asin(
-            (
-                cos_c * sin_lat0
-                + y * sin_c * cos_lat0 / rho_safe
-            ).clamp(-1.0, 1.0)
-        )
-        longitude = lon0 + torch.atan2(
-            x * sin_c,
-            rho * cos_lat0 * cos_c - y * sin_lat0 * sin_c,
-        )
-        latitude = torch.rad2deg(latitude)
-        longitude = torch.rad2deg(longitude)
-        center_lon = centers_deg[:, 0, None, None]
-        longitude = (
-            center_lon + torch.remainder(longitude - center_lon + 180.0, 360.0) - 180.0
-        )
-        return longitude, latitude
-
-    @staticmethod
     def _approximate_scanlines(longitude, latitude, xres, yres):
         exact = torch.stack(
             (
@@ -527,20 +533,17 @@ class AlphaEarthGPUCache:
         group_ids = batch["alphaearth_group_id"].to(
             self.device, non_blocking=True
         )
-        centers = batch["alphaearth_center_deg"].to(
-            self.device, non_blocking=True
-        )
         real_mask = batch["real_mask"].to(self.device, non_blocking=True).bool()
-        scale = batch["scale_features"].to(
-            self.device, non_blocking=True
-        ).exp()[:, 0]
         batch_indices, timestep_indices = real_mask.nonzero(as_tuple=True)
         record_groups = group_ids[batch_indices, timestep_indices]
-        record_centers = centers[batch_indices, timestep_indices]
-        record_scale = scale[batch_indices]
-        longitude, latitude = self._inverse_aeqd(record_centers, record_scale)
-        bound_longitude, bound_latitude = self._inverse_aeqd(
-            record_centers, record_scale, bounds=True
+        longitude = batch.pop("alphaearth_longitude_deg").to(
+            self.device, non_blocking=True
+        )
+        latitude = batch.pop("alphaearth_latitude_deg").to(
+            self.device, non_blocking=True
+        )
+        bounds_gpu = batch.pop("alphaearth_bounds_deg").to(
+            self.device, non_blocking=True
         )
         resolutions = torch.tensor(
             [
@@ -560,15 +563,6 @@ class AlphaEarthGPUCache:
             resolutions[:, 1],
         )
 
-        bounds_gpu = torch.stack(
-            (
-                bound_longitude.amin(dim=(1, 2)),
-                bound_latitude.amin(dim=(1, 2)),
-                bound_longitude.amax(dim=(1, 2)),
-                bound_latitude.amax(dim=(1, 2)),
-            ),
-            dim=1,
-        )
         bounds = bounds_gpu.cpu()
         candidates = {}
         for record_index, (group_id, query_bounds) in enumerate(
@@ -604,7 +598,7 @@ class AlphaEarthGPUCache:
                 )
 
         count = len(batch_indices)
-        height, width = OUTPUT_HW
+        height, width = longitude.shape[-2:]
         max_xradius = max(
             1,
             math.ceil(

@@ -11,23 +11,28 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
-from pyproj import Geod
 from scipy.spatial.distance import pdist
-
-from full_evaluate import read_scores
 from movebench import Study
+from movebench.bench import config as bench_config
+from movebench.geometry import METRIC_GEOMETRY, local_xy_m
 from movebench.trajectories import (
     SET_COL,
     fit_interval_step_support,
     load_trajectories_csv,
     select_step_starts_with_support,
 )
-from scripts.build_validation_manifest import EARTH_RADIUS_M, SPLITS, study_plan
+
+from full_evaluate import read_scores
+from step_lvm.movebench_results import (
+    BASELINES,
+    SPLITS,
+    read_baseline_study_scores,
+    resolve_baseline_runs,
+)
 from step_lvm.training import write_json
 
 
-TIMESCALES = ("1h", "12h", "1d", "7d")
-SPHERE = Geod(a=EARTH_RADIUS_M, b=EARTH_RADIUS_M)
+TIMESCALES = tuple(bench_config.TIMESCALES)
 
 
 def parse_args():
@@ -85,7 +90,7 @@ def metric_rows(path):
 def score_study(task):
     timescale, study_id, split_configs, max_pairs = task
     study = Study(study_id)
-    plan = study_plan(study, timescale)
+    plan = bench_config.resolve_timescale(timescale, study_id=study_id)["plan"]
     trajectories = load_trajectories_csv(study.trajectories_path)
     spec = plan.step_spec
     support = fit_interval_step_support(
@@ -108,7 +113,15 @@ def score_study(task):
             "point_id_start", verify_integrity=True
         )
         model_ids = set(read_scores(Path(config["model_scores"]), study_id))
-        baseline_ids = set(read_scores(Path(config["baseline_scores"]), study_id))
+        run_dirs = {
+            baseline: {
+                (timescale, study_id): Path(config["baseline_run_dirs"][baseline])
+            }
+            for baseline in BASELINES
+        }
+        _, baseline_ids, _ = read_baseline_study_scores(
+            run_dirs, timescale, study_id, split
+        )
         common_ids = sorted(model_ids & baseline_ids)
         if len(common_ids) != config["num_points"]:
             raise ValueError(f"common cohort mismatch: {timescale} {split} {study_id}")
@@ -116,14 +129,13 @@ def score_study(task):
             results[split] = None
             continue
         selected = steps.loc[common_ids]
-        azimuth, _, distance = SPHERE.inv(
+        x_m, y_m = local_xy_m(
             selected["start_lon"].to_numpy(),
             selected["start_lat"].to_numpy(),
             selected["end_lon"].to_numpy(),
             selected["end_lat"].to_numpy(),
         )
-        azimuth = np.deg2rad(azimuth)
-        xy = np.column_stack((distance * np.sin(azimuth), distance * np.cos(azimuth)))
+        xy = np.column_stack((x_m, y_m))
         seed = int.from_bytes(
             hashlib.sha256(f"{timescale}\0{split}\0{study_id}".encode()).digest()[:8],
             "little",
@@ -150,11 +162,9 @@ def main():
         if summary["timescale"] != timescale:
             raise ValueError(f"expected {timescale}, got {summary['timescale']}")
         output_dir = summary_path.parent
-        baseline_dir = (
-            Path("runs/full_evaluation/baselines")
-            / timescale
-            / summary["baseline_result_sha256"]
-        ).resolve()
+        baseline_runs, _ = resolve_baseline_runs(
+            args.data_root / "results/bench", (timescale,)
+        )
         rows = metric_rows(output_dir / "study_metrics.csv.gz")
         panels[timescale] = {split: {} for split in SPLITS}
         studies = sorted(set().union(*(set(rows[split]) for split in SPLITS)))
@@ -166,12 +176,12 @@ def main():
                 configs[split] = {
                     **rows[split][study_id],
                     "model_scores": str(output_dir / split / f"{study_id}.csv.gz"),
-                    "baseline_scores": str(
-                        baseline_dir
-                        / split
-                        / "baseline_nomove"
-                        / f"{study_id}.csv.gz"
-                    ),
+                    "baseline_run_dirs": {
+                        baseline: str(
+                            baseline_runs[baseline][(timescale, study_id)]
+                        )
+                        for baseline in BASELINES
+                    },
                 }
             tasks.append((timescale, study_id, configs, args.max_pairs))
 
@@ -183,7 +193,7 @@ def main():
     output = {
         "version": 1,
         "definition": "0.5 * E[d(X, X')] for distinct ground-truth steps",
-        "metric_geometry": "spherical AEQD east/north step vectors",
+        "metric_geometry": METRIC_GEOMETRY,
         "max_pairs_per_study": args.max_pairs,
         "timescales": {},
     }

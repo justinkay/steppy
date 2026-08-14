@@ -8,9 +8,9 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import seaborn as sns
-
 from movebench import Study, paths
 from movebench.bench import config as bench_config
+from movebench.geometry import geodesic_inverse
 from movebench.layers import REGISTRY
 from movebench.layers.config import load_layers_config
 from movebench.study import resolve_study_selection
@@ -21,12 +21,11 @@ from movebench.trajectories import (
     POINT_ID_COL,
     SET_COL,
     TIME_COL,
-    bearing_rad,
     fit_interval_step_support,
-    haversine_distance_m,
     load_trajectories_csv,
     prepare_interval_step_starts,
 )
+
 from step_lvm.data import StepRecord, predecessors_for_records
 from step_lvm.defaults import MOVEBENCH_DATA_ROOT
 
@@ -119,11 +118,11 @@ def horizon_aligned_steps(study_id, horizon, train_split, target_split):
         current_rows = positions[selected]
         previous_rows = positions[previous[selected]]
         elapsed = times[selected] - times[previous[selected]]
-        distance = haversine_distance_m(
-            prepared.loc[previous_rows, LAT_COL],
+        distance, previous_bearing = geodesic_inverse(
             prepared.loc[previous_rows, LON_COL],
-            prepared.loc[current_rows, LAT_COL],
+            prepared.loc[previous_rows, LAT_COL],
             prepared.loc[current_rows, LON_COL],
+            prepared.loc[current_rows, LAT_COL],
         )
         valid = (
             (np.abs(elapsed - step_ns) <= tolerance_ns)
@@ -133,12 +132,7 @@ def horizon_aligned_steps(study_id, horizon, train_split, target_split):
         )
         current_rows = current_rows[valid]
         previous_rows = previous_rows[valid]
-        incoming_bearing[current_rows] = bearing_rad(
-            prepared.loc[previous_rows, LAT_COL],
-            prepared.loc[previous_rows, LON_COL],
-            prepared.loc[current_rows, LAT_COL],
-            prepared.loc[current_rows, LON_COL],
-        )
+        incoming_bearing[current_rows] = previous_bearing[valid]
 
     starts = prepared[
         prepared["valid_step_start"] & prepared["step_end_index"].notna()
@@ -146,11 +140,11 @@ def horizon_aligned_steps(study_id, horizon, train_split, target_split):
     start_rows = starts.index.to_numpy(dtype=np.int64)
     end_rows = starts["step_end_index"].astype(int).to_numpy()
     ends = prepared.loc[end_rows]
-    outgoing_bearing = bearing_rad(
-        starts[LAT_COL],
+    _, outgoing_bearing = geodesic_inverse(
         starts[LON_COL],
-        ends[LAT_COL],
+        starts[LAT_COL],
         ends[LON_COL],
+        ends[LAT_COL],
     )
     turn = (outgoing_bearing - incoming_bearing[start_rows] + np.pi) % (
         2 * np.pi

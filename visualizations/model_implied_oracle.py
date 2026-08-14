@@ -12,14 +12,13 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch.utils.data import DataLoader, Subset
+from movebench.geometry import METRIC_GEOMETRY
 
 from full_evaluate import (
-    BASELINE_ROOT,
+    RESULTS_ROOT,
     atomic_csv,
-    dataset_geometry,
     empty_dataset_error,
     identity_sha256,
-    load_evaluation_checkpoint,
     read_scores,
 )
 from launch_slurm import (
@@ -28,16 +27,26 @@ from launch_slurm import (
     render_script,
     submit_script,
 )
-from scripts.build_validation_manifest import SPLITS
 from step_lvm.alphaearth import AlphaEarthGPUCache
 from step_lvm.data import collate_step_sequences, load_dataset
-from step_lvm.defaults import OUTPUT_HW
 from step_lvm.metrics import grid_energy_scores
+from step_lvm.movebench_results import (
+    SPLITS,
+    read_baseline_study_scores,
+    resolve_baseline_runs,
+)
 from step_lvm.taxonomy import TaxonomyVocabulary
-from step_lvm.training import build_model, forward_batch, restore_checkpoint, write_json
+from step_lvm.training import (
+    build_model,
+    forward_batch,
+    load_checkpoint,
+    restore_checkpoint,
+    write_json,
+)
 from visualizations.marginal_energy_lower_bounds import TIMESCALES, metric_rows
 
 
+VERSION = 2
 FIELDS = ("study_id", "point_id_start", "self_dispersion_m")
 DEFAULT_ROOT = Path("visualizations/output/full_energy_scores/model_implied_oracle")
 
@@ -123,7 +132,9 @@ def status_valid(path, checkpoint_sha256, output):
         return False
     status = json.loads(path.read_text())
     return (
-        status["checkpoint_sha256"] == checkpoint_sha256
+        status.get("version") == VERSION
+        and status.get("metric_geometry") == METRIC_GEOMETRY
+        and status["checkpoint_sha256"] == checkpoint_sha256
         and status["num_points"] > 0
         and output.exists()
     )
@@ -131,6 +142,8 @@ def status_valid(path, checkpoint_sha256, output):
 
 def score_study(summary_path, study_id, output_root):
     summary = json.loads(summary_path.read_text())
+    if summary.get("metric_geometry") != METRIC_GEOMETRY:
+        raise ValueError(f"summary metric geometry mismatch: {summary_path}")
     rows, studies = common_studies(summary_path)
     if study_id is None:
         study_id = studies[int(os.environ["SLURM_ARRAY_TASK_ID"])]
@@ -138,7 +151,7 @@ def score_study(summary_path, study_id, output_root):
         raise ValueError(f"study is not in the common cohort: {study_id}")
     run_dir = Path(summary["run_dir"])
     checkpoint_path = run_dir / "checkpoints" / f"step_{summary['step']}.pt"
-    _, checkpoint = load_evaluation_checkpoint(checkpoint_path)
+    _, checkpoint = load_checkpoint(checkpoint_path)
     output_dir = output_root / summary["timescale"]
     outputs = {
         split: output_dir / split / f"{study_id}.csv.gz"
@@ -157,7 +170,10 @@ def score_study(summary_path, study_id, output_root):
         )
     ]
     if not pending:
-        print(f"model-implied oracle already complete: {summary['timescale']} {study_id}")
+        print(
+            f"model-implied oracle already complete: "
+            f"{summary['timescale']} {study_id}"
+        )
         return
     if not torch.cuda.is_available():
         raise RuntimeError("model-implied oracle evaluation requires CUDA")
@@ -166,29 +182,34 @@ def score_study(summary_path, study_id, output_root):
     config["run_dir"] = str(run_dir)
     config["studies"] = [study_id]
     args = argparse.Namespace(**config)
-    args.alphaearth_gpu_cache = getattr(args, "alphaearth_gpu_cache", False)
     taxonomy = TaxonomyVocabulary.from_dict(checkpoint["taxonomy"])
     device = torch.device("cuda")
     model = None
     alphaearth_cache = None
-    baseline_dir = (
-        BASELINE_ROOT / summary["timescale"] / summary["baseline_result_sha256"]
+    baseline_runs, _ = resolve_baseline_runs(
+        RESULTS_ROOT, (summary["timescale"],)
     )
 
     for split in pending:
-        model_scores = read_scores(summary_path.parent / split / f"{study_id}.csv.gz", study_id)
-        no_move = read_scores(
-            baseline_dir / split / "baseline_nomove" / f"{study_id}.csv.gz",
-            study_id,
+        model_scores = read_scores(
+            summary_path.parent / split / f"{study_id}.csv.gz", study_id
         )
-        common_ids = set(model_scores) & set(no_move)
+        _, baseline_ids, _ = read_baseline_study_scores(
+            baseline_runs, summary["timescale"], study_id, split
+        )
+        common_ids = set(model_scores) & baseline_ids
         if len(common_ids) != rows[split][study_id]["num_points"]:
-            raise ValueError(f"common cohort mismatch: {summary['timescale']} {split} {study_id}")
+            raise ValueError(
+                f"common cohort mismatch: "
+                f"{summary['timescale']} {split} {study_id}"
+            )
         try:
             dataset = load_dataset(args, taxonomy, split, [args.train_split, split])
         except ValueError as exc:
             if empty_dataset_error(exc, split):
-                raise ValueError(f"missing common-cohort dataset: {study_id} {split}") from exc
+                raise ValueError(
+                    f"missing common-cohort dataset: {study_id} {split}"
+                ) from exc
             raise
         indices = [
             index
@@ -197,8 +218,10 @@ def score_study(summary_path, study_id, output_root):
         ]
         point_ids = [dataset.windows[index].point_id_start for index in indices]
         if set(point_ids) != common_ids or len(point_ids) != len(common_ids):
-            raise ValueError(f"dataset cohort mismatch: {summary['timescale']} {split} {study_id}")
-        geometry = dataset_geometry(dataset)[indices]
+            raise ValueError(
+                f"dataset cohort mismatch: "
+                f"{summary['timescale']} {split} {study_id}"
+            )
         loader_kwargs = {
             "batch_size": args.batch_size,
             "shuffle": False,
@@ -230,13 +253,18 @@ def score_study(summary_path, study_id, output_root):
                 n = int(batch["real_mask"].shape[0])
                 if alphaearth_cache is not None:
                     batch = alphaearth_cache.materialize(batch)
-                out = forward_batch(model, batch, device, use_amp=True, loss_last_n=1)
+                out = forward_batch(
+                    model, batch, device, use_amp=True, loss_last_n=1
+                )
                 logits = out["next_step_logits"][out["loss_mask"]]
-                probs = torch.softmax(logits.double(), dim=-1).reshape(n, *OUTPUT_HW)
-                batch_geometry = geometry[count : count + n].to(device)
+                probs = torch.softmax(logits.double(), dim=-1).reshape(
+                    n, *dataset.output_hw
+                )
                 scores = (
                     self_dispersion_scores(
-                        probs, batch_geometry[:, :2], batch_geometry[:, 2]
+                        probs,
+                        batch["target_xy_m"].to(device),
+                        batch["scale_features"].exp().squeeze(-1).to(device),
                     )
                     .cpu()
                     .tolist()
@@ -244,7 +272,11 @@ def score_study(summary_path, study_id, output_root):
                 for current_study, point_id, score in zip(
                     batch["study_id"], batch["point_id_start"].tolist(), scores
                 ):
-                    if current_study != study_id or not math.isfinite(score) or score < 0:
+                    if (
+                        current_study != study_id
+                        or not math.isfinite(score)
+                        or score < 0
+                    ):
                         raise ValueError(
                             f"invalid model-implied oracle: {current_study}/{point_id}"
                         )
@@ -259,11 +291,15 @@ def score_study(summary_path, study_id, output_root):
                     total += float(score)
                 count += n
         if count != len(common_ids) or set(scored_ids) != common_ids:
-            raise ValueError(f"scored cohort mismatch: {summary['timescale']} {split} {study_id}")
+            raise ValueError(
+                f"scored cohort mismatch: "
+                f"{summary['timescale']} {split} {study_id}"
+            )
         write_json(
             statuses[split],
             {
-                "version": 1,
+                "version": VERSION,
+                "metric_geometry": METRIC_GEOMETRY,
                 "checkpoint_sha256": summary["checkpoint_sha256"],
                 "timescale": summary["timescale"],
                 "split": split,
@@ -276,7 +312,10 @@ def score_study(summary_path, study_id, output_root):
                 "mean_self_dispersion_m": total / count,
             },
         )
-        print(f"model-implied oracle {summary['timescale']} {split} {study_id}: {count} points")
+        print(
+            f"model-implied oracle {summary['timescale']} {split} "
+            f"{study_id}: {count} points"
+        )
 
 
 def bootstrap_interval(values, seed, draws=10_000):
@@ -290,6 +329,7 @@ def aggregate(summaries, output_root, output):
         "version": 1,
         "definition": "0.5 * E[d(X, X') | context], X and X' iid from Ours",
         "interpretation": "equals the conditional oracle only if Ours predicts Q=P",
+        "metric_geometry": METRIC_GEOMETRY,
         "timescales": {},
     }
     for expected_timescale, summary_path in zip(TIMESCALES, summaries):
@@ -297,26 +337,49 @@ def aggregate(summaries, output_root, output):
         timescale = summary["timescale"]
         if timescale != expected_timescale:
             raise ValueError(f"expected {expected_timescale}, got {timescale}")
+        if summary.get("metric_geometry") != METRIC_GEOMETRY:
+            raise ValueError(f"summary metric geometry mismatch: {summary_path}")
         rows, _ = common_studies(summary_path)
-        baseline_dir = BASELINE_ROOT / timescale / summary["baseline_result_sha256"]
+        baseline_runs, _ = resolve_baseline_runs(RESULTS_ROOT, (timescale,))
         panels = {}
         for split in SPLITS:
             ratios = []
             studies = {}
             for study_id, config in rows[split].items():
-                status_path = output_root / timescale / "status" / split / f"{study_id}.json"
-                score_path = output_root / timescale / split / f"{study_id}.csv.gz"
-                if not status_valid(status_path, summary["checkpoint_sha256"], score_path):
-                    raise FileNotFoundError(f"missing model-implied oracle: {timescale} {split} {study_id}")
-                scores = read_self_scores(score_path, study_id)
-                no_move = read_scores(
-                    baseline_dir / split / "baseline_nomove" / f"{study_id}.csv.gz",
-                    study_id,
+                status_path = (
+                    output_root
+                    / timescale
+                    / "status"
+                    / split
+                    / f"{study_id}.json"
                 )
-                if not set(scores).issubset(no_move) or len(scores) != config["num_points"]:
-                    raise ValueError(f"aggregate cohort mismatch: {timescale} {split} {study_id}")
+                score_path = (
+                    output_root / timescale / split / f"{study_id}.csv.gz"
+                )
+                if not status_valid(
+                    status_path, summary["checkpoint_sha256"], score_path
+                ):
+                    raise FileNotFoundError(
+                        f"missing model-implied oracle: "
+                        f"{timescale} {split} {study_id}"
+                    )
+                scores = read_self_scores(score_path, study_id)
+                baseline_scores, _, _ = read_baseline_study_scores(
+                    baseline_runs, timescale, study_id, split
+                )
+                no_move = baseline_scores["baseline_nomove"]
+                if (
+                    not set(scores).issubset(no_move)
+                    or len(scores) != config["num_points"]
+                ):
+                    raise ValueError(
+                        f"aggregate cohort mismatch: "
+                        f"{timescale} {split} {study_id}"
+                    )
                 score_mean = float(np.mean(list(scores.values())))
-                no_move_mean = float(np.mean([no_move[point_id] for point_id in scores]))
+                no_move_mean = float(
+                    np.mean([no_move[point_id] for point_id in scores])
+                )
                 ratio = score_mean / no_move_mean
                 ratios.append(ratio)
                 studies[study_id] = {

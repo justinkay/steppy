@@ -6,7 +6,7 @@ MOVEBENCH_DATA_ROOT = os.environ.get("MOVEBENCH_DATA_ROOT", "/archive/vision/bee
 RUNS_DIR = Path("runs")
 WANDB_ENTITY = "justinkay"
 WANDB_PROJECT = "steppy3"
-VALIDATION_MANIFEST = "fixed_validation_v2_1.json"
+VALIDATION_MANIFEST = "fixed_validation_v3.json"
 
 STUDY_SELECTION = "all"
 TIMESCALE = "1h"
@@ -14,8 +14,6 @@ VALIDATION_SPLITS = ("test_temporal", "test_individual")
 VALIDATION_SPLIT = VALIDATION_SPLITS[0]
 SEQUENCE_LEN = 128
 BATCH_SIZE = 4
-CHIP_SIZE = 101
-OUTPUT_HW = (CHIP_SIZE, CHIP_SIZE)
 NUM_WORKERS = 16
 PIN_MEMORY = True
 PERSISTENT_WORKERS = True

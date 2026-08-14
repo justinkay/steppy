@@ -12,6 +12,7 @@ TIMESCALES = ("1h", "12h", "1d", "7d")
 SPLITS = ("test_temporal", "test_individual")
 METHODS = (
     ("baseline_nomove", "No-move"),
+    ("baseline_constvel", "Constant velocity"),
     ("baseline_randomwalk", "CRW"),
     ("issf_linear_alphaearth_only", "iSSF"),
     ("deepssf_alphaearth_only", "DeepSSF"),

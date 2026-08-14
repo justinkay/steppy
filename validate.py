@@ -7,14 +7,15 @@ import json
 from pathlib import Path
 
 import torch
+from movebench.geometry import METRIC_GEOMETRY
 from torch.utils.data import DataLoader, Subset
 
+from step_lvm import defaults
 from step_lvm.alphaearth import AlphaEarthGPUCache
 from step_lvm.data import (
     collate_step_sequences,
     load_dataset,
 )
-from step_lvm.defaults import OUTPUT_HW
 from step_lvm.metrics import grid_energy_scores
 from step_lvm.taxonomy import TaxonomyVocabulary
 from step_lvm.training import (
@@ -31,7 +32,9 @@ from step_lvm.wandb_logging import (
 )
 
 VALIDATION_MANIFEST = (
-    Path(__file__).resolve().parent / "manifests/fixed_validation.json"
+    Path(__file__).resolve().parent
+    / "manifests"
+    / defaults.VALIDATION_MANIFEST
 )
 
 
@@ -44,6 +47,11 @@ def parse_args():
 def load_validation_manifest(num_samples, path=VALIDATION_MANIFEST):
     payload = path.read_bytes()
     manifest = json.loads(payload)
+    if (
+        manifest.get("version") != 3
+        or manifest.get("metric_geometry") != METRIC_GEOMETRY
+    ):
+        raise ValueError("unsupported validation manifest geometry")
     manifest_samples = manifest["num_samples_per_split"]
     if manifest_samples != num_samples:
         raise ValueError(
@@ -56,15 +64,11 @@ def load_validation_manifest(num_samples, path=VALIDATION_MANIFEST):
                 (sample["study_id"], sample["point_id_start"])
                 for sample in section["samples"]
             ]
-            skipped = [
-                (sample["study_id"], sample["point_id_start"])
-                for sample in section.get("skipped_samples", [])
-            ]
             encoded = json.dumps(identities, separators=(",", ":")).encode()
             digest = hashlib.sha256(encoded).hexdigest()
             if (
-                len(identities) + len(skipped) != manifest_samples
-                or len(set((*identities, *skipped))) != manifest_samples
+                len(identities) != manifest_samples
+                or len(set(identities)) != manifest_samples
                 or digest != section["selection_sha256"]
             ):
                 raise ValueError(
@@ -89,7 +93,6 @@ def fixed_validation_subset(dataset, samples):
                 break
 
     indices = []
-    target_geometry = []
     for sample in samples:
         key = (sample["study_id"], sample["point_id_start"])
         if key not in found:
@@ -108,14 +111,7 @@ def fixed_validation_subset(dataset, samples):
         if actual != expected:
             raise ValueError(f"validation sample metadata changed: {key}")
         indices.append(index)
-        chip = dataset.chips[record.chip_idx]
-        target_geometry.append(
-            (*chip.target_xy_m(record.row_idx), chip.pixel_size_m)
-        )
-    return (
-        Subset(dataset, indices),
-        torch.tensor(target_geometry, dtype=torch.float64),
-    )
+    return Subset(dataset, indices)
 
 
 def update_best(validation_dir, checkpoints_dir):
@@ -146,12 +142,11 @@ def main():
     config = dict(checkpoint["config"])
     config["run_dir"] = str(run_dir)
     args = argparse.Namespace(**config)
-    args.alphaearth_gpu_cache = getattr(args, "alphaearth_gpu_cache", False)
     manifest = None
     manifest_sha256 = None
     if not args.smoke:
-        manifest_path = VALIDATION_MANIFEST.parent / config.get(
-            "validation_manifest", VALIDATION_MANIFEST.name
+        manifest_path = (
+            VALIDATION_MANIFEST.parent / config["validation_manifest"]
         )
         manifest, manifest_sha256 = load_validation_manifest(
             args.val_examples, manifest_path
@@ -170,6 +165,7 @@ def main():
     for split in args.validation_splits:
         context_splits = [args.train_split, split]
         dataset = load_dataset(args, taxonomy, split, context_splits)
+        output_hw = dataset.output_hw
         if args.alphaearth_gpu_cache:
             if alphaearth_cache is None:
                 alphaearth_cache = AlphaEarthGPUCache(
@@ -184,12 +180,11 @@ def main():
             restore_checkpoint(checkpoint, model)
             del checkpoint
             model.eval()
-        target_geometry = None
         if manifest is not None:
             samples = (
                 manifest["timescales"][args.timescale][split]["samples"]
             )
-            dataset, target_geometry = fixed_validation_subset(dataset, samples)
+            dataset = fixed_validation_subset(dataset, samples)
             baseline_energy_scores_m[split] = {
                 baseline: sum(
                     sample["energy_score_m"][baseline]
@@ -228,16 +223,17 @@ def main():
                     model, batch, device, use_amp=True, loss_last_n=1
                 )
                 total_loss += float(out["loss"].detach().cpu()) * n
-                if target_geometry is not None:
+                if manifest is not None:
                     logits = out["next_step_logits"][out["loss_mask"]]
                     probs = torch.softmax(logits.double(), dim=-1).reshape(
-                        n, *OUTPUT_HW
+                        n, *output_hw
                     )
-                    geometry = target_geometry[
-                        total_examples : total_examples + n
-                    ].to(device)
                     total_energy += float(
-                        grid_energy_scores(probs, geometry[:, :2], geometry[:, 2])
+                        grid_energy_scores(
+                            probs,
+                            batch["target_xy_m"].to(device),
+                            batch["scale_features"].exp().squeeze(-1).to(device),
+                        )
                         .sum()
                         .cpu()
                     )
@@ -249,13 +245,14 @@ def main():
                         split_previews, batch, out, model.decoder
                     )
         losses[split] = total_loss / max(total_examples, 1)
-        if target_geometry is not None:
+        if manifest is not None:
             energy_scores_m[split] = total_energy / total_examples
         previews[split] = split_previews
         del loader, dataset
 
     result = {
         "step": step,
+        "metric_geometry": METRIC_GEOMETRY,
         "losses": losses,
         "mean_loss": sum(losses.values()) / len(losses),
         "num_examples": num_examples,

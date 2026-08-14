@@ -10,28 +10,20 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
-from pyproj import Transformer
-from pyproj.enums import TransformDirection
-from rasterio.enums import Resampling
-from rasterio.transform import from_bounds
+from rasterio.transform import rowcol
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import Dataset
-
-from step_lvm.alphaearth import AlphaEarthCatalog, EARTH_RADIUS_M
-from step_lvm.defaults import MOVEBENCH_DATA_ROOT, OUTPUT_HW
-from step_lvm.taxonomy import TaxonomyVocabulary
-from step_lvm.training import atomic_torch_save
-
-os.environ.setdefault("MOVEBENCH_DATA_ROOT", MOVEBENCH_DATA_ROOT)
-os.environ.setdefault("CPL_LOG", os.devnull)
-
 from movebench import Study, paths
 from movebench.bench import config as bench_config
-from movebench.datasets.chips import ChipDataset as MoveBenchChipDataset
-from movebench.geometry import geodesic_inverse
+from movebench.datasets.chips import ChipDataset
+from movebench.geometry import (
+    METRIC_GEOMETRY,
+    centered_grid,
+    geodesic_inverse,
+    local_xy_m,
+)
 from movebench.layers import REGISTRY
 from movebench.layers.config import load_layers_config
-from movebench.rasters import reproject_rasters
 from movebench.study import resolve_study_selection
 from movebench.trajectories import (
     INDIVIDUAL_COL,
@@ -45,103 +37,18 @@ from movebench.trajectories import (
     prepare_interval_step_starts,
 )
 
+from step_lvm.alphaearth import AlphaEarthCatalog, alphaearth_query_geometry
+from step_lvm.defaults import MOVEBENCH_DATA_ROOT
+from step_lvm.taxonomy import TaxonomyVocabulary
+from step_lvm.training import atomic_torch_save
+
+os.environ.setdefault("MOVEBENCH_DATA_ROOT", MOVEBENCH_DATA_ROOT)
+os.environ.setdefault("CPL_LOG", os.devnull)
+
 
 TAXON_COL = "individual-taxon-canonical-name"
 
-DATASET_CACHE_VERSION = 13
-
-
-def _target_geometry(steps, idx, pixel_size_m, output_hw):
-    distance_m = float(steps.at[idx, "step_length_m"])
-    heading = float(steps.at[idx, "start_bearing"]) + float(
-        steps.at[idx, "turn_angle_rad"]
-    )
-    x_m = distance_m * math.sin(heading)
-    y_m = distance_m * math.cos(heading)
-    height, width = output_hw
-    row = math.floor(height / 2.0 - y_m / pixel_size_m)
-    col = math.floor(width / 2.0 + x_m / pixel_size_m)
-    return x_m, y_m, row * width + col
-
-
-class ChipDataset(MoveBenchChipDataset):
-    """Patch for coordinate reference system mismatch in MoveBench - correctly account for 
-    distortion at higher latitudes. TODO: Fix this upstream in MoveBench.
-    """
-
-    def _environment_geometry(self, idx):
-        step = self.step_starts_df.iloc[int(idx)]
-        height, width = self.output_hw
-        pixel_size_m = self.pixel_size_m
-        edge_m = self.step_buffer_m + 0.5 * pixel_size_m
-        target_crs = (
-            f"+proj=aeqd +lat_0={float(step['start_lat']):.17g} "
-            f"+lon_0={float(step['start_lon']):.17g} +R={EARTH_RADIUS_M:.17g} "
-            "+units=m +no_defs +type=crs"
-        )
-        to_target = Transformer.from_crs(
-            "EPSG:4326",
-            target_crs,
-            always_xy=True,
-        )
-        left, bottom, right, top = to_target.transform_bounds(
-            -edge_m,
-            -edge_m,
-            edge_m,
-            edge_m,
-            densify_pts=max(height, width),
-            direction=TransformDirection.INVERSE,
-        )
-        source_bounds = (
-            [(left, bottom, right, top)]
-            if left <= right
-            else [
-                (left, bottom, 180.0, top),
-                (-180.0, bottom, right, top),
-            ]
-        )
-        dst_transform = from_bounds(
-            -edge_m,
-            -edge_m,
-            edge_m,
-            edge_m,
-            width,
-            height,
-        )
-        return step, target_crs, source_bounds, dst_transform
-
-    def target_xy_m(self, idx):
-        return _target_geometry(
-            self.step_starts_df, int(idx), self.pixel_size_m, self.output_hw
-        )[:2]
-
-    def __getitem__(self, idx):
-        step, target_crs, source_bounds, dst_transform = (
-            self._environment_geometry(idx)
-        )
-        height, width = self.output_hw
-
-        rasters = [
-            self.io.load_layer(
-                self.plan.layers_in_order[0],
-                bounds_latlon=bounds,
-                timestamp=step["timestamp"],
-            )
-            for bounds in source_bounds
-        ]
-        (values,), _, _ = reproject_rasters(
-            [rasters],
-            dst_crs=target_crs,
-            resampling=Resampling.bilinear,
-            dst_height=height,
-            dst_width=width,
-            dst_transform=dst_transform,
-        )
-
-        env = torch.from_numpy(values.astype(np.float32, copy=False))
-        valid = torch.isfinite(env)
-        env = torch.where(valid, env, torch.zeros_like(env))
-        return env, valid
+DATASET_CACHE_VERSION = 14
 
 
 @dataclass(frozen=True)
@@ -366,7 +273,6 @@ class AllStudyStepSequenceDataset(Dataset):
         timescale_key,
         split,
         sequence_len,
-        output_hw,
         taxonomy: TaxonomyVocabulary,
         include_environment,
         alphaearth_gpu_cache=False,
@@ -383,7 +289,9 @@ class AllStudyStepSequenceDataset(Dataset):
         if self.target_split not in self.context_splits:
             self.context_splits.append(self.target_split)
         self.sequence_len = int(sequence_len)
-        self.output_hw = tuple(output_hw)
+        timescale = bench_config.resolve_timescale(timescale_key)
+        self.output_hw = tuple(timescale["output_hw"])
+        self.metric_geometry = str(timescale["metric_geometry"])
         self.study_ids = []
         self.chips = []
         self.meta = []
@@ -469,6 +377,25 @@ class AllStudyStepSequenceDataset(Dataset):
 
                 node_rows = [taxonomy.encode(name)[0] for name in steps["taxon_name"]]
 
+                target_x_m, target_y_m = local_xy_m(
+                    steps["start_lon"].to_numpy(dtype=np.float64),
+                    steps["start_lat"].to_numpy(dtype=np.float64),
+                    steps["end_lon"].to_numpy(dtype=np.float64),
+                    steps["end_lat"].to_numpy(dtype=np.float64),
+                )
+                transform, _, _ = centered_grid(
+                    chips.step_buffer_m, chips.output_hw
+                )
+                target_rows, target_cols = rowcol(
+                    transform, target_x_m, target_y_m
+                )
+                target_xy_m = torch.from_numpy(
+                    np.column_stack((target_x_m, target_y_m))
+                )
+                target_loc_rowmajor = torch.from_numpy(
+                    np.asarray(target_rows, dtype=np.int64) * chips.output_hw[1]
+                    + np.asarray(target_cols, dtype=np.int64)
+                )
                 chip_idx = len(self.chips)
                 self.chips.append(chips)
                 metadata = {
@@ -484,6 +411,8 @@ class AllStudyStepSequenceDataset(Dataset):
                         steps["timestamp"], steps["start_lon"]
                     ),
                     "taxon_node_ids": torch.stack(node_rows),
+                    "target_loc_rowmajor": target_loc_rowmajor,
+                    "target_xy_m": target_xy_m,
                     "individual_id": steps[INDIVIDUAL_COL].astype(str).tolist(),
                     "taxon_name": steps["taxon_name"].tolist(),
                 }
@@ -560,8 +489,8 @@ class AllStudyStepSequenceDataset(Dataset):
         window.reverse()
         boundary_mask = loss_boundary_mask(
             window,
-            getattr(self, "loss_boundary", "none"),
-            getattr(self, "shared_predecessors", ()),
+            self.loss_boundary,
+            self.shared_predecessors,
         )
         n = len(window)
         if self.include_environment and not self.alphaearth_gpu_cache:
@@ -574,7 +503,12 @@ class AllStudyStepSequenceDataset(Dataset):
                 dim=1,
                 keepdim=True,
             )
-        target_loc_rowmajor = torch.empty(n, dtype=torch.long)
+        target_loc_rowmajor = torch.stack(
+            [
+                self.meta[record.chip_idx]["target_loc_rowmajor"][record.row_idx]
+                for record in window
+            ]
+        )
 
         time = torch.zeros((n, 4), dtype=torch.float32)
         movement_features = torch.zeros((n, 5), dtype=torch.float32)
@@ -591,12 +525,6 @@ class AllStudyStepSequenceDataset(Dataset):
             row_idx = int(record.row_idx)
             chip = self.chips[record.chip_idx]
             steps = chip.step_starts_df
-            target_loc_rowmajor[t] = _target_geometry(
-                steps,
-                row_idx,
-                chip.pixel_size_m,
-                chip.output_hw,
-            )[2]
             incoming_valid = bool(meta["incoming_valid"][row_idx])
             start_bearing = float(meta["start_bearing"][row_idx])
             turn_angle = float(meta["turn_angle_rad"][row_idx])
@@ -627,9 +555,12 @@ class AllStudyStepSequenceDataset(Dataset):
             taxon_name.append(meta["taxon_name"][row_idx])
 
         real_mask = torch.ones((n,), dtype=torch.bool)
+        final_record = window[-1]
+        final_meta = self.meta[final_record.chip_idx]
 
         item = {
             "target_loc_rowmajor": target_loc_rowmajor,
+            "target_xy_m": final_meta["target_xy_m"][final_record.row_idx],
             "real_mask": real_mask,
             "loss_boundary_mask": boundary_mask,
             "time_features": time,
@@ -637,7 +568,7 @@ class AllStudyStepSequenceDataset(Dataset):
             "movement_features": movement_features,
             "step_duration_features": step_duration_features,
             "scale_features": torch.tensor(
-                [math.log(float(self.chips[window[0].chip_idx].pixel_size_m))],
+                [math.log(float(self.chips[final_record.chip_idx].pixel_size_m))],
                 dtype=torch.float32,
             ),
             "point_id_start": torch.tensor(window[-1].point_id_start, dtype=torch.long),
@@ -665,6 +596,7 @@ class AllStudyStepSequenceDataset(Dataset):
                         for record in window
                     ]
                 )
+                item["alphaearth_output_hw"] = self.output_hw
             else:
                 item["x"] = env.contiguous()
                 item["map_valid"] = env_valid.contiguous()
@@ -673,8 +605,9 @@ class AllStudyStepSequenceDataset(Dataset):
 
 def load_dataset(args, taxonomy, split, context_splits):
     context_splits = list(context_splits)
-    alphaearth_gpu_cache = getattr(args, "alphaearth_gpu_cache", False)
-    loss_boundary = getattr(args, "loss_boundary", "none")
+    timescale = bench_config.resolve_timescale(args.timescale)
+    alphaearth_gpu_cache = args.alphaearth_gpu_cache
+    loss_boundary = args.loss_boundary
     cache_path = None
     if args.dataset_cache_dir is not None:
         payload = {
@@ -687,7 +620,8 @@ def load_dataset(args, taxonomy, split, context_splits):
             "split": split,
             "context_splits": context_splits,
             "sequence_len": args.sequence_len,
-            "output_hw": list(OUTPUT_HW),
+            "output_hw": list(timescale["output_hw"]),
+            "metric_geometry": METRIC_GEOMETRY,
             "taxonomy_sha256": taxonomy.csv_sha256,
         }
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
@@ -702,7 +636,6 @@ def load_dataset(args, taxonomy, split, context_splits):
         split=split,
         context_splits=context_splits,
         sequence_len=args.sequence_len,
-        output_hw=OUTPUT_HW,
         taxonomy=taxonomy,
         include_environment=args.encoder == "spatial",
         alphaearth_gpu_cache=alphaearth_gpu_cache,
@@ -738,7 +671,23 @@ def collate_step_sequences(items):
     }
     max_len = batch["real_mask"].shape[1]
     batch["taxon_node_ids"] = torch.stack([item["taxon_node_ids"] for item in items])
+    batch["target_xy_m"] = torch.stack([item["target_xy_m"] for item in items])
     batch["scale_features"] = torch.stack([item["scale_features"] for item in items])
+    if "alphaearth_center_deg" in batch:
+        real_mask = batch["real_mask"].bool()
+        centers = batch.pop("alphaearth_center_deg")[real_mask].numpy()
+        scales = (
+            batch["scale_features"]
+            .exp()
+            .expand(-1, max_len)[real_mask]
+            .numpy()
+        )
+        longitude, latitude, bounds = alphaearth_query_geometry(
+            centers, scales, items[0]["alphaearth_output_hw"]
+        )
+        batch["alphaearth_longitude_deg"] = torch.from_numpy(longitude)
+        batch["alphaearth_latitude_deg"] = torch.from_numpy(latitude)
+        batch["alphaearth_bounds_deg"] = torch.from_numpy(bounds)
     batch["point_id_start"] = torch.stack([item["point_id_start"] for item in items])
     batch["study_id"] = [item["study_id"] for item in items]
     batch["individual_id"] = [

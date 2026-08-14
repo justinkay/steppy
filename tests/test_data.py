@@ -1,15 +1,10 @@
-import math
 import unittest
 from unittest.mock import MagicMock
 
 import numpy as np
 import pandas as pd
 import torch
-from pyproj import Geod, Transformer
-from rasterio.transform import from_bounds, xy
-
 from movebench.geometry import geodesic_inverse
-from movebench.rasters import Raster
 from movebench.trajectories import (
     INDIVIDUAL_COL,
     LAT_COL,
@@ -20,17 +15,12 @@ from movebench.trajectories import (
 
 from step_lvm.data import (
     AllStudyStepSequenceDataset,
-    ChipDataset,
     StepRecord,
     collate_step_sequences,
     loss_boundary_mask,
-    _target_geometry,
     _incoming_movement_metadata,
     time_features,
 )
-
-
-EARTH_RADIUS_M = 6_371_000.0
 
 
 class TimeFeaturesTest(unittest.TestCase):
@@ -73,30 +63,6 @@ class LossBoundaryMaskTest(unittest.TestCase):
         )
 
 
-def make_chip_dataset(start_lon, start_lat, end_lon, end_lat, load_layer):
-    dataset = object.__new__(ChipDataset)
-    dataset.mode = "steps"
-    dataset.output_hw = (101, 101)
-    dataset._step_buffer_m = 1_000.0
-    dataset._step_starts_df = pd.DataFrame(
-        {
-            "timestamp": [pd.Timestamp("2020-01-01")],
-            "start_lon": [start_lon],
-            "start_lat": [start_lat],
-            "end_lon": [end_lon],
-            "end_lat": [end_lat],
-            "start_bearing": [0.5],
-            "turn_angle_rad": [math.pi / 2.0 - 0.5],
-            "step_length_m": [900.0],
-        }
-    )
-    dataset.plan = MagicMock()
-    dataset.plan.layers_in_order = ["alphaearth_embeddings"]
-    dataset.io = MagicMock()
-    dataset.io.load_layer.side_effect = load_layer
-    return dataset
-
-
 def make_sequence_dataset(chip, include_environment):
     timestamp = pd.Timestamp("2020-01-01")
     step_time_ns = 3_600_000_000_000
@@ -112,6 +78,8 @@ def make_sequence_dataset(chip, include_environment):
     dataset = object.__new__(AllStudyStepSequenceDataset)
     dataset.include_environment = include_environment
     dataset.alphaearth_gpu_cache = False
+    dataset.loss_boundary = "none"
+    dataset.shared_predecessors = set()
     dataset.sequence_len = 1
     dataset.windows = [record]
     dataset.prev_records = {record: None}
@@ -127,6 +95,8 @@ def make_sequence_dataset(chip, include_environment):
             "step_time_ns": step_time_ns,
             "time_features": torch.zeros(1, 4),
             "taxon_node_ids": torch.zeros(1, 7, dtype=torch.long),
+            "target_loc_rowmajor": torch.tensor([50 * 101 + 59]),
+            "target_xy_m": torch.tensor([[900.0, 0.0]], dtype=torch.float64),
             "individual_id": ["individual"],
             "taxon_name": ["taxon"],
         }
@@ -278,6 +248,8 @@ class IncomingMovementTest(unittest.TestCase):
         chip.output_hw = (101, 101)
         dataset = object.__new__(AllStudyStepSequenceDataset)
         dataset.include_environment = False
+        dataset.loss_boundary = "none"
+        dataset.shared_predecessors = set()
         dataset.windows = [records[1]]
         dataset.prev_records = {
             records[0]: None,
@@ -297,6 +269,12 @@ class IncomingMovementTest(unittest.TestCase):
                     2, 4
                 ),
                 "taxon_node_ids": torch.zeros(2, 7, dtype=torch.long),
+                "target_loc_rowmajor": torch.tensor(
+                    [50 * 101 + 50, 50 * 101 + 51]
+                ),
+                "target_xy_m": torch.tensor(
+                    [[0.0, 0.0], [100.0, 0.0]], dtype=torch.float64
+                ),
                 "individual_id": ["individual", "individual"],
                 "taxon_name": ["taxon", "taxon"],
             }
@@ -320,122 +298,30 @@ class IncomingMovementTest(unittest.TestCase):
             )
 
 
-class ChipDatasetProjectionTest(unittest.TestCase):
-    def test_high_latitude_target_uses_physical_distance(self):
-        geod = Geod(a=EARTH_RADIUS_M, b=EARTH_RADIUS_M)
-        end_lon, end_lat, _ = geod.fwd(0.0, 80.0, 90.0, 900.0)
-        bounds = (-1.0, 79.0, 1.0, 81.0)
-        raster = Raster(
-            array=np.ones((1, 201, 201), dtype=np.float32),
-            transform=from_bounds(*bounds, 201, 201),
-            crs="EPSG:4326",
-            nodata=np.nan,
-            bounds=bounds,
-            band_ids=["alphaearth_embeddings.A00"],
-        )
-        dataset = make_chip_dataset(
-            0.0, 80.0, end_lon, end_lat, lambda *args, **kwargs: raster
-        )
-
-        _, crs, _, transform = dataset._environment_geometry(0)
-        env, valid = dataset[0]
-
-        exact_x_m, exact_y_m, target_rowmajor = _target_geometry(
-            dataset.step_starts_df,
-            0,
-            dataset.pixel_size_m,
-            dataset.output_hw,
-        )
-        row, col = divmod(target_rowmajor, 101)
-        load_calls = dataset.io.load_layer.call_count
-        self.assertEqual(dataset.target_xy_m(0), (exact_x_m, exact_y_m))
-        self.assertEqual(dataset.io.load_layer.call_count, load_calls)
-        x_m, y_m = xy(transform, row, col)
-        self.assertEqual((row, col), (50, 95))
-        self.assertAlmostEqual(x_m, 900.0, places=6)
-        self.assertAlmostEqual(y_m, 0.0, places=6)
-        self.assertAlmostEqual(exact_x_m, 900.0, places=6)
-        self.assertAlmostEqual(exact_y_m, 0.0, places=6)
-        self.assertTrue(valid.all())
-        torch.testing.assert_close(env, torch.ones_like(env))
-        self.assertIn("+proj=aeqd", crs)
-
-        web_mercator = Transformer.from_crs(
-            "EPSG:4326", "EPSG:3857", always_xy=True
-        )
-        start_x, _ = web_mercator.transform(0.0, 80.0)
-        end_x, _ = web_mercator.transform(end_lon, end_lat)
-        self.assertGreater(abs(end_x - start_x), dataset.step_buffer_m)
-
-    def test_antimeridian_grid_reads_both_sides(self):
-        geod = Geod(a=EARTH_RADIUS_M, b=EARTH_RADIUS_M)
-        end_lon, end_lat, _ = geod.fwd(179.999, 0.0, 90.0, 900.0)
-        requested_bounds = []
-
-        def load_layer(_layer, *, bounds_latlon, timestamp):
-            del timestamp
-            requested_bounds.append(bounds_latlon)
-            value = 1.0 if bounds_latlon[0] >= 0.0 else 2.0
-            return Raster(
-                array=np.full((1, 201, 201), value, dtype=np.float32),
-                transform=from_bounds(*bounds_latlon, 201, 201),
-                crs="EPSG:4326",
-                nodata=np.nan,
-                bounds=bounds_latlon,
-                band_ids=["alphaearth_embeddings.A00"],
-            )
-
-        dataset = make_chip_dataset(
-            179.999, 0.0, end_lon, end_lat, load_layer
-        )
-
-        env, valid = dataset[0]
-
-        self.assertEqual(len(requested_bounds), 2)
-        self.assertEqual(requested_bounds[0][2], 180.0)
-        self.assertEqual(requested_bounds[1][0], -180.0)
-        self.assertTrue(valid.all())
-        load_calls = dataset.io.load_layer.call_count
-        self.assertEqual(
-            _target_geometry(
-                dataset.step_starts_df,
-                0,
-                dataset.pixel_size_m,
-                dataset.output_hw,
-            )[2],
-            50 * 101 + 95,
-        )
-        self.assertEqual(dataset.io.load_layer.call_count, load_calls)
-        self.assertEqual(set(env.unique().tolist()), {1.0, 2.0})
-
+class SequenceDatasetGeometryTest(unittest.TestCase):
     def test_trajectory_item_skips_raster_and_matches_spatial_metadata(self):
-        geod = Geod(a=EARTH_RADIUS_M, b=EARTH_RADIUS_M)
-        end_lon, end_lat, _ = geod.fwd(0.0, 80.0, 90.0, 900.0)
-        bounds = (-1.0, 79.0, 1.0, 81.0)
-        raster = Raster(
-            array=np.ones((1, 201, 201), dtype=np.float32),
-            transform=from_bounds(*bounds, 201, 201),
-            crs="EPSG:4326",
-            nodata=np.nan,
-            bounds=bounds,
-            band_ids=["alphaearth_embeddings.A00"],
+        chip = MagicMock()
+        chip.step_starts_df = pd.DataFrame(
+            {
+                "start_bearing": [0.0],
+                "turn_angle_rad": [0.0],
+                "step_length_m": [900.0],
+            }
         )
-        chip = make_chip_dataset(
-            0.0,
-            80.0,
-            end_lon,
-            end_lat,
-            lambda *args, **kwargs: raster,
+        chip.pixel_size_m = 100.0
+        chip.__getitem__.return_value = (
+            torch.ones(1, 101, 101),
+            torch.ones(1, 101, 101, dtype=torch.bool),
         )
 
         spatial = make_sequence_dataset(chip, True)[0]
-        chip.io.load_layer.reset_mock()
-        chip.io.load_layer.side_effect = AssertionError(
+        chip.__getitem__.reset_mock()
+        chip.__getitem__.side_effect = AssertionError(
             "trajectory item loaded a raster"
         )
         trajectory = make_sequence_dataset(chip, False)[0]
 
-        chip.io.load_layer.assert_not_called()
+        chip.__getitem__.assert_not_called()
         self.assertEqual(set(spatial) - set(trajectory), {"x", "map_valid"})
         for key, value in trajectory.items():
             if torch.is_tensor(value):
@@ -447,6 +333,7 @@ class ChipDatasetProjectionTest(unittest.TestCase):
         self.assertNotIn("x", batch)
         self.assertNotIn("map_valid", batch)
         self.assertEqual(batch["target_loc_rowmajor"].shape, (1, 1))
+        self.assertEqual(batch["target_xy_m"].shape, (1, 2))
         self.assertEqual(batch["movement_features"].shape, (1, 1, 5))
         self.assertEqual(batch["next_location_features"].shape, (1, 1, 3))
         self.assertTrue(torch.isfinite(batch["movement_features"]).all())

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import torch
 import yaml
+from movebench.geometry import METRIC_GEOMETRY
 from torch.utils.data import DataLoader
 
 from launch_slurm import (
@@ -164,7 +165,10 @@ def config_dict(args, run_dir):
     return {
         key: str(value) if isinstance(value, Path) else value
         for key, value in vars(args).items()
-    } | {"run_dir": str(run_dir)}
+    } | {
+        "run_dir": str(run_dir),
+        "metric_geometry": METRIC_GEOMETRY,
+    }
 
 
 def timer(device):
@@ -180,16 +184,11 @@ def main():
         cli_args.resume = resolve_resume_checkpoint(cli_args.run_dir)
     if cli_args.resume:
         checkpoint_path, checkpoint = load_checkpoint(cli_args.resume)
-        config = checkpoint["config"]
-        config["loss_last_n"] = int(config.pop("target_last", False)) or config.get(
-            "loss_last_n", 0
-        )
+        config = dict(checkpoint["config"])
         args = argparse.Namespace(**config)
         args.resume = checkpoint_path
         args.run_dir = checkpoint_path.parent.parent
         args.max_steps = cli_args.max_steps
-        args.loss_boundary = getattr(args, "loss_boundary", "none")
-        args.weight_decay = getattr(args, "weight_decay", defaults.WEIGHT_DECAY)
         args.validation_slurm_config = cli_args.validation_slurm_config
         for key in (
             "taxonomy_csv",
@@ -214,15 +213,6 @@ def main():
             "%Y%m%d_%H%M%S"
         )
 
-    args.alphaearth_gpu_cache = getattr(args, "alphaearth_gpu_cache", False)
-    args.movement_length_units = getattr(
-        args, "movement_length_units", defaults.MOVEMENT_LENGTH_UNITS
-    )
-    args.movement_length_parameterization = getattr(
-        args,
-        "movement_length_parameterization",
-        defaults.MOVEMENT_LENGTH_PARAMETERIZATION,
-    )
     if args.loss_last_n < 0:
         raise ValueError("--loss-last-n must be non-negative")
     if args.movement_wta_loss and args.decoder != "movement":
