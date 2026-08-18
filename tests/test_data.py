@@ -1,16 +1,19 @@
+import math
 import unittest
 from unittest.mock import MagicMock
 
 import numpy as np
 import pandas as pd
 import torch
-from movebench.geometry import geodesic_inverse
+from movebench.geometry import centered_grid_coordinates_m
 from movebench.trajectories import (
     INDIVIDUAL_COL,
     LAT_COL,
     LON_COL,
     POINT_ID_COL,
     TIME_COL,
+    arrival_bearing_rad,
+    bearing_rad,
 )
 
 from step_lvm.data import (
@@ -39,6 +42,48 @@ class TimeFeaturesTest(unittest.TestCase):
             dtype=torch.float32,
         )
         torch.testing.assert_close(features[0], expected)
+
+
+class TargetGridGeometryTest(unittest.TestCase):
+    def test_final_grid_centers_map_to_row_major_indices(self):
+        pixel_size_m = 10.0
+        for size in (4, 5):
+            x_m, y_m = centered_grid_coordinates_m(
+                (size, size), pixel_size_m
+            )
+            x_grid = np.broadcast_to(x_m, (size, size))
+            y_grid = np.broadcast_to(y_m[:, None], (size, size))
+            rows = np.floor(size / 2.0 - y_grid / pixel_size_m).astype(
+                np.int64
+            )
+            cols = np.floor(size / 2.0 + x_grid / pixel_size_m).astype(
+                np.int64
+            )
+
+            np.testing.assert_array_equal(
+                rows * size + cols,
+                np.arange(size * size).reshape(size, size),
+            )
+
+    def test_final_grid_uses_half_open_pixel_edges(self):
+        pixel_size_m = 10.0
+        x_m = np.array(
+            [-20.0, -10.0, 0.0, 10.0, np.nextafter(20.0, -np.inf)]
+        )
+        y_m = np.array(
+            [20.0, 10.0, 0.0, -10.0, np.nextafter(-20.0, np.inf)]
+        )
+
+        np.testing.assert_array_equal(
+            np.floor(2.0 + x_m / pixel_size_m).astype(np.int64),
+            [0, 1, 2, 3, 3],
+        )
+        np.testing.assert_array_equal(
+            np.floor(2.0 - y_m / pixel_size_m).astype(np.int64),
+            [0, 1, 2, 3, 3],
+        )
+        self.assertEqual(math.floor(2.0 + 20.0 / pixel_size_m), 4)
+        self.assertEqual(math.floor(2.0 - (-20.0) / pixel_size_m), 4)
 
 
 class LossBoundaryMaskTest(unittest.TestCase):
@@ -154,11 +199,11 @@ class IncomingMovementTest(unittest.TestCase):
                 "step_length_m": np.full(len(starts), 100.0),
             }
         )
-        _, steps["turn_angle_rad"] = geodesic_inverse(
-            steps["start_lon"].to_numpy(),
+        steps["turn_angle_rad"] = bearing_rad(
             steps["start_lat"].to_numpy(),
-            steps["end_lon"].to_numpy(),
+            steps["start_lon"].to_numpy(),
             steps["end_lat"].to_numpy(),
+            steps["end_lon"].to_numpy(),
         )
 
         metadata = _incoming_movement_metadata(
@@ -197,12 +242,12 @@ class IncomingMovementTest(unittest.TestCase):
             float(metadata["start_bearing"][-1]), np.pi / 2, places=5
         )
         raw_immediate_bearing = float(
-            geodesic_inverse(
+            arrival_bearing_rad(
+                np.array([0.001]),
                 np.array([-0.001]),
                 np.array([0.001]),
                 np.array([0.0]),
-                np.array([0.001]),
-            )[1][0]
+            )[0]
         )
         delta = (raw_immediate_bearing - metadata["start_bearing"][0] + np.pi) % (
             2 * np.pi
@@ -212,6 +257,45 @@ class IncomingMovementTest(unittest.TestCase):
         for value in metadata.values():
             if torch.is_floating_point(value):
                 self.assertTrue(torch.isfinite(value).all())
+
+    def test_incoming_bearing_uses_destination_tangent_plane(self):
+        base = pd.Timestamp("2020-01-01")
+        prepared = pd.DataFrame(
+            {
+                INDIVIDUAL_COL: ["animal", "animal"],
+                POINT_ID_COL: [1, 2],
+                TIME_COL: [base, base + pd.Timedelta(hours=1)],
+                LON_COL: [0.0, 10.0],
+                LAT_COL: [75.0, 75.0],
+                "burst_id": [1, 1],
+            }
+        )
+        steps = pd.DataFrame(
+            {
+                INDIVIDUAL_COL: ["animal"],
+                "point_id_start": [2],
+                "timestamp": [base + pd.Timedelta(hours=1)],
+                "start_lon": [10.0],
+                "start_lat": [75.0],
+                "start_bearing": [0.0],
+                "turn_angle_rad": [0.0],
+            }
+        )
+
+        metadata = _incoming_movement_metadata(
+            prepared,
+            steps,
+            step_time_s=3600,
+            max_step_length_m=1_000_000.0,
+        )
+
+        expected = float(arrival_bearing_rad(75.0, 0.0, 75.0, 10.0))
+        forward = float(bearing_rad(75.0, 0.0, 75.0, 10.0))
+        self.assertTrue(metadata["incoming_valid"][0])
+        self.assertAlmostEqual(
+            float(metadata["start_bearing"][0]), expected, places=5
+        )
+        self.assertGreater(abs(expected - forward), 0.1)
 
     def test_record_features_do_not_depend_on_window_position(self):
         base = pd.Timestamp("2020-01-01")

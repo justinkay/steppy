@@ -10,17 +10,16 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
-from rasterio.transform import rowcol
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import Dataset
+
 from movebench import Study, paths
 from movebench.bench import config as bench_config
 from movebench.datasets.chips import ChipDataset
 from movebench.geometry import (
-    METRIC_GEOMETRY,
-    centered_grid,
-    geodesic_inverse,
-    local_xy_m,
+    LOCAL_GEOMETRY,
+    geodesic_distance_m,
+    local_xy_m_from_lonlat,
 )
 from movebench.layers import REGISTRY
 from movebench.layers.config import load_layers_config
@@ -32,6 +31,7 @@ from movebench.trajectories import (
     POINT_ID_COL,
     SET_COL,
     TIME_COL,
+    arrival_bearing_rad,
     fit_interval_gap_cutoffs,
     load_trajectories_csv,
     prepare_interval_step_starts,
@@ -48,7 +48,7 @@ os.environ.setdefault("CPL_LOG", os.devnull)
 
 TAXON_COL = "individual-taxon-canonical-name"
 
-DATASET_CACHE_VERSION = 14
+DATASET_CACHE_VERSION = 15
 
 
 @dataclass(frozen=True)
@@ -163,11 +163,17 @@ def _incoming_movement_metadata(
         )
 
         selected = steps.iloc[output_indices]
-        lengths, incoming_bearings = geodesic_inverse(
-            candidates[LON_COL].to_numpy(dtype=np.float64, copy=False),
+        lengths = geodesic_distance_m(
             candidates[LAT_COL].to_numpy(dtype=np.float64, copy=False),
-            selected["start_lon"].to_numpy(dtype=np.float64, copy=False),
+            candidates[LON_COL].to_numpy(dtype=np.float64, copy=False),
             selected["start_lat"].to_numpy(dtype=np.float64, copy=False),
+            selected["start_lon"].to_numpy(dtype=np.float64, copy=False),
+        )
+        incoming_bearings = arrival_bearing_rad(
+            candidates[LAT_COL].to_numpy(dtype=np.float64, copy=False),
+            candidates[LON_COL].to_numpy(dtype=np.float64, copy=False),
+            selected["start_lat"].to_numpy(dtype=np.float64, copy=False),
+            selected["start_lon"].to_numpy(dtype=np.float64, copy=False),
         )
         outgoing_bearings = selected["start_bearing"].to_numpy(
             dtype=np.float64, copy=False
@@ -291,7 +297,6 @@ class AllStudyStepSequenceDataset(Dataset):
         self.sequence_len = int(sequence_len)
         timescale = bench_config.resolve_timescale(timescale_key)
         self.output_hw = tuple(timescale["output_hw"])
-        self.metric_geometry = str(timescale["metric_geometry"])
         self.study_ids = []
         self.chips = []
         self.meta = []
@@ -377,24 +382,23 @@ class AllStudyStepSequenceDataset(Dataset):
 
                 node_rows = [taxonomy.encode(name)[0] for name in steps["taxon_name"]]
 
-                target_x_m, target_y_m = local_xy_m(
+                target_x_m, target_y_m = local_xy_m_from_lonlat(
                     steps["start_lon"].to_numpy(dtype=np.float64),
                     steps["start_lat"].to_numpy(dtype=np.float64),
                     steps["end_lon"].to_numpy(dtype=np.float64),
                     steps["end_lat"].to_numpy(dtype=np.float64),
                 )
-                transform, _, _ = centered_grid(
-                    chips.step_buffer_m, chips.output_hw
-                )
-                target_rows, target_cols = rowcol(
-                    transform, target_x_m, target_y_m
-                )
+                target_rows = np.floor(
+                    chips.output_hw[0] / 2.0 - target_y_m / chips.pixel_size_m
+                ).astype(np.int64)
+                target_cols = np.floor(
+                    chips.output_hw[1] / 2.0 + target_x_m / chips.pixel_size_m
+                ).astype(np.int64)
                 target_xy_m = torch.from_numpy(
                     np.column_stack((target_x_m, target_y_m))
                 )
                 target_loc_rowmajor = torch.from_numpy(
-                    np.asarray(target_rows, dtype=np.int64) * chips.output_hw[1]
-                    + np.asarray(target_cols, dtype=np.int64)
+                    target_rows * chips.output_hw[1] + target_cols
                 )
                 chip_idx = len(self.chips)
                 self.chips.append(chips)
@@ -621,7 +625,7 @@ def load_dataset(args, taxonomy, split, context_splits):
             "context_splits": context_splits,
             "sequence_len": args.sequence_len,
             "output_hw": list(timescale["output_hw"]),
-            "metric_geometry": METRIC_GEOMETRY,
+            "geometry": LOCAL_GEOMETRY,
             "taxonomy_sha256": taxonomy.csv_sha256,
         }
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()

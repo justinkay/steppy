@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch.utils.data import DataLoader, Subset
-from movebench.geometry import METRIC_GEOMETRY
+from movebench.geometry import LOCAL_GEOMETRY
 
 from full_evaluate import (
     RESULTS_ROOT,
@@ -46,7 +46,7 @@ from step_lvm.training import (
 from visualizations.marginal_energy_lower_bounds import TIMESCALES, metric_rows
 
 
-VERSION = 2
+VERSION = 3
 FIELDS = ("study_id", "point_id_start", "self_dispersion_m")
 DEFAULT_ROOT = Path("visualizations/output/full_energy_scores/model_implied_oracle")
 
@@ -86,10 +86,11 @@ def expected_distances(probs, truth_xy_m, pixel_size_m):
     ).reshape(-1)
     pixel_size = pixel_size.expand(batch_size)
     x = (
-        torch.arange(width, dtype=torch.float64, device=device) - width // 2
+        torch.arange(width, dtype=torch.float64, device=device)
+        - (width - 1) / 2.0
     ).view(1, 1, width) * pixel_size.view(-1, 1, 1)
     y = (
-        height // 2
+        (height - 1) / 2.0
         - torch.arange(height, dtype=torch.float64, device=device)
     ).view(1, height, 1) * pixel_size.view(-1, 1, 1)
     return torch.sum(
@@ -133,7 +134,7 @@ def status_valid(path, checkpoint_sha256, output):
     status = json.loads(path.read_text())
     return (
         status.get("version") == VERSION
-        and status.get("metric_geometry") == METRIC_GEOMETRY
+        and status.get("geometry") == LOCAL_GEOMETRY
         and status["checkpoint_sha256"] == checkpoint_sha256
         and status["num_points"] > 0
         and output.exists()
@@ -142,8 +143,8 @@ def status_valid(path, checkpoint_sha256, output):
 
 def score_study(summary_path, study_id, output_root):
     summary = json.loads(summary_path.read_text())
-    if summary.get("metric_geometry") != METRIC_GEOMETRY:
-        raise ValueError(f"summary metric geometry mismatch: {summary_path}")
+    if summary.get("geometry") != LOCAL_GEOMETRY:
+        raise ValueError(f"summary geometry mismatch: {summary_path}")
     rows, studies = common_studies(summary_path)
     if study_id is None:
         study_id = studies[int(os.environ["SLURM_ARRAY_TASK_ID"])]
@@ -299,7 +300,7 @@ def score_study(summary_path, study_id, output_root):
             statuses[split],
             {
                 "version": VERSION,
-                "metric_geometry": METRIC_GEOMETRY,
+                "geometry": LOCAL_GEOMETRY,
                 "checkpoint_sha256": summary["checkpoint_sha256"],
                 "timescale": summary["timescale"],
                 "split": split,
@@ -326,10 +327,10 @@ def bootstrap_interval(values, seed, draws=10_000):
 
 def aggregate(summaries, output_root, output):
     result = {
-        "version": 1,
+        "version": 2,
         "definition": "0.5 * E[d(X, X') | context], X and X' iid from Ours",
         "interpretation": "equals the conditional oracle only if Ours predicts Q=P",
-        "metric_geometry": METRIC_GEOMETRY,
+        "geometry": LOCAL_GEOMETRY,
         "timescales": {},
     }
     for expected_timescale, summary_path in zip(TIMESCALES, summaries):
@@ -337,8 +338,8 @@ def aggregate(summaries, output_root, output):
         timescale = summary["timescale"]
         if timescale != expected_timescale:
             raise ValueError(f"expected {expected_timescale}, got {timescale}")
-        if summary.get("metric_geometry") != METRIC_GEOMETRY:
-            raise ValueError(f"summary metric geometry mismatch: {summary_path}")
+        if summary.get("geometry") != LOCAL_GEOMETRY:
+            raise ValueError(f"summary geometry mismatch: {summary_path}")
         rows, _ = common_studies(summary_path)
         baseline_runs, _ = resolve_baseline_runs(RESULTS_ROOT, (timescale,))
         panels = {}

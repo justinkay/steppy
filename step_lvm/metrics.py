@@ -15,10 +15,11 @@ def grid_energy_scores(probs, truth_xy_m, pixel_size_m):
     pixel_size = pixel_size.expand(batch_size)
 
     x = (
-        torch.arange(width, dtype=torch.float64, device=device) - width // 2
+        torch.arange(width, dtype=torch.float64, device=device)
+        - (width - 1) / 2.0
     ).view(1, 1, width) * pixel_size.view(-1, 1, 1)
     y = (
-        height // 2
+        (height - 1) / 2.0
         - torch.arange(height, dtype=torch.float64, device=device)
     ).view(1, height, 1) * pixel_size.view(-1, 1, 1)
     accuracy = torch.sum(

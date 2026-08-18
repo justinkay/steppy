@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from movebench.geometry import METRIC_GEOMETRY
+from movebench.geometry import LOCAL_GEOMETRY
 
 from full_evaluate import (
     SCORE_FIELDS,
@@ -54,7 +54,7 @@ def write_native_run(run_dir, method, study_id, split, scores, timescale="12h"):
             "method": method,
             "timescale": timescale,
             "study_id": study_id,
-            "metric_geometry": METRIC_GEOMETRY,
+            "geometry": LOCAL_GEOMETRY,
         },
     )
     final_dir = run_dir / "final_metrics" / split
@@ -63,7 +63,7 @@ def write_native_run(run_dir, method, study_id, split, scores, timescale="12h"):
         {
             "split_key": split,
             "n_steps_scored": len(scores),
-            "metric_geometry": METRIC_GEOMETRY,
+            "geometry": LOCAL_GEOMETRY,
         },
     )
     with atomic_csv(final_dir / "energy_by_step.csv.gz", NATIVE_FIELDS) as writer:
@@ -117,7 +117,7 @@ class FullEvaluateTest(unittest.TestCase):
             self.assertIn("energy_by_step_sha256", provenance)
             summary_path = run_dir / "final_metrics/test_temporal/summary.json"
             summary = json.loads(summary_path.read_text())
-            summary["metric_geometry"] = "legacy"
+            summary["geometry"] = "legacy"
             write_json(summary_path, summary)
             with self.assertRaisesRegex(ValueError, "geometry mismatch"):
                 read_metric_scores(
@@ -214,7 +214,7 @@ class FullEvaluateTest(unittest.TestCase):
                 "step": 1,
                 "checkpoint_sha256": "checkpoint",
                 "timescale": "12h",
-                "metric_geometry": METRIC_GEOMETRY,
+                "geometry": LOCAL_GEOMETRY,
                 "mean_loss": 3.0,
                 "studies": studies,
             }
@@ -235,7 +235,7 @@ class FullEvaluateTest(unittest.TestCase):
                         output / split / f"{study_id}.json",
                         {
                             "version": VERSION,
-                            "metric_geometry": METRIC_GEOMETRY,
+                            "geometry": LOCAL_GEOMETRY,
                             "checkpoint_sha256": "checkpoint",
                             "num_points": len(values),
                         },
@@ -264,7 +264,7 @@ class FullEvaluateTest(unittest.TestCase):
             ):
                 result = aggregate_model(run_dir, 1)
 
-            self.assertEqual(result["metric_geometry"], METRIC_GEOMETRY)
+            self.assertEqual(result["geometry"], LOCAL_GEOMETRY)
             self.assertNotIn("baseline_result_sha256", result)
             for split in SPLITS:
                 split_result = result["splits"][split]

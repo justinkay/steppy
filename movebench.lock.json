@@ -1,6 +1,6 @@
 {
-  "git_revision": "0eef1771bf829a7d348c34eb696b3964bca78018",
-  "metric_geometry": "wgs84-ellipsoid-local-aeqd-v1",
+  "git_revision": "95e3d63021fec953475e2411a610ca3109c9a887",
+  "geometry": "aeqd_wgs84_per_observation_v2",
   "repository": "movebench",
   "version": 1
 }

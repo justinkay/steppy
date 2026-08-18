@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
-from movebench.geometry import METRIC_GEOMETRY
+from movebench.geometry import LOCAL_GEOMETRY
 
 from full_evaluate import REPO_DIR, VERSION, prepare_model
 from launch_slurm import (
@@ -59,7 +59,7 @@ def launch_model(run_dir, dry_run):
         summary = json.loads(summary_path.read_text())
         if (
             summary.get("version") == VERSION
-            and summary.get("metric_geometry") == METRIC_GEOMETRY
+            and summary.get("geometry") == LOCAL_GEOMETRY
             and summary["checkpoint_sha256"] == manifest["checkpoint_sha256"]
         ):
             print(f"model result already complete: {summary_path}")

@@ -14,7 +14,7 @@ import numpy as np
 from scipy.spatial.distance import pdist
 from movebench import Study
 from movebench.bench import config as bench_config
-from movebench.geometry import METRIC_GEOMETRY, local_xy_m
+from movebench.geometry import LOCAL_GEOMETRY, local_xy_m_from_lonlat
 from movebench.trajectories import (
     SET_COL,
     fit_interval_step_support,
@@ -129,7 +129,7 @@ def score_study(task):
             results[split] = None
             continue
         selected = steps.loc[common_ids]
-        x_m, y_m = local_xy_m(
+        x_m, y_m = local_xy_m_from_lonlat(
             selected["start_lon"].to_numpy(),
             selected["start_lat"].to_numpy(),
             selected["end_lon"].to_numpy(),
@@ -191,9 +191,9 @@ def main():
                 panels[timescale][split][study_id] = result
 
     output = {
-        "version": 1,
+        "version": 2,
         "definition": "0.5 * E[d(X, X')] for distinct ground-truth steps",
-        "metric_geometry": METRIC_GEOMETRY,
+        "geometry": LOCAL_GEOMETRY,
         "max_pairs_per_study": args.max_pairs,
         "timescales": {},
     }

@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from movebench.geometry import METRIC_GEOMETRY
+from movebench.geometry import LOCAL_GEOMETRY
 
 from step_lvm import defaults
 from validate import fixed_validation_subset, load_validation_manifest
@@ -15,7 +15,7 @@ REPO_DIR = Path(__file__).resolve().parents[1]
 
 
 class ValidationManifestTest(unittest.TestCase):
-    def test_accepts_only_complete_v3_wgs84_cohort(self):
+    def test_accepts_only_complete_v4_wgs84_cohort(self):
         samples = [
             {
                 "study_id": "study",
@@ -31,8 +31,8 @@ class ValidationManifestTest(unittest.TestCase):
             for sample in samples
         ]
         payload = {
-            "version": 3,
-            "metric_geometry": METRIC_GEOMETRY,
+            "version": 4,
+            "geometry": LOCAL_GEOMETRY,
             "num_samples_per_split": 2,
             "timescales": {
                 "1h": {
@@ -52,7 +52,7 @@ class ValidationManifestTest(unittest.TestCase):
             path.write_text(json.dumps(payload))
             manifest, digest = load_validation_manifest(2, path)
 
-        self.assertEqual(defaults.VALIDATION_MANIFEST, "fixed_validation_v3.json")
+        self.assertEqual(defaults.VALIDATION_MANIFEST, "fixed_validation_v4.json")
         self.assertEqual(manifest, payload)
         self.assertEqual(
             digest, hashlib.sha256(json.dumps(payload).encode()).hexdigest()

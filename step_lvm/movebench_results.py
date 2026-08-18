@@ -7,7 +7,7 @@ import json
 import math
 from pathlib import Path
 
-from movebench.geometry import METRIC_GEOMETRY
+from movebench.geometry import LOCAL_GEOMETRY
 
 
 SPLITS = ("test_temporal", "test_individual")
@@ -106,10 +106,10 @@ def read_metric_scores(run_dir, split, *, method, timescale, study_id):
     resolved = json.loads(resolved_path.read_text())
     summary = json.loads(summary_path.read_text())
     for name, payload in (("run", resolved), ("metric summary", summary)):
-        if payload.get("metric_geometry") != METRIC_GEOMETRY:
+        if payload.get("geometry") != LOCAL_GEOMETRY:
             raise ValueError(
                 f"{name} geometry mismatch in {run_dir}: "
-                f"{payload.get('metric_geometry')!r} != {METRIC_GEOMETRY!r}"
+                f"{payload.get('geometry')!r} != {LOCAL_GEOMETRY!r}"
             )
     expected = {
         "method": method,

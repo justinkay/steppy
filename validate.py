@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 import torch
-from movebench.geometry import METRIC_GEOMETRY
+from movebench.geometry import LOCAL_GEOMETRY
 from torch.utils.data import DataLoader, Subset
 
 from step_lvm import defaults
@@ -48,8 +48,8 @@ def load_validation_manifest(num_samples, path=VALIDATION_MANIFEST):
     payload = path.read_bytes()
     manifest = json.loads(payload)
     if (
-        manifest.get("version") != 3
-        or manifest.get("metric_geometry") != METRIC_GEOMETRY
+        manifest.get("version") != 4
+        or manifest.get("geometry") != LOCAL_GEOMETRY
     ):
         raise ValueError("unsupported validation manifest geometry")
     manifest_samples = manifest["num_samples_per_split"]
@@ -252,7 +252,7 @@ def main():
 
     result = {
         "step": step,
-        "metric_geometry": METRIC_GEOMETRY,
+        "geometry": LOCAL_GEOMETRY,
         "losses": losses,
         "mean_loss": sum(losses.values()) / len(losses),
         "num_examples": num_examples,

@@ -9,7 +9,7 @@ from statistics import median
 
 import torch
 import torch.nn.functional as F
-from movebench.geometry import METRIC_GEOMETRY
+from movebench.geometry import LOCAL_GEOMETRY
 from torch.utils.data import BatchSampler, RandomSampler
 
 from step_lvm.decoder import MovementKernelDecoder, build_decoder
@@ -23,7 +23,7 @@ from step_lvm.model import Steppy, build_transformer_encoder
 from step_lvm.sequence import StepSequenceBuilder, StepSequenceLayout
 
 
-CHECKPOINT_VERSION = 9
+CHECKPOINT_VERSION = 10
 
 
 def shuffled_batches(dataset, batch_size, seed, start_step):
@@ -223,10 +223,10 @@ def load_checkpoint(path):
     if checkpoint.get("checkpoint_version") != CHECKPOINT_VERSION:
         raise ValueError(f"unsupported checkpoint format: {path}")
     if (
-        checkpoint.get("metric_geometry") != METRIC_GEOMETRY
-        or checkpoint.get("config", {}).get("metric_geometry") != METRIC_GEOMETRY
+        checkpoint.get("geometry") != LOCAL_GEOMETRY
+        or checkpoint.get("config", {}).get("geometry") != LOCAL_GEOMETRY
     ):
-        raise ValueError(f"checkpoint metric geometry mismatch: {path}")
+        raise ValueError(f"checkpoint geometry mismatch: {path}")
     return path, checkpoint
 
 
@@ -244,14 +244,14 @@ def save_checkpoint(
         path,
         {
             "checkpoint_version": CHECKPOINT_VERSION,
-            "metric_geometry": METRIC_GEOMETRY,
+            "geometry": LOCAL_GEOMETRY,
             "step": int(step),
             "train_dataset_size": int(train_dataset_size),
             "torch_rng_state": torch.get_rng_state(),
             "cuda_rng_states": torch.cuda.get_rng_state_all()
             if torch.cuda.is_available()
             else [],
-            "config": {**config, "metric_geometry": METRIC_GEOMETRY},
+            "config": {**config, "geometry": LOCAL_GEOMETRY},
             "taxonomy": taxonomy.to_dict(),
             "optimizer": optimizer.state_dict(),
             "model": model.state_dict(),

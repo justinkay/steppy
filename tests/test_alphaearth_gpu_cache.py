@@ -10,7 +10,10 @@ import rasterio
 import torch
 from rasterio.transform import from_bounds
 from movebench.datasets.chips import ChipDataset, _StepRow
-from movebench.geometry import local_square_wgs84_bounds, local_xy_m
+from movebench.geometry import (
+    local_bounds_to_wgs84_parts,
+    local_xy_m_from_lonlat,
+)
 from movebench.layers import REGISTRY
 from movebench.layers.io import LayerIO
 
@@ -160,7 +163,7 @@ class AlphaEarthQueryGeometryTest(unittest.TestCase):
         longitude, latitude, bounds = alphaearth_query_geometry(
             centers, scales, (7, 7)
         )
-        x_m, y_m = local_xy_m(
+        x_m, y_m = local_xy_m_from_lonlat(
             centers[:, 0, None, None],
             centers[:, 1, None, None],
             longitude,
@@ -187,7 +190,13 @@ class AlphaEarthQueryGeometryTest(unittest.TestCase):
             self.assertLessEqual(longitude[index].max(), bounds[index, 2])
             self.assertGreaterEqual(latitude[index].min(), bounds[index, 1])
             self.assertLessEqual(latitude[index].max(), bounds[index, 3])
-            parts = local_square_wgs84_bounds(*center, 7 * scale / 2.0)
+            edge_m = 7 * scale / 2.0
+            parts = local_bounds_to_wgs84_parts(
+                center[0],
+                center[1],
+                (-edge_m, -edge_m, edge_m, edge_m),
+                samples_per_edge=257,
+            )
             if center[0] > 0:
                 expected_bounds = (
                     parts[0][0],

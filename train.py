@@ -8,7 +8,7 @@ from pathlib import Path
 
 import torch
 import yaml
-from movebench.geometry import METRIC_GEOMETRY
+from movebench.geometry import LOCAL_GEOMETRY
 from torch.utils.data import DataLoader
 
 from launch_slurm import (
@@ -167,7 +167,7 @@ def config_dict(args, run_dir):
         for key, value in vars(args).items()
     } | {
         "run_dir": str(run_dir),
-        "metric_geometry": METRIC_GEOMETRY,
+        "geometry": LOCAL_GEOMETRY,
     }
 
 

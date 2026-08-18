@@ -13,7 +13,7 @@ from pathlib import Path
 
 import torch
 from movebench.bench import config as bench_config
-from movebench.geometry import METRIC_GEOMETRY
+from movebench.geometry import LOCAL_GEOMETRY
 from torch.utils.data import DataLoader
 
 from step_lvm.alphaearth import AlphaEarthGPUCache
@@ -38,7 +38,7 @@ from step_lvm.training import (
 from step_lvm.wandb_logging import log_full_evaluation_result
 
 
-VERSION = 2
+VERSION = 3
 REPO_DIR = Path(__file__).resolve().parent
 DATA_ROOT = Path("/archive/vision/beery/movebench")
 RESULTS_ROOT = DATA_ROOT / "results/bench"
@@ -47,7 +47,7 @@ MODEL_METHOD = "step_lvm"
 SCORE_FIELDS = ("study_id", "point_id_start", "energy_score_m")
 METRIC = {
     "name": "energy_score",
-    "metric_geometry": METRIC_GEOMETRY,
+    "geometry": LOCAL_GEOMETRY,
     "precision": "float64",
 }
 
@@ -125,13 +125,13 @@ def prepare_model(run_dir, step=None):
         raise ValueError(f"best.pt is not the selected step hardlink: {run_dir}")
     config = dict(checkpoint["config"])
     timescale = bench_config.resolve_timescale(config["timescale"])
-    if timescale["metric_geometry"] != METRIC_GEOMETRY:
+    if timescale["geometry"] != LOCAL_GEOMETRY:
         raise ValueError(f"unsupported timescale geometry: {config['timescale']}")
     validation = json.loads(
         (run_dir / "validation" / f"step_{step}.json").read_text()
     )
-    if validation.get("metric_geometry") != METRIC_GEOMETRY:
-        raise ValueError(f"validation metric geometry mismatch: {run_dir}")
+    if validation.get("geometry") != LOCAL_GEOMETRY:
+        raise ValueError(f"validation geometry mismatch: {run_dir}")
     output_dir = run_dir / "full_evaluation" / f"step_{step}"
     manifest_path = output_dir / "manifest.json"
     if manifest_path.exists():
@@ -144,7 +144,7 @@ def prepare_model(run_dir, step=None):
         "checkpoint_sha256": sha256(checkpoint_path),
         "checkpoint_size": checkpoint_path.stat().st_size,
         "timescale": config["timescale"],
-        "metric_geometry": METRIC_GEOMETRY,
+        "geometry": LOCAL_GEOMETRY,
         "mean_loss": float(validation["mean_loss"]),
         "validation_manifest_sha256": validation["validation_manifest_sha256"],
         "splits": list(config["validation_splits"]),
@@ -167,7 +167,7 @@ def load_model_manifest(run_dir, step):
     manifest = json.loads(path.read_text())
     if (
         manifest.get("version") != VERSION
-        or manifest.get("metric_geometry") != METRIC_GEOMETRY
+        or manifest.get("geometry") != LOCAL_GEOMETRY
     ):
         raise ValueError(f"model manifest geometry mismatch: {path}")
     return manifest
@@ -179,7 +179,7 @@ def model_status_valid(path, manifest, output):
     status = json.loads(path.read_text())
     return (
         status.get("version") == VERSION
-        and status.get("metric_geometry") == METRIC_GEOMETRY
+        and status.get("geometry") == LOCAL_GEOMETRY
         and status["checkpoint_sha256"] == manifest["checkpoint_sha256"]
         and (status["num_points"] == 0 or output.exists())
     )
@@ -234,7 +234,7 @@ def score_model_study(run_dir, step=None, study_id=None):
                 statuses[split],
                 {
                     "version": VERSION,
-                    "metric_geometry": METRIC_GEOMETRY,
+                    "geometry": LOCAL_GEOMETRY,
                     "checkpoint_sha256": manifest["checkpoint_sha256"],
                     "split": split,
                     "study_id": study_id,
@@ -316,7 +316,7 @@ def score_model_study(run_dir, step=None, study_id=None):
             statuses[split],
             {
                 "version": VERSION,
-                "metric_geometry": METRIC_GEOMETRY,
+                "geometry": LOCAL_GEOMETRY,
                 "checkpoint_sha256": manifest["checkpoint_sha256"],
                 "split": split,
                 "study_id": study_id,
@@ -347,7 +347,7 @@ def aggregate_model(run_dir, step):
         "checkpoint_sha256": manifest["checkpoint_sha256"],
         "timescale": manifest["timescale"],
         "metric": METRIC,
-        "metric_geometry": METRIC_GEOMETRY,
+        "geometry": LOCAL_GEOMETRY,
         "mean_loss": manifest["mean_loss"],
         "baseline_sources": baseline_sources,
         "splits": {},
@@ -367,7 +367,7 @@ def aggregate_model(run_dir, step):
             status = json.loads(status_path.read_text())
             if (
                 status.get("version") != VERSION
-                or status.get("metric_geometry") != METRIC_GEOMETRY
+                or status.get("geometry") != LOCAL_GEOMETRY
                 or status["checkpoint_sha256"] != manifest["checkpoint_sha256"]
             ):
                 raise ValueError(f"stale model status: {status_path}")

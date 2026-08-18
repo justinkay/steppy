@@ -13,7 +13,7 @@ from scipy.spatial import cKDTree
 from sklearn.decomposition import PCA
 from movebench import Study
 from movebench.bench import config as bench_config
-from movebench.geometry import METRIC_GEOMETRY, local_xy_m
+from movebench.geometry import LOCAL_GEOMETRY, local_xy_m_from_lonlat
 from movebench.trajectories import (
     INDIVIDUAL_COL,
     POINT_ID_COL,
@@ -333,7 +333,7 @@ def score_split(
     )
     features = compress_context(signatures)
 
-    x_m, y_m = local_xy_m(
+    x_m, y_m = local_xy_m_from_lonlat(
         selected["start_lon"].to_numpy(),
         selected["start_lat"].to_numpy(),
         selected["end_lon"].to_numpy(),
@@ -492,7 +492,7 @@ def main():
             print(f"{completed}/{len(tasks)} {timescale} {study_id}", flush=True)
 
     output = {
-        "version": 1,
+        "version": 2,
         "definition": "0.5 * distance to a nearest full-history-matched outcome",
         "interpretation": (
             "nonparametric reference, not a mathematical lower bound; remaining "
@@ -514,7 +514,7 @@ def main():
         ),
         "neighbors": neighbors,
         "separation_multipliers": multipliers,
-        "metric_geometry": METRIC_GEOMETRY,
+        "geometry": LOCAL_GEOMETRY,
         "timescales": {},
     }
     for timescale in TIMESCALES:

@@ -11,7 +11,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 from movebench import Study
 from movebench.bench import config as bench_config
-from movebench.geometry import METRIC_GEOMETRY, local_xy_m
+from movebench.geometry import LOCAL_GEOMETRY, local_xy_m_from_lonlat
 from movebench.trajectories import (
     INDIVIDUAL_COL,
     POINT_ID_COL,
@@ -204,7 +204,7 @@ def score_split(
         metadata["incoming_interval_feature"][row_indices].numpy().astype(np.float64)
     )
 
-    x_m, y_m = local_xy_m(
+    x_m, y_m = local_xy_m_from_lonlat(
         selected["start_lon"].to_numpy(),
         selected["start_lat"].to_numpy(),
         selected["end_lon"].to_numpy(),
@@ -349,7 +349,7 @@ def main():
                 studies[timescale][split][study_id] = result
 
     output = {
-        "version": 1,
+        "version": 2,
         "definition": "0.5 * matched ground-truth step distance",
         "conditioning": {
             "exact": ["study", "taxon", "incoming_valid"],
@@ -359,7 +359,7 @@ def main():
             "donor_exclusion": "different individual/burst or beyond full context span",
         },
         "neighbors": neighbors,
-        "metric_geometry": METRIC_GEOMETRY,
+        "geometry": LOCAL_GEOMETRY,
         "timescales": {},
     }
     for timescale in TIMESCALES:

@@ -9,7 +9,7 @@ from pathlib import Path
 import torch
 from movebench import Study
 from movebench.bench import config as bench_config
-from movebench.geometry import METRIC_GEOMETRY
+from movebench.geometry import LOCAL_GEOMETRY
 from movebench.study import resolve_study_selection
 
 from step_lvm.movebench_results import (
@@ -135,12 +135,12 @@ def main():
     )
     studies = list(resolve_study_selection("all"))
     manifest = {
-        "version": 3,
-        "cohort_version": "3",
+        "version": 4,
+        "cohort_version": "4",
         "seed": args.seed,
         "num_samples_per_split": args.num_samples,
         "splits": list(SPLITS),
-        "metric_geometry": METRIC_GEOMETRY,
+        "geometry": LOCAL_GEOMETRY,
         "baselines": sources,
         "selection": (
             "torch.randperm(seed) over lexicographically sorted identities "

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import torch
 import torch.nn as nn
-from movebench.geometry import METRIC_GEOMETRY
+from movebench.geometry import LOCAL_GEOMETRY
 
 from step_lvm.decoder import (
     CategoricalMovementDecoder,
@@ -652,9 +652,9 @@ class EncoderIntegrationTest(unittest.TestCase):
 
         self.assertEqual(resumed, uninterrupted[5:])
 
-    def test_version9_checkpoint_round_trips_both_encodings(self):
+    def test_version10_checkpoint_round_trips_both_encodings(self):
         taxonomy = FakeTaxonomy()
-        self.assertEqual(CHECKPOINT_VERSION, 9)
+        self.assertEqual(CHECKPOINT_VERSION, 10)
 
         with tempfile.TemporaryDirectory() as directory:
             for encoding, decoder in (
@@ -745,7 +745,7 @@ class EncoderIntegrationTest(unittest.TestCase):
                         set(checkpoint),
                         {
                             "checkpoint_version",
-                            "metric_geometry",
+                            "geometry",
                             "step",
                             "train_dataset_size",
                             "torch_rng_state",
@@ -756,13 +756,13 @@ class EncoderIntegrationTest(unittest.TestCase):
                             "model",
                         },
                     )
-                    self.assertEqual(checkpoint["checkpoint_version"], 9)
+                    self.assertEqual(checkpoint["checkpoint_version"], 10)
                     self.assertEqual(checkpoint["step"], 1)
                     self.assertEqual(checkpoint["train_dataset_size"], 1)
-                    self.assertEqual(checkpoint["metric_geometry"], METRIC_GEOMETRY)
+                    self.assertEqual(checkpoint["geometry"], LOCAL_GEOMETRY)
                     self.assertEqual(
                         checkpoint["config"],
-                        {**config, "metric_geometry": METRIC_GEOMETRY},
+                        {**config, "geometry": LOCAL_GEOMETRY},
                     )
                     self.assertEqual(checkpoint["taxonomy"], taxonomy.to_dict())
                     self.assertNotIn("encoder", checkpoint)
@@ -831,27 +831,27 @@ class EncoderIntegrationTest(unittest.TestCase):
                                     value,
                                 )
 
-            version8_path = f"{directory}/version8.pt"
+            version9_path = f"{directory}/version9.pt"
             torch.save(
-                {"checkpoint_version": 8},
-                version8_path,
+                {"checkpoint_version": 9},
+                version9_path,
             )
             with self.assertRaisesRegex(
                 ValueError,
                 "unsupported checkpoint format",
             ):
-                load_checkpoint(version8_path)
+                load_checkpoint(version9_path)
 
             wrong_geometry_path = f"{directory}/wrong_geometry.pt"
             torch.save(
                 {
                     "checkpoint_version": CHECKPOINT_VERSION,
-                    "metric_geometry": "legacy",
-                    "config": {"metric_geometry": "legacy"},
+                    "geometry": "legacy",
+                    "config": {"geometry": "legacy"},
                 },
                 wrong_geometry_path,
             )
-            with self.assertRaisesRegex(ValueError, "metric geometry mismatch"):
+            with self.assertRaisesRegex(ValueError, "geometry mismatch"):
                 load_checkpoint(wrong_geometry_path)
 
 
