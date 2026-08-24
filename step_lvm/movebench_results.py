@@ -7,46 +7,48 @@ import json
 import math
 from pathlib import Path
 
+import movebench.paths as movebench_paths
 from movebench.geometry import LOCAL_GEOMETRY
 
 
 SPLITS = ("test_temporal", "test_individual")
+RESULTS_ROOT = movebench_paths.repo_root() / "results" / "bench"
+MAIN_RESULTS_MANIFEST = "main_results__96b65be433e81a6f.json"
 BASELINE_SPECS = {
     "baseline_nomove": {
         "method": "baseline_nomove",
-        "covariate_set": "all",
-        "manifest": "main_results__711cbc564738bb88.json",
+        "covariate_set": "alphaearth_only",
+        "manifest": MAIN_RESULTS_MANIFEST,
     },
     "baseline_constvel": {
         "method": "baseline_constvel",
-        "covariate_set": "all",
-        "manifest": "main_results__711cbc564738bb88.json",
+        "covariate_set": "alphaearth_only",
+        "manifest": MAIN_RESULTS_MANIFEST,
     },
     "baseline_randomwalk": {
         "method": "baseline_randomwalk",
-        "covariate_set": "all",
-        "manifest": "main_results__711cbc564738bb88.json",
+        "covariate_set": "alphaearth_only",
+        "manifest": MAIN_RESULTS_MANIFEST,
     },
     "issf_linear_alphaearth_only": {
         "method": "issf_linear",
         "covariate_set": "alphaearth_only",
-        "manifest": "main_results_v2__cea542879bbfd2f3.json",
+        "manifest": MAIN_RESULTS_MANIFEST,
+    },
+    "issf_mlp_alphaearth_only": {
+        "method": "issf_mlp",
+        "covariate_set": "alphaearth_only",
+        "manifest": MAIN_RESULTS_MANIFEST,
     },
     "deepssf_alphaearth_only": {
         "method": "deepssf",
         "covariate_set": "alphaearth_only",
-        "manifest": "main_results_v2__cea542879bbfd2f3.json",
+        "manifest": MAIN_RESULTS_MANIFEST,
     },
     "moveformer_alphaearth_only": {
         "method": "moveformer",
         "covariate_set": "alphaearth_only",
-        "manifest": "main_results_v2__25c90d076890aa92.json",
-    },
-    "moveformer_full_alphaearth_only": {
-        "method": "moveformer-full",
-        "covariate_set": "alphaearth_only",
-        "manifest": "main_results_v2__e0468319d3a57a9c.json",
-        "shared_predictions": True,
+        "manifest": MAIN_RESULTS_MANIFEST,
     },
 }
 BASELINES = tuple(BASELINE_SPECS)

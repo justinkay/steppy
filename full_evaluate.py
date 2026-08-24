@@ -21,6 +21,7 @@ from step_lvm.data import collate_step_sequences, load_dataset
 from step_lvm.metrics import grid_energy_scores
 from step_lvm.movebench_results import (
     BASELINES,
+    RESULTS_ROOT,
     SPLITS,
     read_baseline_study_scores,
     resolve_baseline_runs,
@@ -41,7 +42,6 @@ from step_lvm.wandb_logging import log_full_evaluation_result
 VERSION = 3
 REPO_DIR = Path(__file__).resolve().parent
 DATA_ROOT = Path("/archive/vision/beery/movebench")
-RESULTS_ROOT = DATA_ROOT / "results/bench"
 os.environ.setdefault("MOVEBENCH_DATA_ROOT", str(DATA_ROOT))
 MODEL_METHOD = "step_lvm"
 SCORE_FIELDS = ("study_id", "point_id_start", "energy_score_m")

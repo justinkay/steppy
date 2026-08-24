@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 
+import movebench.paths as movebench_paths
 import torch
 from movebench import Study
 from movebench.bench import config as bench_config
@@ -14,6 +15,7 @@ from movebench.study import resolve_study_selection
 
 from step_lvm.movebench_results import (
     BASELINES,
+    RESULTS_ROOT,
     SPLITS,
     read_baseline_study_scores,
     resolve_baseline_runs,
@@ -44,7 +46,7 @@ def parse_args():
     parser.add_argument(
         "--results-root",
         type=Path,
-        default=Path("/archive/vision/beery/movebench/results/bench"),
+        default=RESULTS_ROOT,
     )
     return parser.parse_args()
 
@@ -71,7 +73,7 @@ def study_rows(study_id, timescale, split, run_dirs):
     chips = study.chip_dataset(
         split=split,
         selected_splits=["train", split],
-        layers_config=str(config["layers_config"]),
+        layers_config=str(movebench_paths.repo_root() / config["layers_config"]),
         output_hw=tuple(config["output_hw"]),
         normalize=False,
         mode="steps",

@@ -25,6 +25,7 @@ from movebench.trajectories import (
 from full_evaluate import read_scores
 from step_lvm.movebench_results import (
     BASELINES,
+    RESULTS_ROOT,
     SPLITS,
     read_baseline_study_scores,
     resolve_baseline_runs,
@@ -163,7 +164,7 @@ def main():
             raise ValueError(f"expected {timescale}, got {summary['timescale']}")
         output_dir = summary_path.parent
         baseline_runs, _ = resolve_baseline_runs(
-            args.data_root / "results/bench", (timescale,)
+            RESULTS_ROOT, (timescale,)
         )
         rows = metric_rows(output_dir / "study_metrics.csv.gz")
         panels[timescale] = {split: {} for split in SPLITS}

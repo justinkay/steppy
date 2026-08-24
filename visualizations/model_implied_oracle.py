@@ -15,7 +15,6 @@ from torch.utils.data import DataLoader, Subset
 from movebench.geometry import LOCAL_GEOMETRY
 
 from full_evaluate import (
-    RESULTS_ROOT,
     atomic_csv,
     empty_dataset_error,
     identity_sha256,
@@ -31,6 +30,7 @@ from step_lvm.alphaearth import AlphaEarthGPUCache
 from step_lvm.data import collate_step_sequences, load_dataset
 from step_lvm.metrics import grid_energy_scores
 from step_lvm.movebench_results import (
+    RESULTS_ROOT,
     SPLITS,
     read_baseline_study_scores,
     resolve_baseline_runs,

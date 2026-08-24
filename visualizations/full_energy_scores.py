@@ -14,10 +14,10 @@ METHODS = (
     ("baseline_nomove", "No-move"),
     ("baseline_constvel", "Constant velocity"),
     ("baseline_randomwalk", "CRW"),
-    ("issf_linear_alphaearth_only", "iSSF"),
+    ("issf_linear_alphaearth_only", "iSSF-Linear"),
+    ("issf_mlp_alphaearth_only", "iSSF-MLP"),
     ("deepssf_alphaearth_only", "DeepSSF"),
     ("moveformer_alphaearth_only", "MoveFormer"),
-    ("moveformer_full_alphaearth_only", "MoveFormer-Full"),
     ("step_lvm", "Ours"),
 )
 

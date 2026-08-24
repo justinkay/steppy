@@ -2,8 +2,9 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+import movebench.paths as movebench_paths
 from movebench.geometry import LOCAL_GEOMETRY
 
 from full_evaluate import (
@@ -14,10 +15,16 @@ from full_evaluate import (
     identity_sha256,
     read_scores,
 )
-from scripts.build_validation_manifest import select_rows, selection_sha256
+from scripts.build_validation_manifest import (
+    select_rows,
+    selection_sha256,
+    study_rows,
+)
 from step_lvm.movebench_results import (
     BASELINES,
     BASELINE_SPECS,
+    MAIN_RESULTS_MANIFEST,
+    RESULTS_ROOT,
     SPLITS,
     read_baseline_study_scores,
     read_metric_scores,
@@ -80,6 +87,58 @@ def write_native_run(run_dir, method, study_id, split, scores, timescale="12h"):
 
 
 class FullEvaluateTest(unittest.TestCase):
+    def test_current_baseline_sources(self):
+        self.assertEqual(
+            {key: spec["method"] for key, spec in BASELINE_SPECS.items()},
+            {
+                "baseline_nomove": "baseline_nomove",
+                "baseline_constvel": "baseline_constvel",
+                "baseline_randomwalk": "baseline_randomwalk",
+                "issf_linear_alphaearth_only": "issf_linear",
+                "issf_mlp_alphaearth_only": "issf_mlp",
+                "deepssf_alphaearth_only": "deepssf",
+                "moveformer_alphaearth_only": "moveformer",
+            },
+        )
+        self.assertEqual(
+            {spec["covariate_set"] for spec in BASELINE_SPECS.values()},
+            {"alphaearth_only"},
+        )
+        self.assertEqual(
+            {spec["manifest"] for spec in BASELINE_SPECS.values()},
+            {MAIN_RESULTS_MANIFEST},
+        )
+        self.assertEqual(
+            RESULTS_ROOT,
+            movebench_paths.repo_root() / "results" / "bench",
+        )
+
+    def test_builder_resolves_relative_layer_config_from_movebench_root(self):
+        study = MagicMock()
+        study.chip_dataset.side_effect = RuntimeError("stop after dataset call")
+        method_scores = {baseline: {1: 1.0} for baseline in BASELINES}
+        with (
+            patch(
+                "scripts.build_validation_manifest.read_baseline_study_scores",
+                return_value=(method_scores, {1}, {}),
+            ),
+            patch("scripts.build_validation_manifest.Study", return_value=study),
+            patch(
+                "scripts.build_validation_manifest.bench_config.resolve_timescale",
+                return_value={
+                    "layers_config": "configs/layers/test.yaml",
+                    "output_hw": [1, 1],
+                },
+            ),
+            self.assertRaisesRegex(RuntimeError, "stop after dataset call"),
+        ):
+            study_rows("study", "12h", "test_temporal", {})
+
+        self.assertEqual(
+            Path(study.chip_dataset.call_args.kwargs["layers_config"]),
+            movebench_paths.repo_root() / "configs/layers/test.yaml",
+        )
+
     def test_model_score_shard_is_deterministic_and_round_trips(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "scores.csv.gz"
