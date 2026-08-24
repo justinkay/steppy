@@ -158,6 +158,7 @@ def parse_args():
         parser.set_defaults(
             **{key.lower(): value for key, value in model_defaults.items()}
         )
+    parser.set_defaults(**defaults.TIMESCALE_DEFAULTS.get(config_args.timescale, {}))
     return parser.parse_args()
 
 

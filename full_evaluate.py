@@ -349,6 +349,7 @@ def aggregate_model(run_dir, step):
         "metric": METRIC,
         "geometry": LOCAL_GEOMETRY,
         "mean_loss": manifest["mean_loss"],
+        "validation_manifest_sha256": manifest["validation_manifest_sha256"],
         "baseline_sources": baseline_sources,
         "splits": {},
     }

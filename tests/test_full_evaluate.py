@@ -272,6 +272,7 @@ class FullEvaluateTest(unittest.TestCase):
                 "run_dir": str(run_dir),
                 "step": 1,
                 "checkpoint_sha256": "checkpoint",
+                "validation_manifest_sha256": "validation",
                 "timescale": "12h",
                 "geometry": LOCAL_GEOMETRY,
                 "mean_loss": 3.0,

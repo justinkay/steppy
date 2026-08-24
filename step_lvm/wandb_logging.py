@@ -1,4 +1,5 @@
 import fcntl
+import hashlib
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -279,17 +280,32 @@ def log_validation_result(config, result, lock_path, previews):
     if not project:
         return
     try:
+        manifest_sha256 = result.get("validation_manifest_sha256")
+        manifest_id = manifest_sha256[:8] if manifest_sha256 else None
+        manifest_suffix = f"-{manifest_id}" if manifest_id else ""
+        tags = ["validation"]
+        if config.get("validation_manifest"):
+            tags.append(Path(config["validation_manifest"]).stem)
+        if manifest_id:
+            tags.append(f"manifest-{manifest_id}")
         lock_path = Path(lock_path)
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         with lock_path.open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             with wandb.init(
                 entity=config.get("wandb_entity"),
-                project=project,
-                id=config["validation_wandb_id"],
+                project=f"{project}-validation",
+                id=f"{config['validation_wandb_id']}{manifest_suffix}",
                 resume="allow",
-                name=f"{Path(config['run_dir']).name}-validation",
+                name=f"{Path(config['run_dir']).name}-validation{manifest_suffix}",
                 job_type="validation",
+                tags=tags,
+                config={
+                    "model": Path(config["run_dir"]).name,
+                    "timescale": config.get("timescale"),
+                    "validation_manifest": config.get("validation_manifest"),
+                    "validation_manifest_sha256": manifest_sha256,
+                },
             ) as run:
                 prefix = (
                     f"validation/{config['timescale']}"
@@ -312,11 +328,6 @@ def log_validation_result(config, result, lock_path, previews):
                     )
                     for split, score in result["energy_scores_m"].items():
                         metrics[f"{prefix}/{split}_energy_score_m"] = score
-                    for split, scores in result["baseline_energy_scores_m"].items():
-                        for baseline, score in scores.items():
-                            metrics[
-                                f"{prefix}/{split}_{baseline}_energy_score_m"
-                            ] = score
                 for split, examples in previews.items():
                     if examples:
                         metrics[f"{prefix}/{split}_predictions"] = _validation_image(
@@ -332,41 +343,50 @@ def log_full_evaluation_result(config, result, lock_path):
     if not project:
         return
     try:
+        manifest_sha256 = result["validation_manifest_sha256"]
+        run_id = hashlib.sha256(
+            (
+                f"{config['validation_wandb_id']}:"
+                f"{result['checkpoint_sha256']}:{result['version']}:"
+                f"{result['geometry']}:{manifest_sha256}"
+            ).encode()
+        ).hexdigest()[:16]
         lock_path = Path(lock_path)
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         with lock_path.open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             with wandb.init(
                 entity=config.get("wandb_entity"),
-                project=project,
-                id=config["validation_wandb_id"],
+                project=f"{project}-results",
+                id=run_id,
                 resume="allow",
-                name=f"{Path(config['run_dir']).name}-validation",
-                job_type="full-evaluation",
+                name=Path(config["run_dir"]).name,
+                job_type="final-evaluation",
+                tags=(
+                    "final",
+                    f"timescale-{result['timescale']}",
+                    Path(config["validation_manifest"]).stem,
+                    f"manifest-{manifest_sha256[:8]}",
+                ),
+                config={
+                    "model": Path(config["run_dir"]).name,
+                    "timescale": result["timescale"],
+                    "checkpoint_step": result["step"],
+                    "checkpoint_sha256": result["checkpoint_sha256"],
+                    "validation_mean_loss": result["mean_loss"],
+                    "validation_manifest": config.get("validation_manifest"),
+                    "validation_manifest_sha256": manifest_sha256,
+                    "full_evaluation_version": result["version"],
+                    "geometry": result["geometry"],
+                },
             ) as run:
-                run.define_metric("checkpoint_step")
-                run.define_metric(
-                    "full_evaluation/*", step_metric="checkpoint_step"
-                )
-                metrics = {"checkpoint_step": result["step"]}
+                metrics = {}
                 for split, split_result in result["splits"].items():
-                    prefix = f"full_evaluation/{result['timescale']}/{split}"
-                    full = split_result["full"]
-                    common = split_result["common"]
-                    metrics.update(
-                        {
-                            f"{prefix}/full/raw_study_macro_energy_m": full[
-                                "raw_study_macro_energy_m"
-                            ],
-                            f"{prefix}/full/num_points": full["num_points"],
-                            f"{prefix}/common/num_points": common["num_points"],
-                            f"{prefix}/common/num_studies": common["num_studies"],
-                        }
-                    )
-                    for method, method_result in common["methods"].items():
-                        metrics[
-                            f"{prefix}/common/{method}/normalized_study_macro_energy"
-                        ] = method_result["normalized_study_macro_energy"]
-                run.log(metrics)
+                    metrics[f"final/{split}/normalized_energy"] = split_result[
+                        "common"
+                    ]["methods"]["step_lvm"][
+                        "normalized_study_macro_energy"
+                    ]
+                run.summary.update(metrics)
     except Exception as exc:
         print(f"W&B full-evaluation logging failed: {exc}")
