@@ -3,6 +3,7 @@ import os
 import tempfile
 import uuid
 from contextlib import contextmanager
+from copy import copy
 from itertools import count, islice
 from pathlib import Path
 from statistics import median
@@ -23,7 +24,22 @@ from step_lvm.model import Steppy, build_transformer_encoder
 from step_lvm.sequence import StepSequenceBuilder, StepSequenceLayout
 
 
-CHECKPOINT_VERSION = 10
+CHECKPOINT_VERSION = 11
+SUPPORTED_CHECKPOINT_VERSIONS = (10, CHECKPOINT_VERSION)
+
+
+def configured_timescales(args):
+    return tuple(getattr(args, "timescales", None) or (args.timescale,))
+
+
+def timescale_args(args, timescale):
+    current = copy(args)
+    current.timescale = timescale
+    sequence_lens = getattr(args, "sequence_lens", None)
+    if sequence_lens:
+        current.sequence_len = int(sequence_lens[timescale])
+    return current
+
 
 
 def shuffled_batches(dataset, batch_size, seed, start_step):
@@ -70,7 +86,11 @@ def build_model(dataset, taxonomy, args, device):
         hidden_dim = VITC_HIDDEN_DIM
         grid_h, grid_w = 0, 0
 
-    layout = StepSequenceLayout((grid_h, grid_w))
+    horizon_conditioning = bool(getattr(args, "timescales", None))
+    layout = StepSequenceLayout(
+        (grid_h, grid_w),
+        prefix_len=3 if horizon_conditioning else 2,
+    )
     sequence_builder = StepSequenceBuilder(
         d_model=hidden_dim,
         layout=layout,
@@ -78,6 +98,7 @@ def build_model(dataset, taxonomy, args, device):
         max_timesteps=args.sequence_len,
         num_taxonomy_nodes=taxonomy.num_nodes,
         next_location_encoding=args.next_location_encoding,
+        horizon_conditioning=horizon_conditioning,
     )
 
     # if using linear decoder, share weights with categorical encoder
@@ -220,7 +241,7 @@ def load_checkpoint(path):
         weights_only=True,
         mmap=True,
     )
-    if checkpoint.get("checkpoint_version") != CHECKPOINT_VERSION:
+    if checkpoint.get("checkpoint_version") not in SUPPORTED_CHECKPOINT_VERSIONS:
         raise ValueError(f"unsupported checkpoint format: {path}")
     if (
         checkpoint.get("geometry") != LOCAL_GEOMETRY
@@ -246,7 +267,11 @@ def save_checkpoint(
             "checkpoint_version": CHECKPOINT_VERSION,
             "geometry": LOCAL_GEOMETRY,
             "step": int(step),
-            "train_dataset_size": int(train_dataset_size),
+            "train_dataset_size": (
+                {key: int(value) for key, value in train_dataset_size.items()}
+                if isinstance(train_dataset_size, dict)
+                else int(train_dataset_size)
+            ),
             "torch_rng_state": torch.get_rng_state(),
             "cuda_rng_states": torch.cuda.get_rng_state_all()
             if torch.cuda.is_available()

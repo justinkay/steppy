@@ -16,6 +16,7 @@ from movebench.bench import config as bench_config
 from movebench.geometry import LOCAL_GEOMETRY
 from torch.utils.data import DataLoader
 
+from step_lvm import defaults
 from step_lvm.alphaearth import AlphaEarthGPUCache
 from step_lvm.data import collate_step_sequences, load_dataset
 from step_lvm.metrics import grid_energy_scores
@@ -34,6 +35,7 @@ from step_lvm.training import (
     forward_batch,
     load_checkpoint,
     restore_checkpoint,
+    timescale_args,
     write_json,
 )
 from step_lvm.wandb_logging import log_full_evaluation_result
@@ -61,11 +63,13 @@ def parse_args():
     model = commands.add_parser("model-study")
     model.add_argument("--run-dir", type=Path, required=True)
     model.add_argument("--step", type=int)
+    model.add_argument("--timescale", choices=defaults.TIMESCALES)
     model.add_argument("--study-id")
 
     model_aggregate = commands.add_parser("model-aggregate")
     model_aggregate.add_argument("--run-dir", type=Path, required=True)
     model_aggregate.add_argument("--step", type=int, required=True)
+    model_aggregate.add_argument("--timescale", choices=defaults.TIMESCALES)
     return parser.parse_args()
 
 
@@ -113,7 +117,32 @@ def selected_study(study_id, studies):
     return studies[index]
 
 
-def prepare_model(run_dir, step=None):
+def resolve_model_timescale(config, timescale):
+    configured = tuple(config.get("timescales") or (config["timescale"],))
+    if timescale is None:
+        if len(configured) != 1:
+            raise ValueError("--timescale is required for unified model evaluation")
+        return configured[0]
+    if timescale not in configured:
+        raise ValueError(f"timescale is not configured for this model: {timescale}")
+    return timescale
+
+
+def evaluation_output_dir(run_dir, step, config, timescale):
+    output_dir = Path(run_dir).resolve() / "full_evaluation"
+    if config.get("timescales"):
+        output_dir /= timescale
+    return output_dir / f"step_{step}"
+
+
+def model_output_dir(manifest):
+    output_dir = Path(manifest["run_dir"]) / "full_evaluation"
+    if manifest.get("unified"):
+        output_dir /= manifest["timescale"]
+    return output_dir / f"step_{manifest['step']}"
+
+
+def prepare_model(run_dir, step=None, timescale=None):
     run_dir = Path(run_dir).resolve()
     requested = run_dir / "checkpoints" / (f"step_{step}.pt" if step else "best.pt")
     _, checkpoint = load_checkpoint(requested)
@@ -124,18 +153,24 @@ def prepare_model(run_dir, step=None):
     if requested.name == "best.pt" and not requested.samefile(checkpoint_path):
         raise ValueError(f"best.pt is not the selected step hardlink: {run_dir}")
     config = dict(checkpoint["config"])
-    timescale = bench_config.resolve_timescale(config["timescale"])
-    if timescale["geometry"] != LOCAL_GEOMETRY:
-        raise ValueError(f"unsupported timescale geometry: {config['timescale']}")
+    timescale = resolve_model_timescale(config, timescale)
+    resolved_timescale = bench_config.resolve_timescale(timescale)
+    if resolved_timescale["geometry"] != LOCAL_GEOMETRY:
+        raise ValueError(f"unsupported timescale geometry: {timescale}")
     validation = json.loads(
         (run_dir / "validation" / f"step_{step}.json").read_text()
     )
     if validation.get("geometry") != LOCAL_GEOMETRY:
         raise ValueError(f"validation geometry mismatch: {run_dir}")
-    output_dir = run_dir / "full_evaluation" / f"step_{step}"
+    validation_section = (
+        validation["timescales"][timescale]
+        if config.get("timescales")
+        else validation
+    )
+    output_dir = evaluation_output_dir(run_dir, step, config, timescale)
     manifest_path = output_dir / "manifest.json"
     if manifest_path.exists():
-        return load_model_manifest(run_dir, step)
+        return load_model_manifest(run_dir, step, timescale)
     manifest = {
         "version": VERSION,
         "run_dir": str(run_dir),
@@ -143,9 +178,10 @@ def prepare_model(run_dir, step=None):
         "checkpoint": str(checkpoint_path),
         "checkpoint_sha256": sha256(checkpoint_path),
         "checkpoint_size": checkpoint_path.stat().st_size,
-        "timescale": config["timescale"],
+        "timescale": timescale,
+        "unified": bool(config.get("timescales")),
         "geometry": LOCAL_GEOMETRY,
-        "mean_loss": float(validation["mean_loss"]),
+        "mean_loss": float(validation_section["mean_loss"]),
         "validation_manifest_sha256": validation["validation_manifest_sha256"],
         "splits": list(config["validation_splits"]),
         "studies": list(config["studies"]),
@@ -155,19 +191,18 @@ def prepare_model(run_dir, step=None):
     return manifest
 
 
-def load_model_manifest(run_dir, step):
-    path = (
-        Path(run_dir).resolve()
-        / "full_evaluation"
-        / f"step_{step}"
-        / "manifest.json"
-    )
+def load_model_manifest(run_dir, step, timescale=None):
+    run_dir = Path(run_dir).resolve()
+    config = json.loads((run_dir / "config.json").read_text())
+    timescale = resolve_model_timescale(config, timescale)
+    path = evaluation_output_dir(run_dir, step, config, timescale) / "manifest.json"
     if not path.exists():
-        return prepare_model(run_dir, step)
+        return prepare_model(run_dir, step, timescale)
     manifest = json.loads(path.read_text())
     if (
         manifest.get("version") != VERSION
         or manifest.get("geometry") != LOCAL_GEOMETRY
+        or manifest.get("timescale") != timescale
     ):
         raise ValueError(f"model manifest geometry mismatch: {path}")
     return manifest
@@ -189,18 +224,14 @@ def empty_dataset_error(exc, split):
     return str(exc).startswith(f"No '{split}' sequence windows found")
 
 
-def score_model_study(run_dir, step=None, study_id=None):
+def score_model_study(run_dir, step=None, study_id=None, timescale=None):
     manifest = (
-        prepare_model(run_dir, step)
+        prepare_model(run_dir, step, timescale)
         if step is None
-        else load_model_manifest(run_dir, step)
+        else load_model_manifest(run_dir, step, timescale)
     )
     study_id = selected_study(study_id, manifest["studies"])
-    output_dir = (
-        Path(manifest["run_dir"])
-        / "full_evaluation"
-        / f"step_{manifest['step']}"
-    )
+    output_dir = model_output_dir(manifest)
     outputs = {split: output_dir / split / f"{study_id}.csv.gz" for split in SPLITS}
     statuses = {split: output_dir / split / f"{study_id}.json" for split in SPLITS}
     if all(
@@ -216,7 +247,8 @@ def score_model_study(run_dir, step=None, study_id=None):
     config = dict(checkpoint["config"])
     config["run_dir"] = manifest["run_dir"]
     config["studies"] = [study_id]
-    args = argparse.Namespace(**config)
+    model_args = argparse.Namespace(**config)
+    args = timescale_args(model_args, manifest["timescale"])
     taxonomy = TaxonomyVocabulary.from_dict(checkpoint["taxonomy"])
     device = torch.device("cuda")
     model = None
@@ -255,7 +287,7 @@ def score_model_study(run_dir, step=None, study_id=None):
             elif dataset.alphaearth_catalog != alphaearth_cache.catalog:
                 raise ValueError("AlphaEarth catalogs differ between splits")
         if model is None:
-            model = build_model(dataset, taxonomy, args, device)
+            model = build_model(dataset, taxonomy, model_args, device)
             restore_checkpoint(checkpoint, model)
             model.eval()
 
@@ -332,10 +364,10 @@ def score_model_study(run_dir, step=None, study_id=None):
         print(f"model {split} {study_id}: {count} points")
 
 
-def aggregate_model(run_dir, step):
-    manifest = load_model_manifest(run_dir, step)
+def aggregate_model(run_dir, step, timescale=None):
+    manifest = load_model_manifest(run_dir, step, timescale)
     run_dir = Path(manifest["run_dir"])
-    output_dir = run_dir / "full_evaluation" / f"step_{step}"
+    output_dir = model_output_dir(manifest)
     run_dirs, baseline_sources = resolve_baseline_runs(
         RESULTS_ROOT, (manifest["timescale"],)
     )
@@ -511,9 +543,11 @@ def aggregate_model(run_dir, step):
 def main():
     args = parse_args()
     if args.command == "model-study":
-        score_model_study(args.run_dir, args.step, args.study_id)
+        score_model_study(
+            args.run_dir, args.step, args.study_id, args.timescale
+        )
     else:
-        aggregate_model(args.run_dir, args.step)
+        aggregate_model(args.run_dir, args.step, args.timescale)
 
 
 if __name__ == "__main__":

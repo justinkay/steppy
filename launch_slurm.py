@@ -7,13 +7,10 @@ from pathlib import Path
 
 import yaml
 
+from step_lvm import defaults
 
-TIMESCALES = (
-    "1h",
-    "12h",
-    "1d",
-    "7d",
-)
+
+TIMESCALES = defaults.TIMESCALES
 MOVEBENCH2_ENV = Path("/data/vision/beery/scratch/justin/micromamba/envs/movebench2")
 SLURM_DIRECTIVES = (
     "partition qos account mem cpus_per_task gpus_per_node nodes nodelist time array"
@@ -22,7 +19,7 @@ SLURM_DIRECTIVES = (
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Launch Step-LVM Slurm timescale runs.")
-    parser.add_argument("--config", type=Path, default=Path("configs/shared/beery.yaml"))
+    parser.add_argument("--config", type=Path, default=Path("configs/slurm/beery.yaml"))
     parser.add_argument("--slurm-time")
     parser.add_argument(
         "--validation-config",
@@ -37,6 +34,7 @@ def parse_args():
         choices=TIMESCALES,
         default=list(TIMESCALES),
     )
+    parser.add_argument("--unified", action="store_true")
     parser.add_argument("--fresh", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("train_args", nargs=argparse.REMAINDER)
@@ -120,11 +118,30 @@ def main():
     slurm_defaults = load_slurm_defaults(slurm_config)
     if args.slurm_time:
         slurm_defaults["time"] = args.slurm_time
-    jobs = []
+    if len(set(args.timescales)) != len(args.timescales):
+        raise SystemExit("--timescales must not contain duplicates")
 
-    for timescale in args.timescales:
-        job_name = f"{args.job_name}-{timescale}"
-        run_dir = run_root / f"{args.job_name}_{timescale}"
+    if args.unified:
+        run_specs = [
+            (
+                "unified",
+                run_root / f"{args.job_name}_unified",
+                ["--timescales", *args.timescales],
+            )
+        ]
+    else:
+        run_specs = [
+            (
+                timescale,
+                run_root / f"{args.job_name}_{timescale}",
+                ["--timescale", timescale],
+            )
+            for timescale in args.timescales
+        ]
+
+    jobs = []
+    for label, run_dir, horizon_args in run_specs:
+        job_name = f"{args.job_name}-{label}"
         train_args = list(args.train_args)
         if args.fresh:
             if run_dir.exists():
@@ -135,12 +152,20 @@ def main():
                 if run_dir.exists() and any(run_dir.iterdir()):
                     raise SystemExit(f"run dir exists but has no checkpoint: {run_dir}")
         train_args.append("--resume-latest")
+        model_args = (
+            [
+                "--model-config",
+                repo_dir / "configs/models/movement-only-unified.yaml",
+            ]
+            if args.unified
+            else []
+        )
         command = [
             MOVEBENCH2_ENV / "bin" / "python",
             repo_dir / "train.py",
+            *model_args,
             *train_args,
-            "--timescale",
-            timescale,
+            *horizon_args,
             "--run-dir",
             run_dir,
             "--slurm-config",
@@ -149,13 +174,13 @@ def main():
             validation_config,
         ]
         script = render_script(repo_dir, slurm_defaults, job_name, command)
-        jobs.append((timescale, script))
+        jobs.append((label, script))
 
-    for timescale, script in jobs:
+    for label, script in jobs:
         if args.dry_run:
             print(script)
             continue
-        print(f"{timescale}: {submit_script(script)}")
+        print(f"{label}: {submit_script(script)}")
 
 
 if __name__ == "__main__":

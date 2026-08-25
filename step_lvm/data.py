@@ -575,6 +575,10 @@ class AllStudyStepSequenceDataset(Dataset):
                 [math.log(float(self.chips[final_record.chip_idx].pixel_size_m))],
                 dtype=torch.float32,
             ),
+            "horizon_features": torch.tensor(
+                [math.log(final_meta["step_time_ns"] / 3_600_000_000_000)],
+                dtype=torch.float32,
+            ),
             "point_id_start": torch.tensor(window[-1].point_id_start, dtype=torch.long),
             "taxon_node_ids": taxon_node_ids,
             "study_id": first_meta["study_id"],
@@ -677,6 +681,9 @@ def collate_step_sequences(items):
     batch["taxon_node_ids"] = torch.stack([item["taxon_node_ids"] for item in items])
     batch["target_xy_m"] = torch.stack([item["target_xy_m"] for item in items])
     batch["scale_features"] = torch.stack([item["scale_features"] for item in items])
+    batch["horizon_features"] = torch.stack(
+        [item["horizon_features"] for item in items]
+    )
     if "alphaearth_center_deg" in batch:
         real_mask = batch["real_mask"].bool()
         centers = batch.pop("alphaearth_center_deg")[real_mask].numpy()

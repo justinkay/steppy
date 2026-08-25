@@ -90,6 +90,7 @@ def make_batch(output_hw, *, include_environment, batch_size=1, timesteps=2):
             1,
         ),
         "scale_features": torch.zeros(batch_size, 1),
+        "horizon_features": torch.zeros(batch_size, 1),
         "taxon_node_ids": torch.zeros(
             batch_size,
             7,
@@ -265,6 +266,39 @@ class EncoderIntegrationTest(unittest.TestCase):
         for encoding in ("movement", "categorical"):
             with self.subTest(encoding=encoding):
                 self._assert_trajectory_causality(encoding)
+
+    def test_unified_horizon_token_conditions_queries_and_trains(self):
+        dataset = SimpleNamespace(band_ids=["band"], output_hw=(9, 9))
+        args = make_args("trajectory", "movement", sequence_len=4)
+        args.timescales = ["1h", "12h", "1d", "7d"]
+        args.sequence_lens = {"1h": 4, "12h": 3, "1d": 2, "7d": 1}
+        model = build_model(dataset, FakeTaxonomy(), args, torch.device("cpu"))
+        model.eval()
+        batch = make_batch(
+            (9, 9), include_environment=False, batch_size=2, timesteps=3
+        )
+
+        self.assertEqual(model.layout.PREFIX_LEN, 3)
+        self.assertEqual(model.layout.sequence_length(3), 15)
+        torch.testing.assert_close(
+            model.layout.step_query_positions(3, torch.device("cpu")),
+            torch.tensor([5, 9, 13]),
+        )
+        builder = model.encoder.sequence_builder
+        self.assertEqual(builder.type_embed.num_embeddings, 8)
+        self.assertTrue(builder.horizon_conditioning)
+
+        with torch.no_grad():
+            one_hour = model(batch)["query_hidden"].clone()
+            batch["horizon_features"].fill_(math.log(168.0))
+            seven_day = model(batch)["query_hidden"]
+        self.assertGreater(float((one_hour - seven_day).abs().max()), 0)
+
+        out = forward_batch(model, batch, torch.device("cpu"))
+        out["loss"].backward()
+        gradient = builder.horizon_proj.weight.grad
+        self.assertTrue(torch.isfinite(gradient).all())
+        self.assertGreater(float(gradient.abs().sum()), 0)
 
     def test_movement_forward_batch_trains_every_timestep(self):
         dataset = SimpleNamespace(
@@ -652,9 +686,9 @@ class EncoderIntegrationTest(unittest.TestCase):
 
         self.assertEqual(resumed, uninterrupted[5:])
 
-    def test_version10_checkpoint_round_trips_both_encodings(self):
+    def test_version11_checkpoint_round_trips_both_encodings(self):
         taxonomy = FakeTaxonomy()
-        self.assertEqual(CHECKPOINT_VERSION, 10)
+        self.assertEqual(CHECKPOINT_VERSION, 11)
 
         with tempfile.TemporaryDirectory() as directory:
             for encoding, decoder in (
@@ -756,7 +790,9 @@ class EncoderIntegrationTest(unittest.TestCase):
                             "model",
                         },
                     )
-                    self.assertEqual(checkpoint["checkpoint_version"], 10)
+                    self.assertEqual(
+                        checkpoint["checkpoint_version"], CHECKPOINT_VERSION
+                    )
                     self.assertEqual(checkpoint["step"], 1)
                     self.assertEqual(checkpoint["train_dataset_size"], 1)
                     self.assertEqual(checkpoint["geometry"], LOCAL_GEOMETRY)
@@ -830,6 +866,18 @@ class EncoderIntegrationTest(unittest.TestCase):
                                     actual_state[key],
                                     value,
                                 )
+
+            version10_path = f"{directory}/version10.pt"
+            torch.save(
+                {
+                    "checkpoint_version": 10,
+                    "geometry": LOCAL_GEOMETRY,
+                    "config": {"geometry": LOCAL_GEOMETRY},
+                },
+                version10_path,
+            )
+            _, version10 = load_checkpoint(version10_path)
+            self.assertEqual(version10["checkpoint_version"], 10)
 
             version9_path = f"{directory}/version9.pt"
             torch.save(

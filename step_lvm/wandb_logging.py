@@ -303,36 +303,72 @@ def log_validation_result(config, result, lock_path, previews):
                 config={
                     "model": Path(config["run_dir"]).name,
                     "timescale": config.get("timescale"),
+                    "timescales": config.get("timescales"),
                     "validation_manifest": config.get("validation_manifest"),
                     "validation_manifest_sha256": manifest_sha256,
                 },
             ) as run:
-                prefix = (
-                    f"validation/{config['timescale']}"
-                    if config.get("wandb_timescale_metrics")
-                    else "validation"
-                )
                 run.define_metric("checkpoint_step")
-                run.define_metric(f"{prefix}/*", step_metric="checkpoint_step")
-                metrics = {
-                    "checkpoint_step": result["step"],
-                    f"{prefix}/mean_loss": result["mean_loss"],
-                    **{
-                        f"{prefix}/{split}_loss": loss
-                        for split, loss in result["losses"].items()
-                    },
-                }
-                if "energy_scores_m" in result:
-                    metrics[f"{prefix}/mean_energy_score_m"] = (
-                        result["mean_energy_score_m"]
+                metrics = {"checkpoint_step": result["step"]}
+                if "timescales" in result:
+                    run.define_metric(
+                        "validation/mean_loss", step_metric="checkpoint_step"
                     )
-                    for split, score in result["energy_scores_m"].items():
-                        metrics[f"{prefix}/{split}_energy_score_m"] = score
-                for split, examples in previews.items():
-                    if examples:
-                        metrics[f"{prefix}/{split}_predictions"] = _validation_image(
-                            split, examples, result["step"]
+                    metrics["validation/mean_loss"] = result["mean_loss"]
+                    for timescale, section in result["timescales"].items():
+                        prefix = f"validation/{timescale}"
+                        run.define_metric(
+                            f"{prefix}/*", step_metric="checkpoint_step"
                         )
+                        metrics[f"{prefix}/mean_loss"] = section["mean_loss"]
+                        metrics.update(
+                            {
+                                f"{prefix}/{split}_loss": loss
+                                for split, loss in section["losses"].items()
+                            }
+                        )
+                        if "energy_scores_m" in section:
+                            metrics[f"{prefix}/mean_energy_score_m"] = section[
+                                "mean_energy_score_m"
+                            ]
+                            for split, score in section[
+                                "energy_scores_m"
+                            ].items():
+                                metrics[f"{prefix}/{split}_energy_score_m"] = score
+                        for split, examples in previews[timescale].items():
+                            if examples:
+                                metrics[f"{prefix}/{split}_predictions"] = (
+                                    _validation_image(split, examples, result["step"])
+                                )
+                else:
+                    prefix = (
+                        f"validation/{config['timescale']}"
+                        if config.get("wandb_timescale_metrics")
+                        else "validation"
+                    )
+                    run.define_metric(
+                        f"{prefix}/*", step_metric="checkpoint_step"
+                    )
+                    metrics.update(
+                        {
+                            f"{prefix}/mean_loss": result["mean_loss"],
+                            **{
+                                f"{prefix}/{split}_loss": loss
+                                for split, loss in result["losses"].items()
+                            },
+                        }
+                    )
+                    if "energy_scores_m" in result:
+                        metrics[f"{prefix}/mean_energy_score_m"] = result[
+                            "mean_energy_score_m"
+                        ]
+                        for split, score in result["energy_scores_m"].items():
+                            metrics[f"{prefix}/{split}_energy_score_m"] = score
+                    for split, examples in previews.items():
+                        if examples:
+                            metrics[f"{prefix}/{split}_predictions"] = (
+                                _validation_image(split, examples, result["step"])
+                            )
                 run.log(metrics)
     except Exception as exc:
         print(f"W&B validation logging failed: {exc}")
@@ -349,6 +385,7 @@ def log_full_evaluation_result(config, result, lock_path):
                 f"{config['validation_wandb_id']}:"
                 f"{result['checkpoint_sha256']}:{result['version']}:"
                 f"{result['geometry']}:{manifest_sha256}"
+                + (f":{result['timescale']}" if config.get("timescales") else "")
             ).encode()
         ).hexdigest()[:16]
         lock_path = Path(lock_path)
@@ -387,6 +424,6 @@ def log_full_evaluation_result(config, result, lock_path):
                     ]["methods"]["step_lvm"][
                         "normalized_study_macro_energy"
                     ]
-                run.summary.update(metrics)
+                run.log(metrics)
     except Exception as exc:
         print(f"W&B full-evaluation logging failed: {exc}")

@@ -10,10 +10,14 @@ from einops import rearrange
 @dataclass(frozen=True)
 class StepSequenceLayout:
     image_grid_hw: tuple[int, int]
+    prefix_len: int = 2
 
-    PREFIX_LEN: ClassVar[int] = 2
     OBSERVED_LEN: ClassVar[int] = 2
     TRAILING_LEN: ClassVar[int] = 2
+
+    @property
+    def PREFIX_LEN(self) -> int:
+        return self.prefix_len
 
     @property
     def image_h(self) -> int:
@@ -127,7 +131,7 @@ class HierarchicalTaxonEmbedding(nn.Module):
 
 
 class StepSequenceBuilder(nn.Module):
-    """Embed [TAXON, SCALE] prefix plus per-step observed/query/target blocks."""
+    """Embed global prefix plus per-step observed/query/target blocks."""
 
     TAXON = 0
     SCALE = 1
@@ -136,6 +140,7 @@ class StepSequenceBuilder(nn.Module):
     IMAGE = 4
     STEP_QUERY = 5
     NEXT_LOCATION = 6
+    HORIZON = 7
 
     def __init__(
         self,
@@ -145,6 +150,7 @@ class StepSequenceBuilder(nn.Module):
         max_timesteps,
         num_taxonomy_nodes,
         next_location_encoding,
+        horizon_conditioning=False,
     ):
         super().__init__()
         mask_h, mask_w = mask_hw
@@ -154,8 +160,9 @@ class StepSequenceBuilder(nn.Module):
         self.mask_w = mask_w
         self.d_model = d_model
         self.next_location_encoding = next_location_encoding
+        self.horizon_conditioning = bool(horizon_conditioning)
 
-        self.type_embed = nn.Embedding(7, d_model)
+        self.type_embed = nn.Embedding(8 if self.horizon_conditioning else 7, d_model)
         self.position_embed = nn.Embedding(max_timesteps, d_model)
         self.taxon_embedder = HierarchicalTaxonEmbedding(
             num_taxonomy_nodes,
@@ -163,6 +170,8 @@ class StepSequenceBuilder(nn.Module):
             d_model=d_model,
         )
         self.scale_proj = nn.Linear(1, d_model)
+        if self.horizon_conditioning:
+            self.horizon_proj = nn.Linear(1, d_model)
         self.time_proj = nn.Linear(4, d_model)
         self.move_proj = nn.Linear(5, d_model)
         self.step_duration_proj = nn.Linear(1, d_model, bias=False)
@@ -188,6 +197,7 @@ class StepSequenceBuilder(nn.Module):
         step_duration_features,
         next_location_features,
         scale_features,
+        horizon_features,
         taxon_node_ids,
     ) -> torch.Tensor:
         if image_tokens is None:
@@ -220,7 +230,14 @@ class StepSequenceBuilder(nn.Module):
             self.scale_proj(scale_features.float())
             + self.type_embed(torch.full((B,), self.SCALE, device=device))
         )[:, None, :]
-        prefix = torch.cat([taxon_embeds, scale_embeds], dim=1)
+        prefix = [taxon_embeds, scale_embeds]
+        if self.horizon_conditioning:
+            horizon_embeds = (
+                self.horizon_proj(horizon_features.float())
+                + self.type_embed(torch.full((B,), self.HORIZON, device=device))
+            )[:, None, :]
+            prefix.append(horizon_embeds)
+        prefix = torch.cat(prefix, dim=1)
 
         time_embeds = (
             self.time_proj(time_features.float())[:, :, None, :]

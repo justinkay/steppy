@@ -9,11 +9,12 @@ WANDB_PROJECT = "steppy3"
 VALIDATION_MANIFEST = "fixed_validation_v4.json"
 
 STUDY_SELECTION = "all"
+TIMESCALES = ("1h", "12h", "1d", "7d")
 TIMESCALE = "1h"
 TIMESCALE_DEFAULTS = {
-    "12h": { "sequence_len": 64 },
-    "1d": { "sequence_len": 16 },
-    "7d": { "sequence_len": 8 }
+    "12h": {"sequence_len": 64},
+    "1d": {"sequence_len": 16},
+    "7d": {"sequence_len": 8},
 }
 VALIDATION_SPLITS = ("test_temporal", "test_individual")
 VALIDATION_SPLIT = VALIDATION_SPLITS[0]

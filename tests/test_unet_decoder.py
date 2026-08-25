@@ -68,6 +68,7 @@ class UNetDecoderTest(unittest.TestCase):
             "step_duration_features": torch.randn(batch_size, num_timesteps, 1),
             "next_location_features": torch.randn(batch_size, num_timesteps, 3),
             "scale_features": torch.randn(batch_size, 1),
+            "horizon_features": torch.zeros(batch_size, 1),
             "taxon_node_ids": torch.zeros(batch_size, 7, dtype=torch.long),
         }
         spatial_skips = (

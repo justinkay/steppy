@@ -418,6 +418,13 @@ class SequenceDatasetGeometryTest(unittest.TestCase):
         self.assertNotIn("map_valid", batch)
         self.assertEqual(batch["target_loc_rowmajor"].shape, (1, 1))
         self.assertEqual(batch["target_xy_m"].shape, (1, 2))
+        self.assertEqual(batch["horizon_features"].shape, (1, 1))
+        torch.testing.assert_close(batch["horizon_features"], torch.zeros(1, 1))
+        twelve_hour = make_sequence_dataset(chip, False)
+        twelve_hour.meta[0]["step_time_ns"] *= 12
+        torch.testing.assert_close(
+            twelve_hour[0]["horizon_features"], torch.tensor([math.log(12.0)])
+        )
         self.assertEqual(batch["movement_features"].shape, (1, 1, 5))
         self.assertEqual(batch["next_location_features"].shape, (1, 1, 3))
         self.assertTrue(torch.isfinite(batch["movement_features"]).all())

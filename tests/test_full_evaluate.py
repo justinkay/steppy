@@ -12,8 +12,12 @@ from full_evaluate import (
     VERSION,
     aggregate_model,
     atomic_csv,
+    evaluation_output_dir,
     identity_sha256,
+    model_output_dir,
+    prepare_model,
     read_scores,
+    resolve_model_timescale,
 )
 from scripts.build_validation_manifest import (
     select_rows,
@@ -31,6 +35,7 @@ from step_lvm.movebench_results import (
     resolve_baseline_runs,
 )
 from step_lvm.training import write_json
+from step_lvm.wandb_logging import log_full_evaluation_result
 
 
 NATIVE_FIELDS = (
@@ -87,6 +92,134 @@ def write_native_run(run_dir, method, study_id, split, scores, timescale="12h"):
 
 
 class FullEvaluateTest(unittest.TestCase):
+    def test_unified_evaluation_requires_and_isolates_horizons(self):
+        config = {
+            "timescale": None,
+            "timescales": ["1h", "12h", "1d", "7d"],
+        }
+        with self.assertRaisesRegex(ValueError, "--timescale is required"):
+            resolve_model_timescale(config, None)
+        self.assertEqual(resolve_model_timescale(config, "12h"), "12h")
+        with self.assertRaisesRegex(ValueError, "not configured"):
+            resolve_model_timescale(config, "30d")
+
+        with tempfile.TemporaryDirectory() as directory:
+            output_dir = evaluation_output_dir(directory, 42, config, "12h")
+            self.assertEqual(
+                output_dir,
+                Path(directory).resolve()
+                / "full_evaluation"
+                / "12h"
+                / "step_42",
+            )
+            self.assertEqual(
+                model_output_dir(
+                    {
+                        "run_dir": directory,
+                        "step": 42,
+                        "timescale": "12h",
+                        "unified": True,
+                    }
+                ),
+                output_dir,
+            )
+            self.assertEqual(
+                evaluation_output_dir(
+                    directory, 42, {"timescale": "12h"}, "12h"
+                ),
+                Path(directory).resolve() / "full_evaluation" / "step_42",
+            )
+
+    def test_prepare_unified_model_uses_selected_horizon_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run_dir = Path(directory) / "run"
+            checkpoint_path = run_dir / "checkpoints/step_42.pt"
+            checkpoint_path.parent.mkdir(parents=True)
+            checkpoint_path.touch()
+            write_json(
+                run_dir / "validation/step_42.json",
+                {
+                    "geometry": LOCAL_GEOMETRY,
+                    "mean_loss": 2.0,
+                    "timescales": {
+                        "1h": {"mean_loss": 1.0},
+                        "12h": {"mean_loss": 3.0},
+                    },
+                    "validation_manifest_sha256": "validation",
+                },
+            )
+            checkpoint = {
+                "step": 42,
+                "config": {
+                    "timescale": None,
+                    "timescales": ["1h", "12h"],
+                    "validation_splits": ["test_temporal"],
+                    "studies": ["study"],
+                },
+            }
+            with (
+                patch(
+                    "full_evaluate.load_checkpoint",
+                    return_value=(checkpoint_path, checkpoint),
+                ),
+                patch(
+                    "full_evaluate.bench_config.resolve_timescale",
+                    return_value={"geometry": LOCAL_GEOMETRY},
+                ),
+            ):
+                manifest = prepare_model(run_dir, 42, "12h")
+
+            self.assertTrue(manifest["unified"])
+            self.assertEqual(manifest["timescale"], "12h")
+            self.assertEqual(manifest["mean_loss"], 3.0)
+            self.assertTrue(
+                (run_dir / "full_evaluation/12h/step_42/manifest.json").exists()
+            )
+
+    def test_final_results_are_logged_to_history(self):
+        result = {
+            "version": VERSION,
+            "step": 42,
+            "geometry": LOCAL_GEOMETRY,
+            "checkpoint_sha256": "checkpoint",
+            "validation_manifest_sha256": "validation",
+            "mean_loss": 1.5,
+            "timescale": "12h",
+            "splits": {
+                "test_temporal": {
+                    "common": {
+                        "methods": {
+                            "step_lvm": {
+                                "normalized_study_macro_energy": 0.8
+                            }
+                        }
+                    }
+                }
+            },
+        }
+        config = {
+            "wandb_project": "project",
+            "wandb_entity": "entity",
+            "validation_wandb_id": "validation-run",
+            "run_dir": "/runs/example",
+            "validation_manifest": "manifest.json",
+        }
+        run = MagicMock()
+        context = MagicMock()
+        context.__enter__.return_value = run
+
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "step_lvm.wandb_logging.wandb.init", return_value=context
+        ):
+            log_full_evaluation_result(
+                config, result, Path(directory) / "wandb.lock"
+            )
+
+        run.log.assert_called_once_with(
+            {"final/test_temporal/normalized_energy": 0.8}
+        )
+        run.summary.update.assert_not_called()
+
     def test_current_baseline_sources(self):
         self.assertEqual(
             {key: spec["method"] for key, spec in BASELINE_SPECS.items()},

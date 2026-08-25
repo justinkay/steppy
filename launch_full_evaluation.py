@@ -6,13 +6,14 @@ from pathlib import Path
 
 from movebench.geometry import LOCAL_GEOMETRY
 
-from full_evaluate import REPO_DIR, VERSION, prepare_model
+from full_evaluate import REPO_DIR, VERSION, model_output_dir, prepare_model
 from launch_slurm import (
     MOVEBENCH2_ENV,
     load_slurm_defaults,
     render_script,
     submit_script,
 )
+from step_lvm import defaults as step_defaults
 
 
 CPU_CONFIG = REPO_DIR / "configs/slurm/full-evaluation-cpu.yaml"
@@ -25,6 +26,9 @@ def parse_args():
     model = commands.add_parser("model")
     model.add_argument("--run-dir", type=Path, required=True)
     model.add_argument("--dry-run", action="store_true")
+    model.add_argument(
+        "--timescales", nargs="+", choices=step_defaults.TIMESCALES
+    )
     return parser.parse_args()
 
 
@@ -47,13 +51,9 @@ def launch_pair(array, aggregate, dry_run):
     print(f"aggregate: {aggregate_job}")
 
 
-def launch_model(run_dir, dry_run):
-    manifest = prepare_model(run_dir)
-    output_dir = (
-        Path(manifest["run_dir"])
-        / "full_evaluation"
-        / f"step_{manifest['step']}"
-    )
+def launch_model_timescale(config, run_dir, dry_run, timescale):
+    manifest = prepare_model(run_dir, timescale=timescale)
+    output_dir = model_output_dir(manifest)
     summary_path = output_dir / "summary.json"
     if summary_path.exists():
         summary = json.loads(summary_path.read_text())
@@ -64,13 +64,13 @@ def launch_model(run_dir, dry_run):
         ):
             print(f"model result already complete: {summary_path}")
             return
-    config = json.loads((Path(manifest["run_dir"]) / "config.json").read_text())
-    defaults = load_slurm_defaults(Path(config["validation_slurm_config"]))
+    slurm_defaults = load_slurm_defaults(Path(config["validation_slurm_config"]))
     cpu_defaults = load_slurm_defaults(CPU_CONFIG)
     logs = output_dir / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     python = MOVEBENCH2_ENV / "bin/python"
-    name = f"full-{Path(manifest['run_dir']).name}"[:100]
+    suffix = f"-{timescale}" if manifest.get("unified") else ""
+    name = f"full-{Path(manifest['run_dir']).name}{suffix}"[:100]
     base_command = [
         python,
         REPO_DIR / "full_evaluate.py",
@@ -78,9 +78,11 @@ def launch_model(run_dir, dry_run):
         manifest["run_dir"],
         "--step",
         str(manifest["step"]),
+        "--timescale",
+        timescale,
     ]
     array = array_script(
-        defaults,
+        slurm_defaults,
         name,
         len(manifest["studies"]),
         [*base_command[:2], "model-study", *base_command[2:]],
@@ -96,9 +98,24 @@ def launch_model(run_dir, dry_run):
     launch_pair(array, aggregate, dry_run)
 
 
+def launch_model(run_dir, dry_run, timescales=None):
+    config = json.loads((Path(run_dir) / "config.json").read_text())
+    available = tuple(config.get("timescales") or (config["timescale"],))
+    selected = tuple(timescales or available)
+    unavailable = set(selected) - set(available)
+    if unavailable:
+        raise ValueError(
+            f"timescales are not configured for this model: {sorted(unavailable)}"
+        )
+    if len(set(selected)) != len(selected):
+        raise ValueError("--timescales must not contain duplicates")
+    for timescale in selected:
+        launch_model_timescale(config, run_dir, dry_run, timescale)
+
+
 def main():
     args = parse_args()
-    launch_model(args.run_dir, args.dry_run)
+    launch_model(args.run_dir, args.dry_run, args.timescales)
 
 
 if __name__ == "__main__":

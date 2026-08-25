@@ -28,12 +28,14 @@ from step_lvm.taxonomy import TaxonomyVocabulary, load_taxonomy_vocabulary
 from step_lvm.training import (
     append_jsonl,
     build_model,
+    configured_timescales,
     forward_batch,
     load_checkpoint,
     replace_hardlink,
     restore_checkpoint,
     save_checkpoint,
     shuffled_batches,
+    timescale_args,
     write_json,
 )
 from step_lvm.wandb_logging import init_training_run, new_run_id
@@ -46,7 +48,13 @@ def parse_args():
     parser.add_argument("--model-config", type=Path)
     parser.add_argument("--train-split", default="train")
     parser.add_argument("--studies", default=defaults.STUDY_SELECTION)
-    parser.add_argument("--timescale", default=defaults.TIMESCALE)
+    timescale = parser.add_mutually_exclusive_group()
+    timescale.add_argument(
+        "--timescale", choices=defaults.TIMESCALES, default=defaults.TIMESCALE
+    )
+    timescale.add_argument(
+        "--timescales", nargs="+", choices=defaults.TIMESCALES, default=None
+    )
     parser.add_argument(
         "--validation-splits",
         nargs="+",
@@ -158,7 +166,11 @@ def parse_args():
         parser.set_defaults(
             **{key.lower(): value for key, value in model_defaults.items()}
         )
-    parser.set_defaults(**defaults.TIMESCALE_DEFAULTS.get(config_args.timescale, {}))
+    configured_args, _ = parser.parse_known_args()
+    if not configured_args.timescales:
+        parser.set_defaults(
+            **defaults.TIMESCALE_DEFAULTS.get(configured_args.timescale, {})
+        )
     return parser.parse_args()
 
 
@@ -176,6 +188,24 @@ def timer(device):
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     return time.perf_counter()
+
+
+def configure_unified_args(args):
+    if not args.timescales:
+        return
+    if len(set(args.timescales)) != len(args.timescales):
+        raise ValueError("--timescales must not contain duplicates")
+    args.timescales = list(args.timescales)
+    args.timescale = None
+    args.sequence_lens = {
+        timescale: int(
+            defaults.TIMESCALE_DEFAULTS.get(timescale, {}).get(
+                "sequence_len", args.sequence_len
+            )
+        )
+        for timescale in args.timescales
+    }
+    args.sequence_len = max(args.sequence_lens.values())
 
 
 def main():
@@ -203,9 +233,12 @@ def main():
                 setattr(args, key, Path(value))
     else:
         args = cli_args
+        configure_unified_args(args)
         if args.smoke:
             args.studies = SMOKE_STUDY
             args.sequence_len = 2
+            if args.timescales:
+                args.sequence_lens = {timescale: 2 for timescale in args.timescales}
             args.batch_size = 1
             args.max_steps = args.max_steps or 1
             args.val_examples = min(args.val_examples, 2)
@@ -229,6 +262,13 @@ def main():
         )
     if args.alphaearth_gpu_cache and args.encoder != "spatial":
         raise ValueError("--alphaearth-gpu-cache requires --encoder spatial")
+    if getattr(args, "timescales", None) and (
+        args.encoder != "trajectory"
+        or args.decoder != "movement"
+        or args.next_location_encoding != "movement"
+    ):
+        raise ValueError("--timescales requires the movement-only model")
+
     run_dir = Path(args.run_dir)
     if (
         checkpoint is None
@@ -253,11 +293,8 @@ def main():
     wandb_run = init_training_run(
         args.wandb_entity, args.wandb_project, run_dir.name, config
     )
-    train_loss_metric = (
-        f"train/{args.timescale}/loss"
-        if config.get("wandb_timescale_metrics")
-        else "train/loss"
-    )
+    timescales = configured_timescales(args)
+    unified = bool(getattr(args, "timescales", None))
     torch.manual_seed(args.seed)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -268,11 +305,24 @@ def main():
         else load_taxonomy_vocabulary(args.taxonomy_csv)
     )
     train_context = [args.train_split]
-    train_dataset = load_dataset(args, taxonomy, args.train_split, train_context)
-    if checkpoint and len(train_dataset) != checkpoint["train_dataset_size"]:
+    train_datasets = {
+        timescale: load_dataset(
+            timescale_args(args, timescale),
+            taxonomy,
+            args.train_split,
+            train_context,
+        )
+        for timescale in timescales
+    }
+    train_dataset_size = (
+        {timescale: len(dataset) for timescale, dataset in train_datasets.items()}
+        if unified
+        else len(train_datasets[timescales[0]])
+    )
+    if checkpoint and train_dataset_size != checkpoint["train_dataset_size"]:
         raise ValueError(
             f"training dataset size changed: "
-            f"{checkpoint['train_dataset_size']} -> {len(train_dataset)}"
+            f"{checkpoint['train_dataset_size']} -> {train_dataset_size}"
         )
     global_step = int(checkpoint["step"]) if checkpoint else 0
     if args.max_steps and global_step >= args.max_steps:
@@ -280,28 +330,40 @@ def main():
             wandb_run.finish()
         return
 
-    batch_sampler = shuffled_batches(
-        train_dataset, args.batch_size, args.seed, global_step
-    )
-    loader_kwargs = {
-        "batch_sampler": batch_sampler,
-        "num_workers": args.num_workers,
-        "collate_fn": collate_step_sequences,
-        "pin_memory": args.pin_memory,
-        "generator": torch.Generator().manual_seed(args.seed),
+    train_loaders = {}
+    for index, timescale in enumerate(timescales):
+        loader_seed = args.seed + index
+        batch_sampler = shuffled_batches(
+            train_datasets[timescale],
+            args.batch_size,
+            loader_seed,
+            global_step,
+        )
+        loader_kwargs = {
+            "batch_sampler": batch_sampler,
+            "num_workers": args.num_workers,
+            "collate_fn": collate_step_sequences,
+            "pin_memory": args.pin_memory,
+            "generator": torch.Generator().manual_seed(loader_seed),
+        }
+        if args.num_workers:
+            loader_kwargs["persistent_workers"] = args.persistent_workers
+            loader_kwargs["prefetch_factor"] = args.prefetch_factor
+        train_loaders[timescale] = DataLoader(
+            train_datasets[timescale], **loader_kwargs
+        )
+    train_loader_iters = {
+        timescale: iter(loader) for timescale, loader in train_loaders.items()
     }
-    if args.num_workers:
-        loader_kwargs["persistent_workers"] = args.persistent_workers
-        loader_kwargs["prefetch_factor"] = args.prefetch_factor
-    train_loader = DataLoader(train_dataset, **loader_kwargs)
+    model_dataset = train_datasets[timescales[0]]
     alphaearth_cache = None
     if args.alphaearth_gpu_cache:
         if device.type != "cuda":
             raise RuntimeError("--alphaearth-gpu-cache requires CUDA")
         alphaearth_cache = AlphaEarthGPUCache(
-            train_dataset.alphaearth_catalog, device, load_workers=16
+            model_dataset.alphaearth_catalog, device, load_workers=16
         )
-    model = build_model(train_dataset, taxonomy, args, device)
+    model = build_model(model_dataset, taxonomy, args, device)
     if device.type == "cuda" and args.decoder == "movement":
         model.decoder.compile(dynamic=True)
     optimizer = torch.optim.AdamW(
@@ -320,64 +382,88 @@ def main():
 
     metrics_path = run_dir / "metrics.jsonl"
     print(f"device={device} run_dir={run_dir}")
-    print(f"train_windows={len(train_dataset)} taxonomy_nodes={taxonomy.num_nodes}")
+    print(f"train_windows={train_dataset_size} taxonomy_nodes={taxonomy.num_nodes}")
     print(f"validation_splits={args.validation_splits} val_examples={args.val_examples}")
 
     model.train()
     data_start = timer(device) if args.timing_every else None
-    for batch in train_loader:
+    while True:
+        batches = {
+            timescale: next(train_loader_iters[timescale])
+            for timescale in timescales
+        }
         timings = {}
         if args.timing_every:
             t0 = timer(device)
-            timings["data_s"] = t0 - data_start
-        batch_timesteps = int(batch["real_mask"].sum(dim=1).max().item())
-        optimizer.zero_grad(set_to_none=True)
-        if args.timing_every:
-            t1 = timer(device)
-        if alphaearth_cache is not None:
-            if args.timing_every:
-                environment_start = timer(device)
-            batch = alphaearth_cache.materialize(batch)
-            if args.timing_every:
-                timings["environment_s"] = timer(device) - environment_start
-        if args.timing_every:
-            forward_start = timer(device)
-        out = forward_batch(
-            model,
-            batch,
-            device,
-            use_amp=use_amp,
-            loss_last_n=args.loss_last_n,
-            movement_wta_loss=args.movement_wta_loss,
-        )
-        if args.timing_every:
-            t2 = timer(device)
-            timings["forward_s"] = t2 - forward_start
-        out["loss"].backward()
-        if args.timing_every:
-            t3 = timer(device)
-            timings["backward_s"] = t3 - t2
-        if args.grad_clip:
-            torch.nn.utils.clip_grad_norm_(
-                model.parameters(), args.grad_clip
+            timings.update(
+                {"data_s": t0 - data_start, "forward_s": 0.0, "backward_s": 0.0}
             )
+        batch_timesteps = {
+            timescale: int(batch["real_mask"].sum(dim=1).max().item())
+            for timescale, batch in batches.items()
+        }
+        train_losses = {}
+        loss_timesteps = {}
+        optimizer.zero_grad(set_to_none=True)
+        for timescale, batch in batches.items():
+            if alphaearth_cache is not None:
+                if args.timing_every:
+                    environment_start = timer(device)
+                batch = alphaearth_cache.materialize(batch)
+                if args.timing_every:
+                    timings["environment_s"] = (
+                        timings.get("environment_s", 0.0)
+                        + timer(device)
+                        - environment_start
+                    )
+            if args.timing_every:
+                forward_start = timer(device)
+            out = forward_batch(
+                model,
+                batch,
+                device,
+                use_amp=use_amp,
+                loss_last_n=args.loss_last_n,
+                movement_wta_loss=args.movement_wta_loss,
+            )
+            if args.timing_every:
+                forward_end = timer(device)
+                timings["forward_s"] += forward_end - forward_start
+            (out["loss"] / len(timescales)).backward()
+            if args.timing_every:
+                backward_end = timer(device)
+                timings["backward_s"] += backward_end - forward_end
+            train_losses[timescale] = float(out["loss"].detach().cpu())
+            loss_timesteps[timescale] = int(out["loss_mask"].sum().item())
+
+        if args.grad_clip:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
         optimizer.step()
         if args.timing_every:
             t4 = timer(device)
-            timings["optim_s"] = t4 - t3
+            timings["optim_s"] = t4 - backward_end
             timings["step_s"] = t4 - t0
 
         global_step += 1
-
-        train_loss = float(out["loss"].detach().cpu())
+        train_loss = sum(train_losses.values()) / len(train_losses)
         log_step = global_step == 1 or global_step % args.log_every == 0
         timing_step = args.timing_every and (
             global_step == 1 or global_step % args.timing_every == 0
         )
         if log_step or timing_step:
             row = {"split": "train", "step": global_step, "loss": train_loss}
-            row["batch_timesteps"] = batch_timesteps
-            row["loss_timesteps"] = int(out["loss_mask"].sum().item())
+            if unified:
+                row.update(
+                    {
+                        "losses": train_losses,
+                        "batch_timesteps": batch_timesteps,
+                        "loss_timesteps": loss_timesteps,
+                    }
+                )
+            else:
+                timescale = timescales[0]
+                row["batch_timesteps"] = batch_timesteps[timescale]
+                row["loss_timesteps"] = loss_timesteps[timescale]
             if timing_step:
                 row.update(timings)
                 if device.type == "cuda":
@@ -393,7 +479,22 @@ def main():
             data_start = timer(device)
 
         if wandb_run and (log_step or timing_step):
-            wandb_run.log({train_loss_metric: train_loss}, step=global_step)
+            if unified:
+                wandb_metrics = {
+                    "train/mean_loss": train_loss,
+                    **{
+                        f"train/{timescale}/loss": loss
+                        for timescale, loss in train_losses.items()
+                    },
+                }
+            else:
+                prefix = (
+                    f"train/{timescales[0]}"
+                    if config.get("wandb_timescale_metrics")
+                    else "train"
+                )
+                wandb_metrics = {f"{prefix}/loss": train_loss}
+            wandb_run.log(wandb_metrics, step=global_step)
 
         validation_due = (
             not args.no_val
@@ -410,7 +511,7 @@ def main():
                 taxonomy,
                 config,
                 step=global_step,
-                train_dataset_size=len(train_dataset),
+                train_dataset_size=train_dataset_size,
             )
             replace_hardlink(snapshot, checkpoints_dir / "last.pt")
             if validation_due:

@@ -119,5 +119,46 @@ class QuerySplitAttentionTest(unittest.TestCase):
                     )
 
 
+    def test_three_token_prefix_matches_dense_attention(self):
+        d_model = 16
+        layout = StepSequenceLayout((2, 2), prefix_len=3)
+        self.assertEqual(layout.sequence_length(2), 19)
+        torch.testing.assert_close(
+            layout.step_query_positions(2, torch.device("cpu")),
+            torch.tensor([9, 17]),
+        )
+        torch.manual_seed(0)
+        dense_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=4,
+            dim_feedforward=32,
+            dropout=0.0,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
+        )
+        torch.manual_seed(0)
+        split_layer = TrajAndMapTransformerEncoderLayer(
+            d_model=d_model,
+            nhead=4,
+            dim_feedforward=32,
+            dropout=0.0,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
+            layout=layout,
+        )
+        dense = nn.TransformerEncoder(dense_layer, num_layers=1)
+        split = nn.TransformerEncoder(split_layer, num_layers=1)
+        inputs = torch.randn(2, layout.sequence_length(2), d_model)
+        mask = layout.attention_mask(2, inputs.device)
+
+        dense_out = dense(inputs, mask=mask, is_causal=False)
+        split_out = split(inputs, mask=mask, is_causal=False)
+
+        torch.testing.assert_close(split_out, dense_out, rtol=1e-5, atol=1e-6)
+        self.assertTrue((~mask[:3, :3]).all())
+
+
 if __name__ == "__main__":
     unittest.main()

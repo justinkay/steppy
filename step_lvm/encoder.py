@@ -111,6 +111,7 @@ def _sequence_inputs(batch):
         "step_duration_features": batch["step_duration_features"],
         "next_location_features": batch["next_location_features"],
         "scale_features": batch["scale_features"],
+        "horizon_features": batch["horizon_features"],
         "taxon_node_ids": batch["taxon_node_ids"],
     }
 
