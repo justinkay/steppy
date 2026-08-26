@@ -13,14 +13,18 @@ from torch.utils.data import DataLoader, Subset
 from step_lvm import defaults
 from step_lvm.alphaearth import AlphaEarthGPUCache
 from step_lvm.data import (
+    collate_aligned_horizon_sequences,
     collate_step_sequences,
+    load_aligned_dataset,
     load_dataset,
 )
 from step_lvm.metrics import grid_energy_scores
 from step_lvm.taxonomy import TaxonomyVocabulary
 from step_lvm.training import (
+    aligned_horizon_view,
     build_model,
     configured_timescales,
+    forward_aligned_batch,
     forward_batch,
     load_checkpoint,
     replace_hardlink,
@@ -154,6 +158,7 @@ def main():
     taxonomy = TaxonomyVocabulary.from_dict(checkpoint["taxonomy"])
     timescales = configured_timescales(base_args)
     unified = bool(getattr(base_args, "timescales", None))
+    aligned = bool(getattr(base_args, "aligned_horizons", False))
     device = torch.device("cuda")
     model = None
     alphaearth_cache = None
@@ -170,7 +175,18 @@ def main():
 
         for split in args.validation_splits:
             context_splits = [args.train_split, split]
-            dataset = load_dataset(args, taxonomy, split, context_splits)
+            dataset = (
+                load_aligned_dataset(
+                    base_args,
+                    taxonomy,
+                    split,
+                    context_splits,
+                    reference_horizon=timescale,
+                    all_endpoints=False,
+                )
+                if aligned
+                else load_dataset(args, taxonomy, split, context_splits)
+            )
             output_hw = dataset.output_hw
             if args.alphaearth_gpu_cache:
                 if alphaearth_cache is None:
@@ -206,7 +222,11 @@ def main():
                 "batch_size": args.batch_size,
                 "shuffle": False,
                 "num_workers": args.num_workers,
-                "collate_fn": collate_step_sequences,
+                "collate_fn": (
+                    collate_aligned_horizon_sequences
+                    if aligned
+                    else collate_step_sequences
+                ),
                 "pin_memory": args.pin_memory,
             }
             if args.num_workers:
@@ -219,23 +239,34 @@ def main():
             split_previews = []
             with torch.no_grad():
                 for batch in loader:
-                    n = int(batch["real_mask"].shape[0])
-                    if alphaearth_cache is not None:
-                        batch = alphaearth_cache.materialize(batch)
-                    out = forward_batch(
-                        model, batch, device, use_amp=True, loss_last_n=1
-                    )
-                    total_loss += float(out["loss"].detach().cpu()) * n
+                    if aligned:
+                        out = forward_aligned_batch(
+                            model, batch, device, use_amp=True, loss_last_n=1
+                        )
+                        eval_batch, eval_out = aligned_horizon_view(
+                            batch, out, timescale
+                        )
+                    else:
+                        if alphaearth_cache is not None:
+                            batch = alphaearth_cache.materialize(batch)
+                        eval_batch = batch
+                        eval_out = forward_batch(
+                            model, batch, device, use_amp=True, loss_last_n=1
+                        )
+                    n = int(eval_batch["real_mask"].shape[0])
+                    total_loss += float(eval_out["loss"].detach().cpu()) * n
                     if manifest is not None:
-                        logits = out["next_step_logits"][out["loss_mask"]]
+                        logits = eval_out["next_step_logits"][
+                            eval_out["loss_mask"]
+                        ]
                         probs = torch.softmax(logits.double(), dim=-1).reshape(
                             n, *output_hw
                         )
                         total_energy += float(
                             grid_energy_scores(
                                 probs,
-                                batch["target_xy_m"].to(device),
-                                batch["scale_features"]
+                                eval_batch["target_xy_m"].to(device),
+                                eval_batch["scale_features"]
                                 .exp()
                                 .squeeze(-1)
                                 .to(device),
@@ -245,10 +276,13 @@ def main():
                         )
                     total_examples += n
                     if config.get("wandb_project") and (
-                        "x" in batch or args.decoder == "movement"
+                        "x" in eval_batch or args.decoder == "movement"
                     ):
                         collect_validation_previews(
-                            split_previews, batch, out, model.decoder
+                            split_previews,
+                            eval_batch,
+                            eval_out,
+                            model.decoder,
                         )
             losses[split] = total_loss / max(total_examples, 1)
             if manifest is not None:

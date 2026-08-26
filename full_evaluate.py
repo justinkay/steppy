@@ -18,7 +18,12 @@ from torch.utils.data import DataLoader
 
 from step_lvm import defaults
 from step_lvm.alphaearth import AlphaEarthGPUCache
-from step_lvm.data import collate_step_sequences, load_dataset
+from step_lvm.data import (
+    collate_aligned_horizon_sequences,
+    collate_step_sequences,
+    load_aligned_dataset,
+    load_dataset,
+)
 from step_lvm.metrics import grid_energy_scores
 from step_lvm.movebench_results import (
     BASELINES,
@@ -30,8 +35,10 @@ from step_lvm.movebench_results import (
 )
 from step_lvm.taxonomy import TaxonomyVocabulary
 from step_lvm.training import (
+    aligned_horizon_view,
     atomic_file,
     build_model,
+    forward_aligned_batch,
     forward_batch,
     load_checkpoint,
     restore_checkpoint,
@@ -248,6 +255,7 @@ def score_model_study(run_dir, step=None, study_id=None, timescale=None):
     config["run_dir"] = manifest["run_dir"]
     config["studies"] = [study_id]
     model_args = argparse.Namespace(**config)
+    aligned = bool(getattr(model_args, "aligned_horizons", False))
     args = timescale_args(model_args, manifest["timescale"])
     taxonomy = TaxonomyVocabulary.from_dict(checkpoint["taxonomy"])
     device = torch.device("cuda")
@@ -258,7 +266,20 @@ def score_model_study(run_dir, step=None, study_id=None, timescale=None):
         if model_status_valid(statuses[split], manifest, outputs[split]):
             continue
         try:
-            dataset = load_dataset(args, taxonomy, split, [args.train_split, split])
+            dataset = (
+                load_aligned_dataset(
+                    model_args,
+                    taxonomy,
+                    split,
+                    [args.train_split, split],
+                    reference_horizon=manifest["timescale"],
+                    all_endpoints=False,
+                )
+                if aligned
+                else load_dataset(
+                    args, taxonomy, split, [args.train_split, split]
+                )
+            )
         except ValueError as exc:
             if not empty_dataset_error(exc, split):
                 raise
@@ -296,7 +317,11 @@ def score_model_study(run_dir, step=None, study_id=None, timescale=None):
             "batch_size": args.batch_size,
             "shuffle": False,
             "num_workers": args.num_workers,
-            "collate_fn": collate_step_sequences,
+            "collate_fn": (
+                collate_aligned_horizon_sequences
+                if aligned
+                else collate_step_sequences
+            ),
             "pin_memory": args.pin_memory,
         }
         if args.num_workers:
@@ -308,25 +333,41 @@ def score_model_study(run_dir, step=None, study_id=None, timescale=None):
         count = 0
         with atomic_csv(outputs[split], SCORE_FIELDS) as writer, torch.no_grad():
             for batch in loader:
-                n = int(batch["real_mask"].shape[0])
-                if alphaearth_cache is not None:
-                    batch = alphaearth_cache.materialize(batch)
-                out = forward_batch(
-                    model, batch, device, use_amp=True, loss_last_n=1
+                if aligned:
+                    out = forward_aligned_batch(
+                        model, batch, device, use_amp=True, loss_last_n=1
+                    )
+                    eval_batch, eval_out = aligned_horizon_view(
+                        batch, out, manifest["timescale"]
+                    )
+                else:
+                    if alphaearth_cache is not None:
+                        batch = alphaearth_cache.materialize(batch)
+                    eval_batch = batch
+                    eval_out = forward_batch(
+                        model, batch, device, use_amp=True, loss_last_n=1
+                    )
+                n = int(eval_batch["real_mask"].shape[0])
+                logits = eval_out["next_step_logits"][eval_out["loss_mask"]]
+                probs = torch.softmax(logits.double(), dim=-1).reshape(
+                    n, *output_hw
                 )
-                logits = out["next_step_logits"][out["loss_mask"]]
-                probs = torch.softmax(logits.double(), dim=-1).reshape(n, *output_hw)
                 scores = (
                     grid_energy_scores(
                         probs,
-                        batch["target_xy_m"].to(device),
-                        batch["scale_features"].exp().squeeze(-1).to(device),
+                        eval_batch["target_xy_m"].to(device),
+                        eval_batch["scale_features"]
+                        .exp()
+                        .squeeze(-1)
+                        .to(device),
                     )
                     .cpu()
                     .tolist()
                 )
                 for current_study, point_id, score in zip(
-                    batch["study_id"], batch["point_id_start"].tolist(), scores
+                    eval_batch["study_id"],
+                    eval_batch["point_id_start"].tolist(),
+                    scores,
                 ):
                     if current_study != study_id or not math.isfinite(score):
                         raise ValueError(

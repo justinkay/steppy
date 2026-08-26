@@ -237,3 +237,151 @@ class Steppy(nn.Module):
             out["next_step_logits"] = next_step_heatmaps.flatten(2)
             out["next_step_heatmaps"] = next_step_heatmaps
         return out
+
+
+class AlignedHorizonSteppy(nn.Module):
+    """Fuse horizon-specific causal query states at each forecast origin."""
+
+    def __init__(
+        self,
+        encoder,
+        transformer,
+        horizon_transformer,
+        decoder,
+        horizons,
+    ):
+        super().__init__()
+        self.encoder = encoder
+        self.transformer = transformer
+        self.horizon_transformer = horizon_transformer
+        self.decoder = decoder
+        self.horizons = tuple(horizons)
+        self.layout = encoder.layout
+
+    def _encode_context(self, context, endpoint_mask):
+        context_available = context["context_available"][endpoint_mask].bool()
+        flat = {
+            key: value[endpoint_mask][context_available]
+            for key, value in context.items()
+            if key != "context_available"
+        }
+        num_origins = context_available.shape[0]
+        query_hidden = context["scale_features"].new_zeros(
+            num_origins, self.encoder.sequence_builder.d_model
+        )
+        movement_features = context["movement_features"].new_zeros(
+            num_origins, context["movement_features"].shape[-1]
+        )
+        scale_features = context["scale_features"].new_zeros(
+            num_origins, context["scale_features"].shape[-1]
+        )
+        if bool(context_available.any()):
+            encoded = self.encoder(flat)
+            num_timesteps = self.layout.num_timesteps(
+                encoded.sequence.shape[1]
+            )
+            hidden = self.transformer(
+                encoded.sequence,
+                mask=self.layout.attention_mask(
+                    num_timesteps, encoded.sequence.device
+                ),
+                is_causal=False,
+            )
+            encoded_query_hidden = hidden[
+                :,
+                self.layout.step_query_positions(
+                    num_timesteps, hidden.device
+                ),
+            ]
+            query_timestep = flat["real_mask"].sum(1).long() - 1
+            row = torch.arange(len(query_timestep), device=hidden.device)
+            query_hidden[context_available] = encoded_query_hidden[
+                row, query_timestep
+            ]
+            movement_features[context_available] = flat[
+                "movement_features"
+            ][row, query_timestep]
+            scale_features[context_available] = flat["scale_features"]
+        return (
+            query_hidden,
+            movement_features,
+            scale_features,
+            context_available,
+        )
+
+    def forward(self, batch, *, return_components=False):
+        endpoint_mask = batch["endpoint_mask"].bool()
+        encoded = [
+            self._encode_context(batch["contexts"][horizon], endpoint_mask)
+            for horizon in self.horizons
+        ]
+        query_hidden = torch.stack([values[0] for values in encoded], dim=1)
+        context_available = torch.stack(
+            [values[3] for values in encoded], dim=1
+        )
+        query_hidden = self.horizon_transformer(
+            query_hidden,
+            src_key_padding_mask=~context_available,
+        )
+        query_hidden = query_hidden.masked_fill(
+            ~context_available.unsqueeze(-1), 0
+        )
+        movement_features = torch.stack(
+            [values[1] for values in encoded], dim=1
+        )
+        scale_features = torch.stack([values[2] for values in encoded], dim=1)
+        num_origins, num_horizons, _ = query_hidden.shape
+        decode_mask = context_available
+        features = DecoderFeatures(
+            query_hidden=query_hidden[decode_mask],
+            movement_features=movement_features[decode_mask],
+            log_meters_per_pixel=scale_features[decode_mask],
+        )
+
+        def restore_horizons(values):
+            output = values.new_zeros(
+                num_origins, num_horizons, *values.shape[1:]
+            )
+            output[decode_mask] = values
+            return output
+
+        if return_components:
+            component_targets = torch.stack(
+                [
+                    batch["targets"][horizon]["target_loc_rowmajor"][
+                        endpoint_mask
+                    ]
+                    for horizon in self.horizons
+                ],
+                dim=1,
+            )[decode_mask]
+            available_target_log_probs, available_log_mixture = self.decoder(
+                features,
+                component_targets=component_targets,
+            )
+            target_log_probs = restore_horizons(available_target_log_probs)
+            log_mixture = restore_horizons(available_log_mixture)
+        else:
+            heatmaps = restore_horizons(self.decoder(features))
+
+        batch_size, num_endpoints = endpoint_mask.shape
+
+        def scatter(values):
+            output = values.new_zeros(
+                batch_size, num_endpoints, *values.shape[1:]
+            )
+            output[endpoint_mask] = values
+            return output
+
+        out = {"query_hidden": scatter(query_hidden)}
+        if return_components:
+            out["target_component_log_probs"] = scatter(
+                target_log_probs.reshape(num_origins, num_horizons, -1)
+            )
+            out["log_mixture"] = scatter(
+                log_mixture.reshape(num_origins, num_horizons, -1)
+            )
+        else:
+            out["next_step_heatmaps"] = scatter(heatmaps)
+            out["next_step_logits"] = out["next_step_heatmaps"].flatten(3)
+        return out

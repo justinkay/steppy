@@ -50,7 +50,7 @@ os.environ.setdefault("CPL_LOG", os.devnull)
 TAXON_COL = "individual-taxon-canonical-name"
 ALIGNED_HORIZONS = ("1h", "12h", "1d", "7d")
 
-DATASET_CACHE_VERSION = 15
+DATASET_CACHE_VERSION = 16
 
 
 @dataclass(frozen=True)
@@ -91,33 +91,40 @@ def time_features(timestamps, longitudes):
     )
 
 
-def _incoming_movement_metadata(
+def _incoming_state_metadata(
     prepared,
-    steps,
+    origins,
     *,
     step_time_s,
     max_step_length_m,
+    outgoing_bearings=None,
 ):
-    steps = steps.reset_index(drop=True)
-    n = len(steps)
+    origins = origins.reset_index(drop=True)
+    n = len(origins)
     incoming_valid = np.zeros(n, dtype=bool)
     incoming_interval_feature = np.zeros(n, dtype=np.float32)
     previous_step_length_m = np.zeros(n, dtype=np.float32)
     start_bearing = np.zeros(n, dtype=np.float32)
-    turn_angle_rad = np.zeros(n, dtype=np.float32)
+    turn_angle_rad = (
+        None
+        if outgoing_bearings is None
+        else np.zeros(n, dtype=np.float32)
+    )
 
     starts = prepared.set_index(POINT_ID_COL).loc[
-        steps["point_id_start"].to_numpy()
+        origins["point_id_start"].to_numpy()
     ]
     start_burst = starts["burst_id"].to_numpy(dtype=np.int64, copy=False)
     step_times = (
-        pd.to_datetime(steps["timestamp"])
+        pd.to_datetime(origins["timestamp"])
         .to_numpy(dtype="datetime64[ns]", copy=False)
         .astype(np.int64, copy=False)
     )
     horizon_ns = int(step_time_s) * 1_000_000_000
 
-    for individual, indices in steps.groupby(INDIVIDUAL_COL, sort=False).groups.items():
+    for individual, indices in origins.groupby(
+        INDIVIDUAL_COL, sort=False
+    ).groups.items():
         indices = np.asarray(indices, dtype=np.int64)
         trajectory = prepared.loc[
             prepared[INDIVIDUAL_COL] == individual
@@ -164,7 +171,7 @@ def _incoming_movement_metadata(
             intervals_s / float(step_time_s)
         )
 
-        selected = steps.iloc[output_indices]
+        selected = origins.iloc[output_indices]
         lengths = geodesic_distance_m(
             candidates[LAT_COL].to_numpy(dtype=np.float64, copy=False),
             candidates[LON_COL].to_numpy(dtype=np.float64, copy=False),
@@ -177,15 +184,6 @@ def _incoming_movement_metadata(
             selected["start_lat"].to_numpy(dtype=np.float64, copy=False),
             selected["start_lon"].to_numpy(dtype=np.float64, copy=False),
         )
-        outgoing_bearings = selected["start_bearing"].to_numpy(
-            dtype=np.float64, copy=False
-        ) + selected["turn_angle_rad"].to_numpy(
-            dtype=np.float64,
-            copy=False,
-        )
-        turns = (outgoing_bearings - incoming_bearings + np.pi) % (
-            2.0 * np.pi
-        ) - np.pi
         valid = (
             candidates["burst_id"].to_numpy(dtype=np.int64, copy=False)
             == start_burst[output_indices]
@@ -198,21 +196,48 @@ def _incoming_movement_metadata(
             & (lengths > 0.0)
             & (lengths <= float(max_step_length_m))
             & np.isfinite(incoming_bearings)
-            & np.isfinite(outgoing_bearings)
         )
+        if outgoing_bearings is not None:
+            selected_outgoing = outgoing_bearings[output_indices]
+            valid &= np.isfinite(selected_outgoing)
         valid_indices = output_indices[valid]
         incoming_valid[valid_indices] = True
         previous_step_length_m[valid_indices] = lengths[valid]
         start_bearing[valid_indices] = incoming_bearings[valid]
-        turn_angle_rad[valid_indices] = turns[valid]
+        if outgoing_bearings is not None:
+            turn_angle_rad[valid_indices] = (
+                selected_outgoing[valid] - incoming_bearings[valid] + np.pi
+            ) % (2.0 * np.pi) - np.pi
 
-    return {
+    metadata = {
         "incoming_valid": torch.from_numpy(incoming_valid),
         "incoming_interval_feature": torch.from_numpy(incoming_interval_feature),
         "previous_step_length_m": torch.from_numpy(previous_step_length_m),
         "start_bearing": torch.from_numpy(start_bearing),
-        "turn_angle_rad": torch.from_numpy(turn_angle_rad),
     }
+    if turn_angle_rad is not None:
+        metadata["turn_angle_rad"] = torch.from_numpy(turn_angle_rad)
+    return metadata
+
+
+def _incoming_movement_metadata(
+    prepared,
+    steps,
+    *,
+    step_time_s,
+    max_step_length_m,
+):
+    steps = steps.reset_index(drop=True)
+    outgoing_bearings = steps["start_bearing"].to_numpy(
+        dtype=np.float64, copy=False
+    ) + steps["turn_angle_rad"].to_numpy(dtype=np.float64, copy=False)
+    return _incoming_state_metadata(
+        prepared,
+        steps,
+        step_time_s=step_time_s,
+        max_step_length_m=max_step_length_m,
+        outgoing_bearings=outgoing_bearings,
+    )
 
 
 def predecessors_for_records(records, *, step_time_ns):
@@ -327,6 +352,7 @@ class AllStudyStepSequenceDataset(Dataset):
         alphaearth_gpu_cache=False,
         loss_boundary="none",
         context_splits=None,
+        allow_empty=False,
     ):
         self.include_environment = bool(include_environment)
         self.alphaearth_gpu_cache = bool(alphaearth_gpu_cache)
@@ -521,8 +547,11 @@ class AllStudyStepSequenceDataset(Dataset):
             self.shared_predecessors = {
                 record for record, count in predecessor_counts.items() if count > 1
             }
-        if not self.windows:
-            raise ValueError(f"No {self.target_split!r} sequence windows found for studies={studies!r}")
+        if not self.windows and not allow_empty:
+            raise ValueError(
+                f"No {self.target_split!r} sequence windows found "
+                f"for studies={studies!r}"
+            )
 
     def __len__(self):
         return len(self.windows)
@@ -669,8 +698,139 @@ class AllStudyStepSequenceDataset(Dataset):
         return dataset[0]
 
 
+def _aligned_origin_metadata(datasets, reference_horizon, all_endpoints):
+    reference = datasets[reference_horizon]
+    origins_by_study = {}
+    for window in reference.windows:
+        records = (
+            reference.sequence_records(window)
+            if all_endpoints
+            else (window,)
+        )
+        for record in records:
+            group = AlignedHorizonSequenceDataset._record_group(
+                reference, record
+            )
+            key = (group, record.point_id_start, record.timestamp_ns)
+            origins_by_study.setdefault(group[0], set()).add(key)
+
+    trajectories_by_study = {}
+    for study_id in origins_by_study:
+        study = Study(study_id)
+        trajectories_by_study[study_id] = load_trajectories_csv(
+            study.trajectories_path
+        )
+    origin_features = {horizon: {} for horizon in ALIGNED_HORIZONS}
+    study_static_features = {}
+    study_context_available = {}
+    for horizon, dataset in datasets.items():
+        chips_by_study = {}
+        for chip_idx, metadata in enumerate(dataset.meta):
+            chips_by_study.setdefault(
+                metadata["study_id"], dataset.chips[chip_idx]
+            )
+
+        for study_id, required_keys in origins_by_study.items():
+            trajectories = trajectories_by_study[study_id]
+            chip = chips_by_study.get(study_id)
+            if chip is None:
+                origin_features[horizon].update(
+                    {
+                        key: (torch.zeros(4), torch.zeros(5))
+                        for key in required_keys
+                    }
+                )
+                study_static_features[horizon, study_id] = (
+                    torch.zeros(1),
+                    torch.zeros(1),
+                )
+                study_context_available[horizon, study_id] = False
+                continue
+
+            study_context_available[horizon, study_id] = True
+            plan = chip.plan
+            max_step_length_m = float(chip.step_buffer_m)
+            pixel_size_m = float(chip.pixel_size_m)
+
+            step_time_s = int(plan.step_spec.step_time_s)
+            gap_q = float(plan.step_spec.gap_q)
+            gap_cutoffs = fit_interval_gap_cutoffs(
+                trajectories.loc[trajectories[SET_COL] == "train"],
+                gap_q=gap_q,
+            )
+            prepared = prepare_interval_step_starts(
+                trajectories.loc[
+                    trajectories[SET_COL].isin(dataset.context_splits)
+                ].copy(),
+                step_time_s=step_time_s,
+                gap_q=gap_q,
+                gap_cutoffs=gap_cutoffs,
+            )
+            required_point_ids = {
+                key[1] for key in required_keys
+            }
+            candidates = prepared.loc[
+                prepared[POINT_ID_COL].isin(required_point_ids)
+            ].copy()
+            candidate_keys = [
+                (
+                    (study_id, str(row[INDIVIDUAL_COL])),
+                    int(row[POINT_ID_COL]),
+                    int(pd.Timestamp(row[TIME_COL]).value),
+                )
+                for _, row in candidates.iterrows()
+            ]
+            keep = [key in required_keys for key in candidate_keys]
+            candidates = candidates.loc[keep].reset_index(drop=True)
+            candidate_keys = [
+                key for key, include in zip(candidate_keys, keep) if include
+            ]
+            origins = candidates.rename(
+                columns={
+                    POINT_ID_COL: "point_id_start",
+                    TIME_COL: "timestamp",
+                    LON_COL: "start_lon",
+                    LAT_COL: "start_lat",
+                }
+            )
+            incoming = _incoming_state_metadata(
+                prepared,
+                origins,
+                step_time_s=step_time_s,
+                max_step_length_m=max_step_length_m,
+            )
+            movement = torch.zeros((len(origins), 5), dtype=torch.float32)
+            valid = incoming["incoming_valid"]
+            movement[:, 3] = valid
+            movement[:, 4] = incoming["incoming_interval_feature"]
+            movement[valid, 0] = incoming["start_bearing"][valid].sin()
+            movement[valid, 1] = incoming["start_bearing"][valid].cos()
+            movement[valid, 2] = incoming["previous_step_length_m"][valid].log1p()
+            times = time_features(origins["timestamp"], origins["start_lon"])
+            origin_features[horizon].update(
+                {
+                    key: (times[index], movement[index])
+                    for index, key in enumerate(candidate_keys)
+                }
+            )
+            missing = required_keys - origin_features[horizon].keys()
+            if missing:
+                raise KeyError(
+                    f"aligned origins missing from {horizon} trajectory: "
+                    f"{sorted(missing)[:3]}"
+                )
+            study_static_features[horizon, study_id] = (
+                torch.tensor([math.log(pixel_size_m)], dtype=torch.float32),
+                torch.tensor(
+                    [math.log(step_time_s / 3600.0)], dtype=torch.float32
+                ),
+            )
+
+    return origin_features, study_static_features, study_context_available
+
+
 class AlignedHorizonSequenceDataset(Dataset):
-    """Group existing horizon sequences at each 1-hour forecast origin."""
+    """Group horizon-specific contexts at aligned forecast origins."""
 
     temporal_keys = (
         "target_loc_rowmajor",
@@ -684,6 +844,7 @@ class AlignedHorizonSequenceDataset(Dataset):
         "taxon_node_ids",
         "scale_features",
         "horizon_features",
+        "context_available",
     )
     target_keys = (
         "target_valid",
@@ -695,12 +856,24 @@ class AlignedHorizonSequenceDataset(Dataset):
         "timestamp_end_ns",
     )
 
-    def __init__(self, datasets):
+    def __init__(
+        self,
+        datasets,
+        origin_features,
+        study_static_features,
+        study_context_available,
+        *,
+        reference_horizon="1h",
+        all_endpoints=True,
+    ):
         self.datasets = {
             horizon: datasets[horizon] for horizon in ALIGNED_HORIZONS
         }
-        self.reference = self.datasets["1h"]
+        self.reference_horizon = reference_horizon
+        self.all_endpoints = bool(all_endpoints)
+        self.reference = self.datasets[reference_horizon]
         self.windows = self.reference.windows
+        self.meta = self.reference.meta
         self.sequence_len = self.reference.sequence_len
         self.sequence_lens = {
             horizon: dataset.sequence_len
@@ -713,13 +886,13 @@ class AlignedHorizonSequenceDataset(Dataset):
             horizon: dataset.skipped
             for horizon, dataset in self.datasets.items()
         }
+        self.origin_features = origin_features
+        self.study_static_features = study_static_features
+        self.study_context_available = study_context_available
 
         self.target_records = {}
         self.context_indexes = {}
         self.step_time_ns = {}
-        self.static_features = {}
-        self.default_static_features = {}
-
         for horizon, dataset in self.datasets.items():
             records_by_group = {}
             target_candidates = {}
@@ -731,26 +904,11 @@ class AlignedHorizonSequenceDataset(Dataset):
 
             for group, records in records_by_group.items():
                 first = records[0]
-                meta = dataset.meta[first.chip_idx]
-                step_time_ns = int(meta["step_time_ns"])
-                static = (
-                    torch.tensor(
-                        [
-                            math.log(
-                                float(dataset.chips[first.chip_idx].pixel_size_m)
-                            )
-                        ],
-                        dtype=torch.float32,
-                    ),
-                    torch.tensor(
-                        [math.log(step_time_ns / 3_600_000_000_000)],
-                        dtype=torch.float32,
-                    ),
+                step_time_ns = int(
+                    dataset.meta[first.chip_idx]["step_time_ns"]
                 )
                 self.context_indexes[horizon, group] = _record_index(records)
                 self.step_time_ns[horizon, group] = step_time_ns
-                self.static_features[horizon, group] = static
-                self.default_static_features.setdefault(horizon, static)
 
             self.target_records[horizon] = {
                 key: _choose_record(
@@ -772,7 +930,12 @@ class AlignedHorizonSequenceDataset(Dataset):
         return len(self.windows)
 
     def __getitem__(self, idx):
-        endpoints = self.reference.sequence_records(self.windows[int(idx)])
+        window = self.windows[int(idx)]
+        endpoints = (
+            self.reference.sequence_records(window)
+            if self.all_endpoints
+            else (window,)
+        )
         contexts = {horizon: [] for horizon in ALIGNED_HORIZONS}
         targets = {horizon: [] for horizon in ALIGNED_HORIZONS}
         study_ids = []
@@ -832,7 +995,9 @@ class AlignedHorizonSequenceDataset(Dataset):
                     dtype=torch.long,
                 ),
             }
-            return self._context_from_item(item, final_observed=False), target
+            return self._context_with_query(
+                horizon, group, key, endpoint, item, drop_final=True
+            ), target
 
         index = self.context_indexes.get((horizon, group))
         anchor = (
@@ -844,52 +1009,64 @@ class AlignedHorizonSequenceDataset(Dataset):
                 step_time_ns=self.step_time_ns[horizon, group],
             )
         )
-        context = (
-            self._empty_context(horizon, group, endpoint)
-            if anchor is None
-            else self._context_from_item(
-                dataset.item_for_record(anchor),
-                final_observed=True,
-            )
+        history = None if anchor is None else dataset.item_for_record(anchor)
+        context = self._context_with_query(
+            horizon, group, key, endpoint, history, drop_final=False
         )
         return context, self._empty_target()
 
-    def _context_from_item(self, item, *, final_observed):
-        context = {
-            key: item[key]
-            for key in (*self.temporal_keys, *self.static_keys)
-        }
-        context["observed_mask"] = item["real_mask"].clone()
-        context["observed_mask"][-1] = final_observed
-        if not final_observed:
-            for key in (
-                "target_loc_rowmajor",
-                "next_location_features",
-                "step_duration_features",
-            ):
-                context[key] = context[key].clone()
-                context[key][-1] = 0
-        return context
+    def _context_with_query(
+        self,
+        horizon,
+        group,
+        key,
+        endpoint,
+        history,
+        *,
+        drop_final,
+    ):
+        available = 0 if history is None else len(history["real_mask"])
+        if drop_final:
+            available -= 1
+        history_len = min(available, self.sequence_lens[horizon] - 1)
+        history_slice = slice(available - history_len, available)
+        query_time, query_movement = self.origin_features[horizon][key]
 
-    def _empty_context(self, horizon, group, endpoint):
+        def append_query(field, value):
+            previous = (
+                value.new_empty((0, *value.shape))
+                if history is None
+                else history[field][history_slice]
+            )
+            return torch.cat((previous, value.unsqueeze(0)))
+
+        scale, horizon_feature = self.study_static_features[
+            horizon, group[0]
+        ]
         reference_meta = self.reference.meta[endpoint.chip_idx]
-        scale, horizon_feature = self.static_features.get(
-            (horizon, group),
-            self.default_static_features[horizon],
-        )
         return {
-            "target_loc_rowmajor": torch.zeros(0, dtype=torch.long),
-            "real_mask": torch.zeros(0, dtype=torch.bool),
-            "observed_mask": torch.zeros(0, dtype=torch.bool),
-            "time_features": torch.zeros((0, 4), dtype=torch.float32),
-            "movement_features": torch.zeros((0, 5), dtype=torch.float32),
-            "next_location_features": torch.zeros((0, 3), dtype=torch.float32),
-            "step_duration_features": torch.zeros((0, 1), dtype=torch.float32),
+            "target_loc_rowmajor": append_query(
+                "target_loc_rowmajor", torch.tensor(0, dtype=torch.long)
+            ),
+            "real_mask": torch.ones(history_len + 1, dtype=torch.bool),
+            "time_features": append_query("time_features", query_time),
+            "movement_features": append_query(
+                "movement_features", query_movement
+            ),
+            "next_location_features": append_query(
+                "next_location_features", torch.zeros(3)
+            ),
+            "step_duration_features": append_query(
+                "step_duration_features", torch.zeros(1)
+            ),
             "taxon_node_ids": reference_meta["taxon_node_ids"][
                 endpoint.row_idx
             ],
             "scale_features": scale,
             "horizon_features": horizon_feature,
+            "context_available": torch.tensor(
+                self.study_context_available[horizon, group[0]]
+            ),
         }
 
     @staticmethod
@@ -905,7 +1082,7 @@ class AlignedHorizonSequenceDataset(Dataset):
         }
 
 
-def load_dataset(args, taxonomy, split, context_splits):
+def load_dataset(args, taxonomy, split, context_splits, *, allow_empty=False):
     context_splits = list(context_splits)
     timescale = bench_config.resolve_timescale(args.timescale)
     alphaearth_gpu_cache = args.alphaearth_gpu_cache
@@ -917,6 +1094,7 @@ def load_dataset(args, taxonomy, split, context_splits):
             "encoder": args.encoder,
             "alphaearth_gpu_cache": alphaearth_gpu_cache,
             "loss_boundary": loss_boundary,
+            "allow_empty": allow_empty,
             "studies": list(resolve_study_selection(args.studies)),
             "timescale": args.timescale,
             "split": split,
@@ -942,6 +1120,7 @@ def load_dataset(args, taxonomy, split, context_splits):
         include_environment=args.encoder == "spatial",
         alphaearth_gpu_cache=alphaearth_gpu_cache,
         loss_boundary=loss_boundary,
+        allow_empty=allow_empty,
     )
     if cache_path is not None:
         atomic_torch_save(cache_path, dataset)
@@ -949,7 +1128,15 @@ def load_dataset(args, taxonomy, split, context_splits):
     return dataset
 
 
-def load_aligned_dataset(args, taxonomy, split, context_splits):
+def load_aligned_dataset(
+    args,
+    taxonomy,
+    split,
+    context_splits,
+    *,
+    reference_horizon="1h",
+    all_endpoints=True,
+):
     datasets = {}
     for horizon in ALIGNED_HORIZONS:
         horizon_args = copy(args)
@@ -960,8 +1147,23 @@ def load_aligned_dataset(args, taxonomy, split, context_splits):
             taxonomy,
             split,
             context_splits,
+            allow_empty=horizon != reference_horizon,
         )
-    return AlignedHorizonSequenceDataset(datasets)
+    (
+        origin_features,
+        study_static_features,
+        study_context_available,
+    ) = _aligned_origin_metadata(
+        datasets, reference_horizon, all_endpoints
+    )
+    return AlignedHorizonSequenceDataset(
+        datasets,
+        origin_features,
+        study_static_features,
+        study_context_available,
+        reference_horizon=reference_horizon,
+        all_endpoints=all_endpoints,
+    )
 
 
 def collate_step_sequences(items):
@@ -1068,10 +1270,7 @@ def collate_aligned_horizon_sequences(items):
             for context in item["contexts"][horizon]
         ]
         contexts = {}
-        for key in (
-            *AlignedHorizonSequenceDataset.temporal_keys,
-            "observed_mask",
-        ):
+        for key in AlignedHorizonSequenceDataset.temporal_keys:
             padded = pad_sequence(
                 [context[key] for context in flat_contexts],
                 batch_first=True,

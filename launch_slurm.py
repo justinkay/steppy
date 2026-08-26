@@ -34,7 +34,9 @@ def parse_args():
         choices=TIMESCALES,
         default=list(TIMESCALES),
     )
-    parser.add_argument("--unified", action="store_true")
+    models = parser.add_mutually_exclusive_group()
+    models.add_argument("--unified", action="store_true")
+    models.add_argument("--aligned-horizons", action="store_true")
     parser.add_argument("--fresh", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("train_args", nargs=argparse.REMAINDER)
@@ -121,11 +123,17 @@ def main():
     if len(set(args.timescales)) != len(args.timescales):
         raise SystemExit("--timescales must not contain duplicates")
 
-    if args.unified:
+    aligned = bool(getattr(args, "aligned_horizons", False))
+    if aligned and tuple(args.timescales) != TIMESCALES:
+        raise SystemExit(
+            "--aligned-horizons requires --timescales 1h 12h 1d 7d"
+        )
+    if args.unified or aligned:
+        label = "aligned" if aligned else "unified"
         run_specs = [
             (
-                "unified",
-                run_root / f"{args.job_name}_unified",
+                label,
+                run_root / f"{args.job_name}_{label}",
                 ["--timescales", *args.timescales],
             )
         ]
@@ -152,12 +160,14 @@ def main():
                 if run_dir.exists() and any(run_dir.iterdir()):
                     raise SystemExit(f"run dir exists but has no checkpoint: {run_dir}")
         train_args.append("--resume-latest")
+        model_config = (
+            "movement-only-aligned.yaml"
+            if aligned
+            else "movement-only-unified.yaml"
+        )
         model_args = (
-            [
-                "--model-config",
-                repo_dir / "configs/models/movement-only-unified.yaml",
-            ]
-            if args.unified
+            ["--model-config", repo_dir / "configs/models" / model_config]
+            if args.unified or aligned
             else []
         )
         command = [

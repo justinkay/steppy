@@ -218,7 +218,7 @@ def make_aligned_sequence_datasets():
                     torch.arange(12, dtype=torch.float32).reshape(3, 4)
                     + 100 * horizon_index
                 ),
-                "taxon_node_ids": torch.arange(21).reshape(3, 7),
+                "taxon_node_ids": torch.arange(7).repeat(3, 1),
                 "target_loc_rowmajor": (
                     torch.arange(3) + 10 * (horizon_index + 1)
                 ),
@@ -239,6 +239,54 @@ def make_aligned_sequence_datasets():
         records_by_horizon[horizon] = records
 
     return datasets, records_by_horizon
+
+
+def make_aligned_dataset(
+    datasets, records_by_horizon, *, reference_horizon="1h", all_endpoints=True
+):
+    origin_features = {horizon: {} for horizon in ALIGNED_HORIZONS}
+    static_features = {}
+    context_available = {}
+    reference_records = records_by_horizon[reference_horizon]
+    for horizon in ALIGNED_HORIZONS:
+        dataset = datasets[horizon]
+        metadata = dataset.meta[0]
+        for endpoint in reference_records:
+            row = endpoint.row_idx
+            bearing = metadata["start_bearing"][row]
+            previous_length = metadata["previous_step_length_m"][row]
+            valid = metadata["incoming_valid"][row]
+            movement = torch.tensor(
+                [
+                    bearing.sin() if valid else 0.0,
+                    bearing.cos() if valid else 0.0,
+                    previous_length.log1p() if valid else 0.0,
+                    float(valid),
+                    metadata["incoming_interval_feature"][row],
+                ]
+            )
+            key = (
+                ("study", "animal"),
+                endpoint.point_id_start,
+                endpoint.timestamp_ns,
+            )
+            origin_features[horizon][key] = (
+                metadata["time_features"][row],
+                movement,
+            )
+        static_features[horizon, "study"] = (
+            torch.tensor([math.log(dataset.chips[0].pixel_size_m)]),
+            torch.tensor([math.log(HORIZON_HOURS[horizon])]),
+        )
+        context_available[horizon, "study"] = True
+    return AlignedHorizonSequenceDataset(
+        datasets,
+        origin_features,
+        static_features,
+        context_available,
+        reference_horizon=reference_horizon,
+        all_endpoints=all_endpoints,
+    )
 
 
 class IncomingMovementTest(unittest.TestCase):
@@ -542,7 +590,7 @@ class AlignedHorizonSequenceDatasetTest(unittest.TestCase):
 
     def test_valid_targets_reuse_exact_independent_sequences(self):
         datasets, records_by_horizon = make_aligned_sequence_datasets()
-        aligned = AlignedHorizonSequenceDataset(datasets)
+        aligned = make_aligned_dataset(datasets, records_by_horizon)
         item = aligned[2]
 
         torch.testing.assert_close(
@@ -561,6 +609,7 @@ class AlignedHorizonSequenceDatasetTest(unittest.TestCase):
                 context = item["contexts"][horizon][endpoint_index]
                 target = item["targets"][horizon][endpoint_index]
 
+                self.assertTrue(context["context_available"])
                 self.assertTrue(target["target_valid"])
                 self.assertEqual(
                     int(target["point_id_end"]),
@@ -596,9 +645,6 @@ class AlignedHorizonSequenceDatasetTest(unittest.TestCase):
                     "horizon_features",
                 ):
                     torch.testing.assert_close(context[field], independent[field])
-                observed = independent["real_mask"].clone()
-                observed[-1] = False
-                torch.testing.assert_close(context["observed_mask"], observed)
 
                 for field in (
                     "target_loc_rowmajor",
@@ -608,6 +654,39 @@ class AlignedHorizonSequenceDatasetTest(unittest.TestCase):
                     expected = independent[field].clone()
                     expected[-1] = 0
                     torch.testing.assert_close(context[field], expected)
+
+    def test_final_endpoint_mode_matches_last_packed_endpoint(self):
+        datasets, records_by_horizon = make_aligned_sequence_datasets()
+        full = make_aligned_dataset(datasets, records_by_horizon)
+        final = make_aligned_dataset(
+            datasets, records_by_horizon, all_endpoints=False
+        )
+        full_item = full[2]
+        final_item = final[2]
+
+        torch.testing.assert_close(
+            final_item["point_id_start"],
+            full_item["point_id_start"][-1:],
+        )
+        torch.testing.assert_close(
+            final_item["timestamp_ns"],
+            full_item["timestamp_ns"][-1:],
+        )
+        self.assertEqual(final_item["study_id"], full_item["study_id"][-1:])
+        for horizon in ALIGNED_HORIZONS:
+            for key in (
+                *AlignedHorizonSequenceDataset.temporal_keys,
+                *AlignedHorizonSequenceDataset.static_keys,
+            ):
+                torch.testing.assert_close(
+                    final_item["contexts"][horizon][0][key],
+                    full_item["contexts"][horizon][-1][key],
+                )
+            for key in AlignedHorizonSequenceDataset.target_keys:
+                torch.testing.assert_close(
+                    final_item["targets"][horizon][0][key],
+                    full_item["targets"][horizon][-1][key],
+                )
 
     def test_missing_target_keeps_walked_back_context_and_masks_target(self):
         datasets, records_by_horizon = make_aligned_sequence_datasets()
@@ -622,7 +701,7 @@ class AlignedHorizonSequenceDatasetTest(unittest.TestCase):
             remaining,
             step_time_ns=HORIZON_HOURS["7d"] * 3_600_000_000_000,
         )
-        aligned = AlignedHorizonSequenceDataset(datasets)
+        aligned = make_aligned_dataset(datasets, records_by_horizon)
         item = aligned[2]
 
         target = item["targets"]["7d"][1]
@@ -639,12 +718,39 @@ class AlignedHorizonSequenceDatasetTest(unittest.TestCase):
         independent = datasets["7d"].item_for_record(anchor)
 
         context = item["contexts"]["7d"][1]
+        self.assertTrue(context["context_available"])
+        self.assertEqual(len(context["real_mask"]), 2)
         for field in AlignedHorizonSequenceDataset.temporal_keys:
-            torch.testing.assert_close(context[field], independent[field])
+            torch.testing.assert_close(context[field][:-1], independent[field])
+        self.assertTrue(context["real_mask"][-1])
+        self.assertEqual(int(context["target_loc_rowmajor"][-1]), 0)
         torch.testing.assert_close(
-            context["observed_mask"],
-            independent["real_mask"],
+            context["next_location_features"][-1], torch.zeros(3)
         )
+        torch.testing.assert_close(
+            context["step_duration_features"][-1], torch.zeros(1)
+        )
+
+    def test_unavailable_horizon_context_is_explicitly_marked(self):
+        datasets, records_by_horizon = make_aligned_sequence_datasets()
+        datasets["7d"].windows = []
+        datasets["7d"].prev_records = {}
+        aligned = make_aligned_dataset(datasets, records_by_horizon)
+        aligned.study_context_available["7d", "study"] = False
+        aligned.study_static_features["7d", "study"] = (
+            torch.zeros(1),
+            torch.zeros(1),
+        )
+        item = aligned[2]
+
+        for context in item["contexts"]["7d"]:
+            self.assertFalse(context["context_available"])
+            torch.testing.assert_close(
+                context["scale_features"], torch.zeros(1)
+            )
+        batch = collate_aligned_horizon_sequences([item])
+        available = batch["contexts"]["7d"]["context_available"]
+        self.assertFalse(available[batch["endpoint_mask"]].any())
 
     def test_missing_target_before_history_returns_empty_context(self):
         datasets, records_by_horizon = make_aligned_sequence_datasets()
@@ -654,20 +760,22 @@ class AlignedHorizonSequenceDatasetTest(unittest.TestCase):
             remaining,
             step_time_ns=HORIZON_HOURS["7d"] * 3_600_000_000_000,
         )
-        aligned = AlignedHorizonSequenceDataset(datasets)
+        aligned = make_aligned_dataset(datasets, records_by_horizon)
         item = aligned[0]
 
         self.assertFalse(item["targets"]["7d"][0]["target_valid"])
-        self.assertEqual(item["contexts"]["7d"][0]["real_mask"].numel(), 0)
+        context = item["contexts"]["7d"][0]
+        torch.testing.assert_close(context["real_mask"], torch.tensor([True]))
+        self.assertEqual(int(context["target_loc_rowmajor"][-1]), 0)
         batch = collate_aligned_horizon_sequences([item])
         self.assertEqual(
             batch["contexts"]["7d"]["real_mask"].shape,
-            (1, 1, 0),
+            (1, 1, 1),
         )
 
     def test_collator_preserves_endpoint_and_horizon_axes(self):
-        datasets, _ = make_aligned_sequence_datasets()
-        aligned = AlignedHorizonSequenceDataset(datasets)
+        datasets, records_by_horizon = make_aligned_sequence_datasets()
+        aligned = make_aligned_dataset(datasets, records_by_horizon)
         batch = collate_aligned_horizon_sequences([aligned[0], aligned[2]])
 
         self.assertEqual(batch["horizons"], ALIGNED_HORIZONS)
@@ -691,6 +799,10 @@ class AlignedHorizonSequenceDatasetTest(unittest.TestCase):
             self.assertEqual(context["movement_features"].shape[-1], 5)
             self.assertEqual(context["taxon_node_ids"].shape, (2, 3, 7))
             self.assertEqual(target["target_valid"].shape, (2, 3))
+            torch.testing.assert_close(
+                context["context_available"],
+                batch["endpoint_mask"],
+            )
             torch.testing.assert_close(
                 target["target_valid"],
                 batch["endpoint_mask"],
