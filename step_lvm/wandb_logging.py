@@ -1,5 +1,6 @@
 import fcntl
 import hashlib
+import json
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -378,52 +379,116 @@ def log_full_evaluation_result(config, result, lock_path):
     project = config.get("wandb_project")
     if not project:
         return
-    try:
-        manifest_sha256 = result["validation_manifest_sha256"]
-        run_id = hashlib.sha256(
-            (
-                f"{config['validation_wandb_id']}:"
-                f"{result['checkpoint_sha256']}:{result['version']}:"
-                f"{result['geometry']}:{manifest_sha256}"
-                + (f":{result['timescale']}" if config.get("timescales") else "")
-            ).encode()
-        ).hexdigest()[:16]
-        lock_path = Path(lock_path)
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        with lock_path.open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            with wandb.init(
-                entity=config.get("wandb_entity"),
-                project=f"{project}-results",
-                id=run_id,
-                resume="allow",
-                name=Path(config["run_dir"]).name,
-                job_type="final-evaluation",
-                tags=(
-                    "final",
-                    f"timescale-{result['timescale']}",
-                    Path(config["validation_manifest"]).stem,
-                    f"manifest-{manifest_sha256[:8]}",
+    cohorts = {
+        split: {
+            key: split_result["common"][key]
+            for key in (
+                "num_points",
+                "num_studies",
+                "cohort_sha256",
+                "source_metrics_sha256",
+            )
+        }
+        for split, split_result in result["splits"].items()
+    }
+    evaluation_set_id = hashlib.sha256(
+        json.dumps(
+            {
+                "version": result["version"],
+                "geometry": result["geometry"],
+                "timescale": result["timescale"],
+                "cohorts": cohorts,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()[:16]
+    manifest_sha256 = result["validation_manifest_sha256"]
+    model_name = Path(config["run_dir"]).name
+    common_config = {
+        "timescale": result["timescale"],
+        "evaluation_set_id": evaluation_set_id,
+        "evaluation_cohorts": cohorts,
+        "full_evaluation_version": result["version"],
+        "geometry": result["geometry"],
+    }
+    methods = next(iter(result["splits"].values()))["common"]["methods"]
+    lock_path = Path(lock_path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for method in methods:
+            is_model = method == "step_lvm"
+            run_id = hashlib.sha256(
+                (
+                    f"model:{config['validation_wandb_id']}:"
+                    f"{result['checkpoint_sha256']}:{evaluation_set_id}"
+                    if is_model
+                    else f"baseline:{method}:{evaluation_set_id}"
+                ).encode()
+            ).hexdigest()[:16]
+            name = (
+                f"{model_name}-{result['timescale']}"
+                if is_model and config.get("timescales")
+                else model_name if is_model else f"{method}-{result['timescale']}"
+            )
+            tags = [
+                "final",
+                f"timescale-{result['timescale']}",
+                f"evaluation-set-{evaluation_set_id[:8]}",
+            ]
+            run_config = {
+                **common_config,
+                "method": method,
+                "model_variant": (
+                    "unified"
+                    if is_model and config.get("timescales")
+                    else "specialist" if is_model else "baseline"
                 ),
-                config={
-                    "model": Path(config["run_dir"]).name,
-                    "timescale": result["timescale"],
-                    "checkpoint_step": result["step"],
-                    "checkpoint_sha256": result["checkpoint_sha256"],
-                    "validation_mean_loss": result["mean_loss"],
-                    "validation_manifest": config.get("validation_manifest"),
-                    "validation_manifest_sha256": manifest_sha256,
-                    "full_evaluation_version": result["version"],
-                    "geometry": result["geometry"],
-                },
-            ) as run:
-                metrics = {}
-                for split, split_result in result["splits"].items():
-                    metrics[f"final/{split}/normalized_energy"] = split_result[
-                        "common"
-                    ]["methods"]["step_lvm"][
-                        "normalized_study_macro_energy"
-                    ]
-                run.log(metrics)
-    except Exception as exc:
-        print(f"W&B full-evaluation logging failed: {exc}")
+            }
+            if is_model:
+                tags.extend(
+                    (
+                        Path(config["validation_manifest"]).stem,
+                        f"manifest-{manifest_sha256[:8]}",
+                    )
+                )
+                run_config.update(
+                    {
+                        "model": model_name,
+                        "checkpoint_step": result["step"],
+                        "checkpoint_sha256": result["checkpoint_sha256"],
+                        "validation_mean_loss": result["mean_loss"],
+                        "validation_manifest": config.get("validation_manifest"),
+                        "validation_manifest_sha256": manifest_sha256,
+                    }
+                )
+            else:
+                tags.append("baseline")
+                run_config.update(
+                    {
+                        "model": method,
+                        "baseline_source": result["baseline_sources"][method],
+                    }
+                )
+            metrics = {
+                f"final/{split}/normalized_energy": split_result["common"][
+                    "methods"
+                ][method]["normalized_study_macro_energy"]
+                for split, split_result in result["splits"].items()
+            }
+            try:
+                with wandb.init(
+                    entity=config.get("wandb_entity"),
+                    project=f"{project}-results",
+                    id=run_id,
+                    resume="never",
+                    name=name,
+                    group=evaluation_set_id,
+                    job_type=("final-evaluation" if is_model else "final-baseline"),
+                    tags=tags,
+                    config=run_config,
+                ) as run:
+                    run.log(metrics)
+            except Exception as exc:
+                print(f"W&B full-evaluation logging failed for {method}: {exc}")

@@ -1,5 +1,6 @@
 from bisect import bisect_left
 from collections import Counter
+from copy import copy
 from dataclasses import dataclass, replace
 import hashlib
 import json
@@ -47,6 +48,7 @@ os.environ.setdefault("CPL_LOG", os.devnull)
 
 
 TAXON_COL = "individual-taxon-canonical-name"
+ALIGNED_HORIZONS = ("1h", "12h", "1d", "7d")
 
 DATASET_CACHE_VERSION = 15
 
@@ -248,6 +250,47 @@ def predecessors_for_records(records, *, step_time_ns):
             ),
         )
     return predecessor
+
+
+def _record_index(records):
+    ordered = sorted(records, key=lambda r: (r.timestamp_ns, r.point_id_start))
+    records_by_endpoint = {}
+    records_by_end_time = {}
+    for record in ordered:
+        records_by_endpoint.setdefault(
+            (record.burst_id, record.point_id_end, record.timestamp_end_ns), []
+        ).append(record)
+        records_by_end_time.setdefault(record.timestamp_end_ns, []).append(record)
+    return records_by_endpoint, records_by_end_time, sorted(records_by_end_time)
+
+
+def _choose_record(candidates, step_time_ns):
+    return min(
+        candidates,
+        key=lambda candidate: (
+            abs(
+                candidate.timestamp_end_ns
+                - candidate.timestamp_ns
+                - step_time_ns
+            ),
+            -candidate.timestamp_ns,
+            candidate.point_id_start,
+        ),
+    )
+
+
+def predecessor_for_boundary(index, boundary, *, step_time_ns):
+    """Return the same predecessor choice used for an existing record boundary."""
+    records_by_endpoint, records_by_end_time, end_times = index
+    candidates = records_by_endpoint.get(
+        (boundary.burst_id, boundary.point_id_start, boundary.timestamp_ns), []
+    )
+    if not candidates:
+        insert = bisect_left(end_times, boundary.timestamp_ns)
+        if insert == 0:
+            return None
+        candidates = records_by_end_time[end_times[insert - 1]]
+    return _choose_record(candidates, step_time_ns)
 
 
 def loss_boundary_mask(window, mode, shared_predecessors=()):
@@ -610,6 +653,257 @@ class AllStudyStepSequenceDataset(Dataset):
                 item["map_valid"] = env_valid.contiguous()
         return item
 
+    def sequence_records(self, record):
+        """Return the same backward record walk used by __getitem__."""
+        window = []
+        while record is not None and len(window) < self.sequence_len:
+            window.append(record)
+            record = self.prev_records[record]
+        window.reverse()
+        return window
+
+    def item_for_record(self, record):
+        """Materialize an arbitrary record through the unchanged item path."""
+        dataset = copy(self)
+        dataset.windows = (record,)
+        return dataset[0]
+
+
+class AlignedHorizonSequenceDataset(Dataset):
+    """Group existing horizon sequences at each 1-hour forecast origin."""
+
+    temporal_keys = (
+        "target_loc_rowmajor",
+        "real_mask",
+        "time_features",
+        "movement_features",
+        "next_location_features",
+        "step_duration_features",
+    )
+    static_keys = (
+        "taxon_node_ids",
+        "scale_features",
+        "horizon_features",
+    )
+    target_keys = (
+        "target_valid",
+        "target_loc_rowmajor",
+        "target_xy_m",
+        "next_location_features",
+        "step_duration_features",
+        "point_id_end",
+        "timestamp_end_ns",
+    )
+
+    def __init__(self, datasets):
+        self.datasets = {
+            horizon: datasets[horizon] for horizon in ALIGNED_HORIZONS
+        }
+        self.reference = self.datasets["1h"]
+        self.windows = self.reference.windows
+        self.sequence_len = self.reference.sequence_len
+        self.sequence_lens = {
+            horizon: dataset.sequence_len
+            for horizon, dataset in self.datasets.items()
+        }
+        self.band_ids = self.reference.band_ids
+        self.output_hw = self.reference.output_hw
+        self.study_ids = self.reference.study_ids
+        self.skipped = {
+            horizon: dataset.skipped
+            for horizon, dataset in self.datasets.items()
+        }
+
+        self.target_records = {}
+        self.context_indexes = {}
+        self.step_time_ns = {}
+        self.static_features = {}
+        self.default_static_features = {}
+
+        for horizon, dataset in self.datasets.items():
+            records_by_group = {}
+            target_candidates = {}
+            for record in dataset.prev_records:
+                group = self._record_group(dataset, record)
+                records_by_group.setdefault(group, []).append(record)
+                key = (group, record.point_id_start, record.timestamp_ns)
+                target_candidates.setdefault(key, []).append(record)
+
+            for group, records in records_by_group.items():
+                first = records[0]
+                meta = dataset.meta[first.chip_idx]
+                step_time_ns = int(meta["step_time_ns"])
+                static = (
+                    torch.tensor(
+                        [
+                            math.log(
+                                float(dataset.chips[first.chip_idx].pixel_size_m)
+                            )
+                        ],
+                        dtype=torch.float32,
+                    ),
+                    torch.tensor(
+                        [math.log(step_time_ns / 3_600_000_000_000)],
+                        dtype=torch.float32,
+                    ),
+                )
+                self.context_indexes[horizon, group] = _record_index(records)
+                self.step_time_ns[horizon, group] = step_time_ns
+                self.static_features[horizon, group] = static
+                self.default_static_features.setdefault(horizon, static)
+
+            self.target_records[horizon] = {
+                key: _choose_record(
+                    candidates,
+                    self.step_time_ns[horizon, key[0]],
+                )
+                for key, candidates in target_candidates.items()
+            }
+
+    @staticmethod
+    def _record_group(dataset, record):
+        meta = dataset.meta[record.chip_idx]
+        return (
+            meta["study_id"],
+            meta["individual_id"][record.row_idx],
+        )
+
+    def __len__(self):
+        return len(self.windows)
+
+    def __getitem__(self, idx):
+        endpoints = self.reference.sequence_records(self.windows[int(idx)])
+        contexts = {horizon: [] for horizon in ALIGNED_HORIZONS}
+        targets = {horizon: [] for horizon in ALIGNED_HORIZONS}
+        study_ids = []
+        individual_ids = []
+
+        for endpoint in endpoints:
+            group = self._record_group(self.reference, endpoint)
+            study_ids.append(group[0])
+            individual_ids.append(group[1])
+            key = (group, endpoint.point_id_start, endpoint.timestamp_ns)
+            for horizon in ALIGNED_HORIZONS:
+                context, target = self._context_and_target(
+                    horizon,
+                    group,
+                    key,
+                    endpoint,
+                )
+                contexts[horizon].append(context)
+                targets[horizon].append(target)
+
+        return {
+            "point_id_start": torch.tensor(
+                [record.point_id_start for record in endpoints],
+                dtype=torch.long,
+            ),
+            "timestamp_ns": torch.tensor(
+                [record.timestamp_ns for record in endpoints],
+                dtype=torch.long,
+            ),
+            "study_id": study_ids,
+            "individual_id": individual_ids,
+            "contexts": contexts,
+            "targets": targets,
+        }
+
+    def _context_and_target(self, horizon, group, key, endpoint):
+        dataset = self.datasets[horizon]
+        target_record = self.target_records[horizon].get(key)
+        if target_record is not None:
+            item = dataset.item_for_record(target_record)
+            target = {
+                "target_valid": torch.tensor(True),
+                "target_loc_rowmajor": item["target_loc_rowmajor"][-1].clone(),
+                "target_xy_m": item["target_xy_m"].clone(),
+                "next_location_features": item["next_location_features"][
+                    -1
+                ].clone(),
+                "step_duration_features": item["step_duration_features"][
+                    -1
+                ].clone(),
+                "point_id_end": torch.tensor(
+                    target_record.point_id_end,
+                    dtype=torch.long,
+                ),
+                "timestamp_end_ns": torch.tensor(
+                    target_record.timestamp_end_ns,
+                    dtype=torch.long,
+                ),
+            }
+            return self._context_from_item(item, final_observed=False), target
+
+        index = self.context_indexes.get((horizon, group))
+        anchor = (
+            None
+            if index is None
+            else predecessor_for_boundary(
+                index,
+                endpoint,
+                step_time_ns=self.step_time_ns[horizon, group],
+            )
+        )
+        context = (
+            self._empty_context(horizon, group, endpoint)
+            if anchor is None
+            else self._context_from_item(
+                dataset.item_for_record(anchor),
+                final_observed=True,
+            )
+        )
+        return context, self._empty_target()
+
+    def _context_from_item(self, item, *, final_observed):
+        context = {
+            key: item[key]
+            for key in (*self.temporal_keys, *self.static_keys)
+        }
+        context["observed_mask"] = item["real_mask"].clone()
+        context["observed_mask"][-1] = final_observed
+        if not final_observed:
+            for key in (
+                "target_loc_rowmajor",
+                "next_location_features",
+                "step_duration_features",
+            ):
+                context[key] = context[key].clone()
+                context[key][-1] = 0
+        return context
+
+    def _empty_context(self, horizon, group, endpoint):
+        reference_meta = self.reference.meta[endpoint.chip_idx]
+        scale, horizon_feature = self.static_features.get(
+            (horizon, group),
+            self.default_static_features[horizon],
+        )
+        return {
+            "target_loc_rowmajor": torch.zeros(0, dtype=torch.long),
+            "real_mask": torch.zeros(0, dtype=torch.bool),
+            "observed_mask": torch.zeros(0, dtype=torch.bool),
+            "time_features": torch.zeros((0, 4), dtype=torch.float32),
+            "movement_features": torch.zeros((0, 5), dtype=torch.float32),
+            "next_location_features": torch.zeros((0, 3), dtype=torch.float32),
+            "step_duration_features": torch.zeros((0, 1), dtype=torch.float32),
+            "taxon_node_ids": reference_meta["taxon_node_ids"][
+                endpoint.row_idx
+            ],
+            "scale_features": scale,
+            "horizon_features": horizon_feature,
+        }
+
+    @staticmethod
+    def _empty_target():
+        return {
+            "target_valid": torch.tensor(False),
+            "target_loc_rowmajor": torch.tensor(0, dtype=torch.long),
+            "target_xy_m": torch.zeros(2, dtype=torch.float64),
+            "next_location_features": torch.zeros(3, dtype=torch.float32),
+            "step_duration_features": torch.zeros(1, dtype=torch.float32),
+            "point_id_end": torch.tensor(-1, dtype=torch.long),
+            "timestamp_end_ns": torch.tensor(-1, dtype=torch.long),
+        }
+
 
 def load_dataset(args, taxonomy, split, context_splits):
     context_splits = list(context_splits)
@@ -653,6 +947,21 @@ def load_dataset(args, taxonomy, split, context_splits):
         atomic_torch_save(cache_path, dataset)
         print(f"saved dataset cache: {cache_path}")
     return dataset
+
+
+def load_aligned_dataset(args, taxonomy, split, context_splits):
+    datasets = {}
+    for horizon in ALIGNED_HORIZONS:
+        horizon_args = copy(args)
+        horizon_args.timescale = horizon
+        horizon_args.sequence_len = args.sequence_lens[horizon]
+        datasets[horizon] = load_dataset(
+            horizon_args,
+            taxonomy,
+            split,
+            context_splits,
+        )
+    return AlignedHorizonSequenceDataset(datasets)
 
 
 def collate_step_sequences(items):
@@ -710,4 +1019,104 @@ def collate_step_sequences(items):
         for item in items
     ]
     batch["band_ids"] = items[0]["band_ids"]
+    return batch
+
+
+def collate_aligned_horizon_sequences(items):
+    endpoint_counts = [len(item["point_id_start"]) for item in items]
+    max_endpoints = max(endpoint_counts)
+    endpoint_mask = torch.arange(max_endpoints)[None] < torch.tensor(
+        endpoint_counts
+    )[:, None]
+    batch = {
+        "horizons": ALIGNED_HORIZONS,
+        "endpoint_mask": endpoint_mask,
+        "point_id_start": pad_sequence(
+            [item["point_id_start"] for item in items],
+            batch_first=True,
+            padding_value=-1,
+        ),
+        "timestamp_ns": pad_sequence(
+            [item["timestamp_ns"] for item in items],
+            batch_first=True,
+            padding_value=-1,
+        ),
+        "study_id": [
+            item["study_id"]
+            + [""] * (max_endpoints - len(item["study_id"]))
+            for item in items
+        ],
+        "individual_id": [
+            item["individual_id"]
+            + [""] * (max_endpoints - len(item["individual_id"]))
+            for item in items
+        ],
+        "contexts": {},
+        "targets": {},
+    }
+
+    endpoint_slices = []
+    start = 0
+    for count in endpoint_counts:
+        endpoint_slices.append(slice(start, start + count))
+        start += count
+
+    for horizon in ALIGNED_HORIZONS:
+        flat_contexts = [
+            context
+            for item in items
+            for context in item["contexts"][horizon]
+        ]
+        contexts = {}
+        for key in (
+            *AlignedHorizonSequenceDataset.temporal_keys,
+            "observed_mask",
+        ):
+            padded = pad_sequence(
+                [context[key] for context in flat_contexts],
+                batch_first=True,
+            )
+            values = padded.new_zeros(
+                (len(items), max_endpoints, *padded.shape[1:])
+            )
+            for batch_index, endpoint_slice in enumerate(endpoint_slices):
+                values[batch_index, : endpoint_counts[batch_index]] = padded[
+                    endpoint_slice
+                ]
+            contexts[key] = values
+
+        for key in AlignedHorizonSequenceDataset.static_keys:
+            stacked = torch.stack(
+                [context[key] for context in flat_contexts]
+            )
+            values = stacked.new_zeros(
+                (len(items), max_endpoints, *stacked.shape[1:])
+            )
+            for batch_index, endpoint_slice in enumerate(endpoint_slices):
+                values[batch_index, : endpoint_counts[batch_index]] = stacked[
+                    endpoint_slice
+                ]
+            contexts[key] = values
+        batch["contexts"][horizon] = contexts
+
+        flat_targets = [
+            target
+            for item in items
+            for target in item["targets"][horizon]
+        ]
+        targets = {}
+        for key in AlignedHorizonSequenceDataset.target_keys:
+            stacked = torch.stack([target[key] for target in flat_targets])
+            fill_value = -1 if key in ("point_id_end", "timestamp_end_ns") else 0
+            values = stacked.new_full(
+                (len(items), max_endpoints, *stacked.shape[1:]),
+                fill_value,
+            )
+            for batch_index, endpoint_slice in enumerate(endpoint_slices):
+                values[batch_index, : endpoint_counts[batch_index]] = stacked[
+                    endpoint_slice
+                ]
+            targets[key] = values
+        batch["targets"][horizon] = targets
+
     return batch

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import tempfile
 import unittest
@@ -176,7 +177,7 @@ class FullEvaluateTest(unittest.TestCase):
                 (run_dir / "full_evaluation/12h/step_42/manifest.json").exists()
             )
 
-    def test_final_results_are_logged_to_history(self):
+    def test_final_model_and_baseline_results_are_logged_to_history(self):
         result = {
             "version": VERSION,
             "step": 42,
@@ -185,16 +186,42 @@ class FullEvaluateTest(unittest.TestCase):
             "validation_manifest_sha256": "validation",
             "mean_loss": 1.5,
             "timescale": "12h",
+            "baseline_sources": {
+                "baseline_nomove": {"method": "baseline_nomove"}
+            },
             "splits": {
                 "test_temporal": {
                     "common": {
+                        "num_points": 10,
+                        "num_studies": 2,
+                        "cohort_sha256": "temporal-cohort",
+                        "source_metrics_sha256": "temporal-sources",
                         "methods": {
                             "step_lvm": {
                                 "normalized_study_macro_energy": 0.8
-                            }
-                        }
+                            },
+                            "baseline_nomove": {
+                                "normalized_study_macro_energy": 1.0
+                            },
+                        },
                     }
-                }
+                },
+                "test_individual": {
+                    "common": {
+                        "num_points": 8,
+                        "num_studies": 2,
+                        "cohort_sha256": "individual-cohort",
+                        "source_metrics_sha256": "individual-sources",
+                        "methods": {
+                            "step_lvm": {
+                                "normalized_study_macro_energy": 0.9
+                            },
+                            "baseline_nomove": {
+                                "normalized_study_macro_energy": 1.0
+                            },
+                        },
+                    }
+                },
             },
         }
         config = {
@@ -204,21 +231,65 @@ class FullEvaluateTest(unittest.TestCase):
             "run_dir": "/runs/example",
             "validation_manifest": "manifest.json",
         }
-        run = MagicMock()
-        context = MagicMock()
-        context.__enter__.return_value = run
+        model_run = MagicMock()
+        model_context = MagicMock()
+        model_context.__enter__.return_value = model_run
+        baseline_run = MagicMock()
+        baseline_context = MagicMock()
+        baseline_context.__enter__.return_value = baseline_run
 
         with tempfile.TemporaryDirectory() as directory, patch(
-            "step_lvm.wandb_logging.wandb.init", return_value=context
-        ):
+            "step_lvm.wandb_logging.wandb.init",
+            side_effect=(model_context, baseline_context),
+        ) as init:
             log_full_evaluation_result(
                 config, result, Path(directory) / "wandb.lock"
             )
 
-        run.log.assert_called_once_with(
-            {"final/test_temporal/normalized_energy": 0.8}
+        model_call, baseline_call = init.call_args_list
+        self.assertEqual(model_call.kwargs["resume"], "never")
+        self.assertEqual(model_call.kwargs["job_type"], "final-evaluation")
+        self.assertEqual(model_call.kwargs["config"]["method"], "step_lvm")
+        self.assertEqual(
+            model_call.kwargs["config"]["model_variant"], "specialist"
         )
-        run.summary.update.assert_not_called()
+        self.assertEqual(baseline_call.kwargs["resume"], "never")
+        self.assertEqual(baseline_call.kwargs["job_type"], "final-baseline")
+        self.assertEqual(
+            baseline_call.kwargs["config"]["method"], "baseline_nomove"
+        )
+        self.assertEqual(
+            baseline_call.kwargs["config"]["model_variant"], "baseline"
+        )
+        self.assertEqual(model_call.kwargs["group"], baseline_call.kwargs["group"])
+        expected_group = hashlib.sha256(
+            json.dumps(
+                {
+                    "version": VERSION,
+                    "geometry": LOCAL_GEOMETRY,
+                    "timescale": "12h",
+                    "cohorts": model_call.kwargs["config"]["evaluation_cohorts"],
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest()[:16]
+        self.assertEqual(model_call.kwargs["group"], expected_group)
+        self.assertNotEqual(model_call.kwargs["id"], baseline_call.kwargs["id"])
+        model_run.log.assert_called_once_with(
+            {
+                "final/test_temporal/normalized_energy": 0.8,
+                "final/test_individual/normalized_energy": 0.9,
+            }
+        )
+        baseline_run.log.assert_called_once_with(
+            {
+                "final/test_temporal/normalized_energy": 1.0,
+                "final/test_individual/normalized_energy": 1.0,
+            }
+        )
+        model_run.summary.update.assert_not_called()
+        baseline_run.summary.update.assert_not_called()
 
     def test_current_baseline_sources(self):
         self.assertEqual(
