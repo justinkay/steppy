@@ -6,7 +6,9 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import movebench.paths as movebench_paths
+import pandas as pd
 from movebench.geometry import LOCAL_GEOMETRY
+from movebench.trajectories import SET_COL
 
 from full_evaluate import (
     SCORE_FIELDS,
@@ -158,15 +160,9 @@ class FullEvaluateTest(unittest.TestCase):
                     "studies": ["study"],
                 },
             }
-            with (
-                patch(
-                    "full_evaluate.load_checkpoint",
-                    return_value=(checkpoint_path, checkpoint),
-                ),
-                patch(
-                    "full_evaluate.bench_config.resolve_timescale",
-                    return_value={"geometry": LOCAL_GEOMETRY},
-                ),
+            with patch(
+                "full_evaluate.load_checkpoint",
+                return_value=(checkpoint_path, checkpoint),
             ):
                 manifest = prepare_model(run_dir, 42, "12h")
 
@@ -317,9 +313,21 @@ class FullEvaluateTest(unittest.TestCase):
             movebench_paths.repo_root() / "results" / "bench",
         )
 
-    def test_builder_resolves_relative_layer_config_from_movebench_root(self):
-        study = MagicMock()
-        study.chip_dataset.side_effect = RuntimeError("stop after dataset call")
+    def test_builder_selects_movement_steps_directly(self):
+        study = MagicMock(trajectories_path=Path("trajectories.csv"))
+        trajectories = pd.DataFrame(
+            {SET_COL: ["train", "test_temporal"]}
+        )
+        steps = pd.DataFrame(
+            {
+                SET_COL: ["test_temporal"],
+                "point_id_start": [1],
+                "point_id_end": [2],
+                "timestamp": [pd.Timestamp("2020-01-01")],
+                "timestamp_end": [pd.Timestamp("2020-01-01 12:00:00")],
+            }
+        )
+        support = MagicMock()
         method_scores = {baseline: {1: 1.0} for baseline in BASELINES}
         with (
             patch(
@@ -328,20 +336,23 @@ class FullEvaluateTest(unittest.TestCase):
             ),
             patch("scripts.build_validation_manifest.Study", return_value=study),
             patch(
-                "scripts.build_validation_manifest.bench_config.resolve_timescale",
-                return_value={
-                    "layers_config": "configs/layers/test.yaml",
-                    "output_hw": [1, 1],
-                },
+                "scripts.build_validation_manifest.load_trajectories_csv",
+                return_value=trajectories,
             ),
-            self.assertRaisesRegex(RuntimeError, "stop after dataset call"),
+            patch(
+                "scripts.build_validation_manifest.fit_interval_step_support",
+                return_value=support,
+            ) as fit_support,
+            patch(
+                "scripts.build_validation_manifest.select_step_starts_with_support",
+                return_value=steps,
+            ) as select_steps,
         ):
-            study_rows("study", "12h", "test_temporal", {})
+            rows, _ = study_rows("study", "12h", "test_temporal", {})
 
-        self.assertEqual(
-            Path(study.chip_dataset.call_args.kwargs["layers_config"]),
-            movebench_paths.repo_root() / "configs/layers/test.yaml",
-        )
+        self.assertEqual(rows[0]["point_id_start"], 1)
+        self.assertEqual(fit_support.call_args.kwargs["step_time_s"], 43_200)
+        self.assertEqual(select_steps.call_args.kwargs["support"], support)
 
     def test_model_score_shard_is_deterministic_and_round_trips(self):
         with tempfile.TemporaryDirectory() as directory:

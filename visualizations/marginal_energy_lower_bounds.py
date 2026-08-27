@@ -13,7 +13,6 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial.distance import pdist
 from movebench import Study
-from movebench.bench import config as bench_config
 from movebench.geometry import LOCAL_GEOMETRY, local_xy_m_from_lonlat
 from movebench.trajectories import (
     SET_COL,
@@ -30,10 +29,11 @@ from step_lvm.movebench_results import (
     read_baseline_study_scores,
     resolve_baseline_runs,
 )
+from step_lvm.timescales import MOVEMENT_TIMESCALES, resolve_movement_timescale
 from step_lvm.training import write_json
 
 
-TIMESCALES = tuple(bench_config.TIMESCALES)
+TIMESCALES = tuple(MOVEMENT_TIMESCALES)
 
 
 def parse_args():
@@ -91,9 +91,8 @@ def metric_rows(path):
 def score_study(task):
     timescale, study_id, split_configs, max_pairs = task
     study = Study(study_id)
-    plan = bench_config.resolve_timescale(timescale, study_id=study_id)["plan"]
+    spec = resolve_movement_timescale(timescale)
     trajectories = load_trajectories_csv(study.trajectories_path)
-    spec = plan.step_spec
     support = fit_interval_step_support(
         trajectories[trajectories[SET_COL] == "train"],
         step_time_s=int(spec.step_time_s),

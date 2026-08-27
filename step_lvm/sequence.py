@@ -1,6 +1,5 @@
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import ClassVar
 
 import torch
 import torch.nn as nn
@@ -9,39 +8,19 @@ from einops import rearrange
 
 @dataclass(frozen=True)
 class StepSequenceLayout:
-    image_grid_hw: tuple[int, int]
     prefix_len: int = 2
-
-    OBSERVED_LEN: ClassVar[int] = 2
-    TRAILING_LEN: ClassVar[int] = 2
 
     @property
     def PREFIX_LEN(self) -> int:
         return self.prefix_len
 
     @property
-    def image_h(self) -> int:
-        return self.image_grid_hw[0]
-
-    @property
-    def image_w(self) -> int:
-        return self.image_grid_hw[1]
-
-    @property
-    def num_image_tokens(self) -> int:
-        return self.image_h * self.image_w
-
-    @property
     def block_len(self) -> int:
-        return self.OBSERVED_LEN + self.num_image_tokens + self.TRAILING_LEN
-
-    @property
-    def image_slice(self) -> slice:
-        return slice(self.OBSERVED_LEN, self.OBSERVED_LEN + self.num_image_tokens)
+        return 4
 
     @property
     def query_offset(self) -> int:
-        return self.image_slice.stop
+        return 2
 
     @property
     def next_location_offset(self) -> int:
@@ -79,9 +58,6 @@ class StepSequenceLayout:
         for t in range(num_timesteps):
             block_start = self.PREFIX_LEN + t * self.block_len
             observed_slice = slice(block_start, block_start + self.query_offset)
-            image_start = block_start + self.image_slice.start
-            image_stop = block_start + self.image_slice.stop
-            image_slice = slice(image_start, image_stop)
             query_pos = block_start + self.query_offset
             loc_pos = block_start + self.next_location_offset
             block_slice = slice(block_start, block_start + self.block_len)
@@ -92,14 +68,6 @@ class StepSequenceLayout:
             allowed[query_pos, observed_slice] = True
             allowed[query_pos, query_pos] = True
             allowed[loc_pos, block_start : loc_pos + 1] = True
-
-            image_positions = torch.arange(image_start, image_stop, device=device)
-            allowed[image_slice, :] = False
-            allowed[image_slice, : self.PREFIX_LEN] = True
-            allowed[
-                image_slice, block_start : block_start + self.OBSERVED_LEN
-            ] = True
-            allowed[image_positions, image_positions] = True
 
         return ~allowed
 
@@ -137,7 +105,6 @@ class StepSequenceBuilder(nn.Module):
     SCALE = 1
     TIME = 2
     MOVE_STATE = 3
-    IMAGE = 4
     STEP_QUERY = 5
     NEXT_LOCATION = 6
     HORIZON = 7
@@ -176,9 +143,6 @@ class StepSequenceBuilder(nn.Module):
         self.move_proj = nn.Linear(5, d_model)
         self.step_duration_proj = nn.Linear(1, d_model, bias=False)
 
-        if layout.num_image_tokens:
-            self.img_row_embed = nn.Embedding(layout.image_h, d_model)
-            self.img_col_embed = nn.Embedding(layout.image_w, d_model)
         if next_location_encoding == "movement":
             self.next_location_proj = nn.Linear(3, d_model)
         else:
@@ -189,7 +153,6 @@ class StepSequenceBuilder(nn.Module):
 
     def forward(
         self,
-        image_tokens,
         target_loc_rowmajor,
         *,
         time_features,
@@ -200,24 +163,8 @@ class StepSequenceBuilder(nn.Module):
         horizon_features,
         taxon_node_ids,
     ) -> torch.Tensor:
-        if image_tokens is None:
-            assert self.layout.num_image_tokens == 0
-            B, T = target_loc_rowmajor.shape
-            device = target_loc_rowmajor.device
-            image_tokens = torch.empty(
-                B,
-                T,
-                0,
-                self.d_model,
-                device=device,
-                dtype=self.step_query_embed.dtype,
-            )
-        else:
-            B, T, N, D = image_tokens.shape
-            assert D == self.d_model
-            assert N == self.layout.num_image_tokens
-            device = image_tokens.device
-        N = image_tokens.shape[2]
+        B, T = target_loc_rowmajor.shape
+        device = target_loc_rowmajor.device
 
         time_ids = torch.arange(T, device=device)
         token_time = self.position_embed(time_ids)[None, :, None, :]
@@ -252,22 +199,6 @@ class StepSequenceBuilder(nn.Module):
             + token_time
         )
 
-        if N:
-            image_pos = torch.arange(N, device=device)
-            image_rows = image_pos // self.layout.image_w
-            image_cols = image_pos % self.layout.image_w
-            image_embeds = (
-                image_tokens
-                + self.type_embed(
-                    torch.full((B, T, N), self.IMAGE, device=device)
-                )
-                + token_time
-                + self.img_row_embed(image_rows)[None, None, :, :]
-                + self.img_col_embed(image_cols)[None, None, :, :]
-            )
-        else:
-            image_embeds = image_tokens
-
         step_query_embeds = (
             self.step_query_embed[None, None, None, :]
             + self.type_embed(
@@ -301,7 +232,6 @@ class StepSequenceBuilder(nn.Module):
             [
                 time_embeds,
                 move_embeds,
-                image_embeds,
                 step_query_embeds,
                 next_loc_embeds,
             ],

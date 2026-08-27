@@ -18,7 +18,6 @@ from launch_slurm import (
     submit_script,
 )
 from step_lvm import defaults
-from step_lvm.alphaearth import AlphaEarthGPUCache
 from step_lvm.data import (
     ALIGNED_HORIZONS,
     collate_aligned_horizon_sequences,
@@ -84,11 +83,6 @@ def parse_args():
         action=argparse.BooleanOptionalAction,
         default=defaults.PERSISTENT_WORKERS,
     )
-    parser.add_argument(
-        "--alphaearth-gpu-cache",
-        action=argparse.BooleanOptionalAction,
-        default=defaults.ALPHAEARTH_GPU_CACHE,
-    )
     parser.add_argument("--prefetch-factor", type=int, default=defaults.PREFETCH_FACTOR)
     parser.add_argument("--seed", type=int, default=defaults.SEED)
     parser.add_argument("--max-steps", type=int, default=0)
@@ -101,23 +95,13 @@ def parse_args():
     parser.add_argument("--lr", type=float, default=defaults.LR)
     parser.add_argument("--weight-decay", type=float, default=defaults.WEIGHT_DECAY)
     parser.add_argument(
-        "--encoder",
-        choices=("trajectory", "spatial"),
-        default=defaults.ENCODER,
-    )
-    parser.add_argument(
-        "--image-stem",
-        choices=("vit_patch", "vitc"),
-        default=defaults.IMAGE_STEM,
-    )
-    parser.add_argument(
         "--next-location-encoding",
         choices=("movement", "categorical"),
         default=defaults.NEXT_LOCATION_ENCODING,
     )
     parser.add_argument(
         "--decoder",
-        choices=("linear", "unet", "movement", "categorical_movement"),
+        choices=("linear", "movement", "categorical_movement"),
         default=defaults.DECODER,
     )
     parser.add_argument("--num-filters", type=int, default=defaults.NUM_FILTERS)
@@ -148,7 +132,6 @@ def parse_args():
         choices=("none", "fallback", "fanout"),
         default="none",
     )
-    parser.add_argument("--vit-patch-size", type=int, default=defaults.VIT_PATCH_SIZE)
     parser.add_argument("--n-layers", type=int, default=defaults.N_LAYERS)
     parser.add_argument("--n-heads", type=int, default=defaults.N_HEADS)
     parser.add_argument("--mlp-ratio", type=float, default=defaults.MLP_RATIO)
@@ -283,11 +266,8 @@ def main():
             "--movement-length-units and --movement-length-parameterization "
             "require --decoder movement"
         )
-    if args.alphaearth_gpu_cache and args.encoder != "spatial":
-        raise ValueError("--alphaearth-gpu-cache requires --encoder spatial")
     if getattr(args, "timescales", None) and (
-        args.encoder != "trajectory"
-        or args.decoder != "movement"
+        args.decoder != "movement"
         or args.next_location_encoding != "movement"
     ):
         raise ValueError("--timescales requires the movement-only model")
@@ -415,13 +395,6 @@ def main():
             for timescale, loader in train_loaders.items()
         }
         model_dataset = train_datasets[timescales[0]]
-    alphaearth_cache = None
-    if args.alphaearth_gpu_cache:
-        if device.type != "cuda":
-            raise RuntimeError("--alphaearth-gpu-cache requires CUDA")
-        alphaearth_cache = AlphaEarthGPUCache(
-            model_dataset.alphaearth_catalog, device, load_workers=16
-        )
     model = build_model(model_dataset, taxonomy, args, device)
     if device.type == "cuda" and args.decoder == "movement":
         model.decoder.compile(dynamic=True)
@@ -442,7 +415,9 @@ def main():
     metrics_path = run_dir / "metrics.jsonl"
     print(f"device={device} run_dir={run_dir}")
     print(f"train_windows={train_dataset_size} taxonomy_nodes={taxonomy.num_nodes}")
-    print(f"validation_splits={args.validation_splits} val_examples={args.val_examples}")
+    print(
+        f"validation_splits={args.validation_splits} val_examples={args.val_examples}"
+    )
 
     model.train()
     data_start = timer(device) if args.timing_every else None
@@ -506,16 +481,6 @@ def main():
             }
         else:
             for timescale, batch in batches.items():
-                if alphaearth_cache is not None:
-                    if args.timing_every:
-                        environment_start = timer(device)
-                    batch = alphaearth_cache.materialize(batch)
-                    if args.timing_every:
-                        timings["environment_s"] = (
-                            timings.get("environment_s", 0.0)
-                            + timer(device)
-                            - environment_start
-                        )
                 if args.timing_every:
                     forward_start = timer(device)
                 out = forward_batch(

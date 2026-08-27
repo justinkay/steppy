@@ -6,12 +6,16 @@ import json
 import os
 from pathlib import Path
 
-import movebench.paths as movebench_paths
 import torch
 from movebench import Study
-from movebench.bench import config as bench_config
 from movebench.geometry import LOCAL_GEOMETRY
 from movebench.study import resolve_study_selection
+from movebench.trajectories import (
+    SET_COL,
+    fit_interval_step_support,
+    load_trajectories_csv,
+    select_step_starts_with_support,
+)
 
 from step_lvm.movebench_results import (
     BASELINES,
@@ -20,9 +24,13 @@ from step_lvm.movebench_results import (
     read_baseline_study_scores,
     resolve_baseline_runs,
 )
+from step_lvm.timescales import (
+    MOVEMENT_TIMESCALES,
+    resolve_movement_timescale,
+)
 
 
-TIMESCALES = tuple(bench_config.TIMESCALES)
+TIMESCALES = tuple(MOVEMENT_TIMESCALES)
 
 
 def parse_args():
@@ -69,16 +77,26 @@ def study_rows(study_id, timescale, split, run_dirs):
         return [], provenance
 
     study = Study(study_id)
-    config = bench_config.resolve_timescale(timescale, study_id=study_id)
-    chips = study.chip_dataset(
-        split=split,
-        selected_splits=["train", split],
-        layers_config=str(movebench_paths.repo_root() / config["layers_config"]),
-        output_hw=tuple(config["output_hw"]),
-        normalize=False,
-        mode="steps",
+    trajectories = load_trajectories_csv(study.trajectories_path)
+    spec = resolve_movement_timescale(timescale)
+    support = fit_interval_step_support(
+        trajectories[trajectories[SET_COL] == "train"],
+        step_time_s=spec.step_time_s,
+        gap_q=spec.gap_q,
+        step_q=spec.step_q,
+        max_step_q=spec.max_step_q,
+        step_multiplier=spec.step_multiplier,
     )
-    steps = chips.step_starts_df.set_index("point_id_start", verify_integrity=True)
+    steps = select_step_starts_with_support(
+        trajectories[trajectories[SET_COL].isin(("train", split))].copy(),
+        step_time_s=spec.step_time_s,
+        gap_q=spec.gap_q,
+        support=support,
+    )
+    steps = steps[steps[SET_COL] == split].set_index(
+        "point_id_start", verify_integrity=True
+    )
+
     rows = []
     for point_id in sorted(common_ids & set(int(value) for value in steps.index)):
         row = steps.loc[point_id]

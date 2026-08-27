@@ -12,12 +12,10 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import torch
-from movebench.bench import config as bench_config
 from movebench.geometry import LOCAL_GEOMETRY
 from torch.utils.data import DataLoader
 
 from step_lvm import defaults
-from step_lvm.alphaearth import AlphaEarthGPUCache
 from step_lvm.data import (
     collate_aligned_horizon_sequences,
     collate_step_sequences,
@@ -34,6 +32,7 @@ from step_lvm.movebench_results import (
     sha256,
 )
 from step_lvm.taxonomy import TaxonomyVocabulary
+from step_lvm.timescales import resolve_movement_timescale
 from step_lvm.training import (
     aligned_horizon_view,
     atomic_file,
@@ -161,9 +160,7 @@ def prepare_model(run_dir, step=None, timescale=None):
         raise ValueError(f"best.pt is not the selected step hardlink: {run_dir}")
     config = dict(checkpoint["config"])
     timescale = resolve_model_timescale(config, timescale)
-    resolved_timescale = bench_config.resolve_timescale(timescale)
-    if resolved_timescale["geometry"] != LOCAL_GEOMETRY:
-        raise ValueError(f"unsupported timescale geometry: {timescale}")
+    resolve_movement_timescale(timescale)
     validation = json.loads(
         (run_dir / "validation" / f"step_{step}.json").read_text()
     )
@@ -260,7 +257,6 @@ def score_model_study(run_dir, step=None, study_id=None, timescale=None):
     taxonomy = TaxonomyVocabulary.from_dict(checkpoint["taxonomy"])
     device = torch.device("cuda")
     model = None
-    alphaearth_cache = None
 
     for split in SPLITS:
         if model_status_valid(statuses[split], manifest, outputs[split]):
@@ -300,13 +296,6 @@ def score_model_study(run_dir, step=None, study_id=None, timescale=None):
             )
             print(f"model {split} {study_id}: 0 points")
             continue
-        if args.alphaearth_gpu_cache:
-            if alphaearth_cache is None:
-                alphaearth_cache = AlphaEarthGPUCache(
-                    dataset.alphaearth_catalog, device, load_workers=16
-                )
-            elif dataset.alphaearth_catalog != alphaearth_cache.catalog:
-                raise ValueError("AlphaEarth catalogs differ between splits")
         if model is None:
             model = build_model(dataset, taxonomy, model_args, device)
             restore_checkpoint(checkpoint, model)
@@ -341,8 +330,6 @@ def score_model_study(run_dir, step=None, study_id=None, timescale=None):
                         batch, out, manifest["timescale"]
                     )
                 else:
-                    if alphaearth_cache is not None:
-                        batch = alphaearth_cache.materialize(batch)
                     eval_batch = batch
                     eval_out = forward_batch(
                         model, batch, device, use_amp=True, loss_last_n=1

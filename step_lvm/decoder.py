@@ -108,13 +108,12 @@ def parse_movement_filter_bank(specifications):
 
 
 def build_decoder(
-    decoder_type,           # {linear, movement, categorical_movement, unet}
-    d_model,                # model hidden dim
-    output_hw,              # e.g. (101,101)
+    decoder_type,
+    d_model,
+    output_hw,
     *,
-    classifier_weight=None, # for decoder_type='linear' only, if weight sharing with encoder
-    input_channels=None,    # for decoder_type='unet' only
-    num_filters=4,          # for categorical_movement only
+    classifier_weight=None,
+    num_filters=4,
     movement_filter_bank=("gamma/von_mises=4",),
     movement_length_units="pixels",
     movement_length_parameterization="softplus",
@@ -137,8 +136,6 @@ def build_decoder(
         return CategoricalMovementDecoder(
             d_model, output_hw, num_filters=num_filters
         )
-    if decoder_type == "unet":
-        return ViTCQueryConditionedUNetDecoder(d_model, input_channels, output_hw)
     raise ValueError(f"Unknown decoder: {decoder_type}")
 
 
@@ -147,16 +144,12 @@ class DecoderFeatures:
     query_hidden: torch.Tensor
     movement_features: torch.Tensor | None = None
     log_meters_per_pixel: torch.Tensor | None = None
-    image_hidden: torch.Tensor | None = None
-    spatial_skips: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
-    input_image: torch.Tensor | None = None
 
 
 class LinearCellDecoder(nn.Module):
     """
     Treat every output cell (in e.g. a 101x101 array) as an independent output.
     """
-    requires_spatial_features = False
 
     def __init__(
         self,
@@ -185,7 +178,6 @@ class LinearCellDecoder(nn.Module):
 
 class MovementKernelDecoder(nn.Module):
     """Predict next-step as a configurable mixture of movement kernels."""
-    requires_spatial_features = False
 
     def __init__(
         self,
@@ -582,7 +574,6 @@ class MovementKernelDecoder(nn.Module):
 class CategoricalMovementDecoder(nn.Module):
     """Predict a mixture of factorized categorical polar distributions."""
 
-    requires_spatial_features = False
 
     def __init__(self, d_model, output_hw, num_filters=4):
         super().__init__()
@@ -723,106 +714,3 @@ class CategoricalMovementDecoder(nn.Module):
                 dim=1,
             )
             return cell_logits[:, None]
-
-
-class _ConditionedResidualBlock(nn.Module):
-    def __init__(self, channels, d_model):
-        super().__init__()
-        self.norm1 = nn.GroupNorm(32, channels)
-        self.film = nn.Linear(d_model, 2 * channels)
-        self.conv1 = nn.Conv2d(channels, channels, kernel_size=3, padding=1)
-        self.norm2 = nn.GroupNorm(32, channels)
-        self.conv2 = nn.Conv2d(channels, channels, kernel_size=3, padding=1)
-        nn.init.zeros_(self.conv2.weight)
-        nn.init.zeros_(self.conv2.bias)
-
-    def forward(self, x, query_hidden):
-        residual = x
-        gamma, beta = self.film(query_hidden).chunk(2, dim=-1)
-        x = self.norm1(x)
-        x = (1 + gamma[:, :, None, None]) * x + beta[:, :, None, None]
-        x = self.conv1(F.gelu(x))
-        x = self.conv2(F.gelu(self.norm2(x)))
-        return residual + x
-
-
-class _DecoderStage(nn.Module):
-    def __init__(self, in_channels, out_channels, skip_channels, d_model):
-        super().__init__()
-        self.feature_projection = nn.Conv2d(in_channels, out_channels, kernel_size=1)
-        self.skip_projection = (
-            nn.Conv2d(skip_channels, out_channels, kernel_size=1)
-            if skip_channels
-            else None
-        )
-        self.coordinate_projection = nn.Conv2d(2, out_channels, kernel_size=1)
-        self.residual = _ConditionedResidualBlock(out_channels, d_model)
-
-    def forward(self, x, query_hidden, coordinates, skip=None):
-        if x.shape[-2:] != coordinates.shape[-2:]:
-            x = F.interpolate(
-                x,
-                size=coordinates.shape[-2:],
-                mode="bilinear",
-                align_corners=False,
-            )
-        x = self.feature_projection(x) + self.coordinate_projection(coordinates)
-        if skip is not None:
-            x = x + self.skip_projection(skip)
-        return self.residual(x, query_hidden)
-
-
-class ViTCQueryConditionedUNetDecoder(nn.Module):
-    requires_spatial_features = True
-
-    def __init__(self, d_model, input_channels, output_hw):
-        super().__init__()
-        self.output_hw = tuple(output_hw)
-        self.bottleneck = _DecoderStage(d_model, 256, 0, d_model)
-        self.stage_8x = _DecoderStage(256, 256, 256, d_model)
-        self.stage_4x = _DecoderStage(256, 128, 128, d_model)
-        self.stage_2x = _DecoderStage(128, 64, 64, d_model)
-        self.stage_input = _DecoderStage(64, 32, input_channels, d_model)
-        self.output = nn.Conv2d(32, 1, kernel_size=1)
-
-        north = torch.linspace(1, -1, self.output_hw[0])
-        east = torch.linspace(-1, 1, self.output_hw[1])
-        north, east = torch.meshgrid(north, east, indexing="ij")
-        self.register_buffer(
-            "coordinate_grid",
-            torch.stack((east, north))[None],
-            persistent=False,
-        )
-
-    def _coordinates(self, size):
-        if tuple(size) == self.output_hw:
-            return self.coordinate_grid
-        return F.interpolate(
-            self.coordinate_grid,
-            size=size,
-            mode="bilinear",
-            align_corners=True,
-        )
-
-    def forward(self, features: DecoderFeatures) -> torch.Tensor:
-        image_hidden = features.image_hidden
-        query_hidden = features.query_hidden
-        image_skips = features.spatial_skips
-        image = features.input_image
-        skip_2x, skip_4x, skip_8x = image_skips
-        x = self.bottleneck(
-            image_hidden,
-            query_hidden,
-            self._coordinates(image_hidden.shape[-2:]),
-        )
-        x = self.stage_8x(
-            x, query_hidden, self._coordinates(skip_8x.shape[-2:]), skip_8x
-        )
-        x = self.stage_4x(
-            x, query_hidden, self._coordinates(skip_4x.shape[-2:]), skip_4x
-        )
-        x = self.stage_2x(
-            x, query_hidden, self._coordinates(skip_2x.shape[-2:]), skip_2x
-        )
-        x = self.stage_input(x, query_hidden, self.coordinate_grid, image)
-        return self.output(x)

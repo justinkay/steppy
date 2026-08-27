@@ -14,22 +14,17 @@ from movebench.geometry import LOCAL_GEOMETRY
 from torch.utils.data import BatchSampler, RandomSampler
 
 from step_lvm.decoder import MovementKernelDecoder, build_decoder
-from step_lvm.encoder import (
-    AlphaEarthViTCStem,
-    AlphaEarthViTPatchStem,
-    VITC_HIDDEN_DIM,
-    build_encoder,
-)
 from step_lvm.model import (
+    MODEL_DIM,
     AlignedHorizonSteppy,
     Steppy,
+    TrajectoryBackbone,
     build_transformer_encoder,
 )
 from step_lvm.sequence import StepSequenceBuilder, StepSequenceLayout
 
 
-CHECKPOINT_VERSION = 11
-SUPPORTED_CHECKPOINT_VERSIONS = (10, CHECKPOINT_VERSION)
+CHECKPOINT_VERSION = 12
 
 
 def configured_timescales(args):
@@ -43,7 +38,6 @@ def timescale_args(args, timescale):
     if sequence_lens:
         current.sequence_len = int(sequence_lens[timescale])
     return current
-
 
 
 def shuffled_batches(dataset, batch_size, seed, start_step):
@@ -60,39 +54,10 @@ def shuffled_batches(dataset, batch_size, seed, start_step):
 
 
 def build_model(dataset, taxonomy, args, device):
-    channels = len(dataset.band_ids) + 1
     height, width = dataset.output_hw
-
-    if args.decoder == "unet" and args.encoder != "spatial":
-        raise ValueError("decoder 'unet' requires encoder 'spatial'")
-    stem = None
-    if args.encoder == "spatial":
-        if args.decoder == "unet" and args.image_stem != "vitc":
-            raise ValueError("decoder 'unet' requires image_stem 'vitc'")
-        if args.image_stem == "vit_patch":
-            stem = AlphaEarthViTPatchStem(
-                channels,
-                VITC_HIDDEN_DIM,
-                patch_size=args.vit_patch_size,
-            )
-        elif args.image_stem == "vitc":
-            stem = AlphaEarthViTCStem(channels, VITC_HIDDEN_DIM)
-        else:
-            raise ValueError(f"Unknown image_stem: {args.image_stem}")
-
-        stem = stem.to(device).eval()
-        with torch.no_grad():
-            _, feature_map = stem(
-                torch.zeros(1, channels, height, width, device=device)
-            )
-        _, hidden_dim, grid_h, grid_w = feature_map.shape
-    else:
-        hidden_dim = VITC_HIDDEN_DIM
-        grid_h, grid_w = 0, 0
-
+    hidden_dim = MODEL_DIM
     horizon_conditioning = bool(getattr(args, "timescales", None))
     layout = StepSequenceLayout(
-        (grid_h, grid_w),
         prefix_len=3 if horizon_conditioning else 2,
     )
     sequence_builder = StepSequenceBuilder(
@@ -105,26 +70,16 @@ def build_model(dataset, taxonomy, args, device):
         horizon_conditioning=horizon_conditioning,
     )
 
-    # if using linear decoder, share weights with categorical encoder
     classifier_weight = (
         sequence_builder.loc_token_embed.weight
-        if args.decoder == "linear" and args.next_location_encoding == "categorical"
+        if args.decoder == "linear"
+        and args.next_location_encoding == "categorical"
         else None
     )
-
-    movement_length_units = args.movement_length_units
-    movement_length_parameterization = args.movement_length_parameterization
     movement_initial_meters_per_pixel = 1.0
-    if args.decoder == "movement" and movement_length_units == "meters":
-        chips = getattr(dataset, "chips", None)
-        if chips is None:
-            chips = [
-                chip
-                for horizon_dataset in dataset.datasets.values()
-                for chip in horizon_dataset.chips
-            ]
+    if args.decoder == "movement" and args.movement_length_units == "meters":
         movement_initial_meters_per_pixel = median(
-            float(chip.pixel_size_m) for chip in chips
+            float(pixel_size) for pixel_size in dataset.pixel_sizes_m
         )
 
     decoder = build_decoder(
@@ -132,29 +87,20 @@ def build_model(dataset, taxonomy, args, device):
         hidden_dim,
         (height, width),
         classifier_weight=classifier_weight,
-        input_channels=channels,
         num_filters=args.num_filters,
         movement_filter_bank=args.movement_filter_bank,
-        movement_length_units=movement_length_units,
-        movement_length_parameterization=movement_length_parameterization,
+        movement_length_units=args.movement_length_units,
+        movement_length_parameterization=args.movement_length_parameterization,
         movement_initial_meters_per_pixel=movement_initial_meters_per_pixel,
     )
-
-    encoder = build_encoder(
-        args.encoder,
-        sequence_builder,
-        image_stem=stem,
-        include_multiscale_features=decoder.requires_spatial_features,
-    )
-
     transformer = build_transformer_encoder(
         d_model=hidden_dim,
         n_heads=args.n_heads,
         n_layers=args.n_layers,
         mlp_ratio=args.mlp_ratio,
-        layout=encoder.layout,
         dropout=args.dropout,
     )
+    backbone = TrajectoryBackbone(sequence_builder, transformer)
 
     if getattr(args, "aligned_horizons", False):
         horizon_layer = torch.nn.TransformerEncoderLayer(
@@ -172,13 +118,12 @@ def build_model(dataset, taxonomy, args, device):
             norm=torch.nn.LayerNorm(hidden_dim),
         )
         return AlignedHorizonSteppy(
-            encoder,
-            transformer,
+            backbone,
             horizon_transformer,
             decoder,
             args.timescales,
         ).to(device)
-    return Steppy(encoder, transformer, decoder).to(device)
+    return Steppy(backbone, decoder).to(device)
 
 
 def forward_aligned_batch(
@@ -407,7 +352,7 @@ def load_checkpoint(path):
         weights_only=True,
         mmap=True,
     )
-    if checkpoint.get("checkpoint_version") not in SUPPORTED_CHECKPOINT_VERSIONS:
+    if checkpoint.get("checkpoint_version") != CHECKPOINT_VERSION:
         raise ValueError(f"unsupported checkpoint format: {path}")
     if (
         checkpoint.get("geometry") != LOCAL_GEOMETRY

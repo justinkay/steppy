@@ -11,7 +11,7 @@ import wandb
 from step_lvm.decoder import DecoderFeatures
 
 
-def collect_validation_previews(previews, batch, out, decoder=None):
+def collect_validation_previews(previews, batch, out, decoder):
     remaining = 8 - len(previews)
     if remaining <= 0:
         return
@@ -32,73 +32,56 @@ def collect_validation_previews(previews, batch, out, decoder=None):
             break
     if not selected:
         return
-    batch_indices, final_indices = map(torch.tensor, zip(*selected))
 
-    component_log_probs = log_mixture = None
-    if "x" not in batch:
-        count = len(final_indices)
-        device = out["query_hidden"].device
-        with torch.no_grad():
-            _, component_log_probs, log_mixture = decoder(
-                DecoderFeatures(
-                    query_hidden=out["query_hidden"][
-                        batch_indices.to(device), final_indices.to(device)
-                    ],
-                    movement_features=batch["movement_features"][
-                        batch_indices, final_indices
-                    ].to(device),
-                    log_meters_per_pixel=batch["scale_features"][
-                        batch_indices
-                    ].to(device),
-                ),
-                return_components=True,
-            )
-        component_log_probs = (
-            component_log_probs.detach()
-            .float()
-            .reshape(count, -1, height, width)
-            .cpu()
-            .numpy()
+    batch_indices, final_indices = map(torch.tensor, zip(*selected))
+    count = len(final_indices)
+    device = out["query_hidden"].device
+    with torch.no_grad():
+        _, component_log_probs, log_mixture = decoder(
+            DecoderFeatures(
+                query_hidden=out["query_hidden"][
+                    batch_indices.to(device), final_indices.to(device)
+                ],
+                movement_features=batch["movement_features"][
+                    batch_indices, final_indices
+                ].to(device),
+                log_meters_per_pixel=batch["scale_features"][
+                    batch_indices
+                ].to(device),
+            ),
+            return_components=True,
         )
-        log_mixture = log_mixture.detach().float().cpu().numpy()
+    component_log_probs = (
+        component_log_probs.detach()
+        .float()
+        .reshape(count, -1, height, width)
+        .cpu()
+        .numpy()
+    )
+    log_mixture = log_mixture.detach().float().cpu().numpy()
 
     for preview_index, (index, timestep) in enumerate(selected):
         logits = out["next_step_logits"][index, timestep]
-        preview = {
-            "log_probs": logits.detach()
-            .float()
-            .log_softmax(dim=0)
-            .reshape(height, width)
-            .cpu()
-            .numpy(),
-            "target": int(batch["target_loc_rowmajor"][index, timestep]),
-            "meters_per_pixel": float(batch["scale_features"][index].exp()),
-            "id": (
-                f"{batch['study_id'][index]}/{int(batch['point_id_start'][index])}"
-            ),
-        }
-        if component_log_probs is None:
-            preview.update(
-                {
-                    "input": batch["x"][index, timestep, 0]
-                    .detach()
-                    .cpu()
-                    .numpy(),
-                    "valid": batch["map_valid"][index, timestep, 0]
-                    .detach()
-                    .cpu()
-                    .numpy(),
-                    "band_id": batch["band_ids"][0],
-                }
-            )
-        else:
-            preview.update(
-                {
-                    "component_log_probs": component_log_probs[preview_index],
-                    "log_mixture": log_mixture[preview_index],
-                }
-            )
-        previews.append(preview)
+        previews.append(
+            {
+                "log_probs": logits.detach()
+                .float()
+                .log_softmax(dim=0)
+                .reshape(height, width)
+                .cpu()
+                .numpy(),
+                "target": int(batch["target_loc_rowmajor"][index, timestep]),
+                "meters_per_pixel": float(
+                    batch["scale_features"][index].exp()
+                ),
+                "id": (
+                    f"{batch['study_id'][index]}/"
+                    f"{int(batch['point_id_start'][index])}"
+                ),
+                "component_log_probs": component_log_probs[preview_index],
+                "log_mixture": log_mixture[preview_index],
+            }
+        )
 
 
 def _plot_markers(axis, log_probs, target):
@@ -185,87 +168,6 @@ def _movement_validation_image(split, examples, step):
         plt.close(figure)
 
 
-def _validation_image(split, examples, step):
-    if "component_log_probs" in examples[0]:
-        return _movement_validation_image(split, examples, step)
-
-    count = len(examples)
-    height, width = examples[0]["input"].shape
-    input_values = np.concatenate(
-        [
-            example["input"][example["valid"]]
-            for example in examples
-        ]
-    )
-    input_min, input_max = np.percentile(input_values, (2, 98))
-    input_cmap = plt.get_cmap("gray").copy()
-    input_cmap.set_bad("lightgray")
-    figure, axes = plt.subplots(
-        2,
-        count,
-        figsize=(2.8 * count, 6.5),
-        squeeze=False,
-        constrained_layout=True,
-    )
-    try:
-        for column, example in enumerate(examples):
-            input_image = axes[0, column].imshow(
-                np.ma.masked_where(
-                    ~example["valid"], example["input"]
-                ),
-                cmap=input_cmap,
-                vmin=input_min,
-                vmax=input_max,
-            )
-            prediction_image = axes[1, column].imshow(
-                example["log_probs"],
-                cmap="magma",
-                vmin=-np.log(height * width),
-                vmax=0,
-            )
-            prediction_axis = axes[1, column]
-            _plot_markers(
-                prediction_axis, example["log_probs"], example["target"]
-            )
-            axes[0, column].set_title(str(column + 1))
-            half_width_km = (
-                (width - 1) * example["meters_per_pixel"] / 2000
-            )
-            prediction_axis.set_xlabel(
-                f"{example['meters_per_pixel']:.1f} m/px\n"
-                f"±{half_width_km:.1f} km"
-            )
-            for axis in axes[:, column]:
-                axis.set(xticks=[], yticks=[])
-        axes[0, 0].set_ylabel("Input")
-        axes[1, 0].set_ylabel("Prediction")
-        figure.colorbar(
-            input_image,
-            ax=axes[0, :].tolist(),
-            label=examples[0]["band_id"],
-        )
-        figure.colorbar(
-            prediction_image,
-            ax=axes[1, :].tolist(),
-            label="log cell probability",
-        )
-        figure.suptitle(f"{split} predictions — checkpoint step {step}")
-        identifiers = ", ".join(
-            f"{column + 1}: {example['id']}"
-            for column, example in enumerate(examples)
-        )
-        return wandb.Image(
-            figure,
-            caption=(
-                "Rows: input / prediction. Markers: cyan + = center, "
-                "red x = target. "
-                f"Columns: {identifiers}"
-            ),
-        )
-    finally:
-        plt.close(figure)
-
-
 def new_run_id():
     return wandb.util.generate_id()
 
@@ -339,7 +241,9 @@ def log_validation_result(config, result, lock_path, previews):
                         for split, examples in previews[timescale].items():
                             if examples:
                                 metrics[f"{prefix}/{split}_predictions"] = (
-                                    _validation_image(split, examples, result["step"])
+                                    _movement_validation_image(
+                                        split, examples, result["step"]
+                                    )
                                 )
                 else:
                     prefix = (
@@ -368,7 +272,9 @@ def log_validation_result(config, result, lock_path, previews):
                     for split, examples in previews.items():
                         if examples:
                             metrics[f"{prefix}/{split}_predictions"] = (
-                                _validation_image(split, examples, result["step"])
+                                _movement_validation_image(
+                                    split, examples, result["step"]
+                                )
                             )
                 run.log(metrics)
     except Exception as exc:

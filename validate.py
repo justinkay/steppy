@@ -11,7 +11,6 @@ from movebench.geometry import LOCAL_GEOMETRY
 from torch.utils.data import DataLoader, Subset
 
 from step_lvm import defaults
-from step_lvm.alphaearth import AlphaEarthGPUCache
 from step_lvm.data import (
     collate_aligned_horizon_sequences,
     collate_step_sequences,
@@ -90,7 +89,7 @@ def fixed_validation_subset(dataset, samples):
     found = {}
     for index, record in enumerate(dataset.windows):
         key = (
-            dataset.meta[record.chip_idx]["study_id"],
+            dataset.meta[record.meta_idx]["study_id"],
             record.point_id_start,
         )
         if key in requested:
@@ -161,7 +160,6 @@ def main():
     aligned = bool(getattr(base_args, "aligned_horizons", False))
     device = torch.device("cuda")
     model = None
-    alphaearth_cache = None
     timescale_results = {}
     all_previews = {}
 
@@ -188,15 +186,6 @@ def main():
                 else load_dataset(args, taxonomy, split, context_splits)
             )
             output_hw = dataset.output_hw
-            if args.alphaearth_gpu_cache:
-                if alphaearth_cache is None:
-                    alphaearth_cache = AlphaEarthGPUCache(
-                        dataset.alphaearth_catalog, device, load_workers=16
-                    )
-                elif dataset.alphaearth_catalog != alphaearth_cache.catalog:
-                    raise ValueError(
-                        "AlphaEarth catalogs differ between validation splits"
-                    )
             if model is None:
                 model = build_model(dataset, taxonomy, base_args, device)
                 restore_checkpoint(checkpoint, model)
@@ -248,8 +237,6 @@ def main():
                             batch, out, timescale
                         )
                     else:
-                        if alphaearth_cache is not None:
-                            batch = alphaearth_cache.materialize(batch)
                         eval_batch = batch
                         eval_out = forward_batch(
                             model, batch, device, use_amp=True, loss_last_n=1
@@ -276,8 +263,9 @@ def main():
                             .cpu()
                         )
                     total_examples += n
-                    if config.get("wandb_project") and (
-                        "x" in eval_batch or args.decoder == "movement"
+                    if (
+                        config.get("wandb_project")
+                        and args.decoder == "movement"
                     ):
                         collect_validation_previews(
                             split_previews,

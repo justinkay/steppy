@@ -1,6 +1,5 @@
 import math
 import unittest
-from unittest.mock import MagicMock
 
 import numpy as np
 import pandas as pd
@@ -114,11 +113,11 @@ class LossBoundaryMaskTest(unittest.TestCase):
         )
 
 
-def make_sequence_dataset(chip, include_environment):
+def make_sequence_dataset():
     timestamp = pd.Timestamp("2020-01-01")
     step_time_ns = 3_600_000_000_000
     record = StepRecord(
-        chip_idx=0,
+        meta_idx=0,
         row_idx=0,
         point_id_start=1,
         point_id_end=2,
@@ -127,14 +126,11 @@ def make_sequence_dataset(chip, include_environment):
         burst_id=1,
     )
     dataset = object.__new__(AllStudyStepSequenceDataset)
-    dataset.include_environment = include_environment
-    dataset.alphaearth_gpu_cache = False
     dataset.loss_boundary = "none"
     dataset.shared_predecessors = set()
     dataset.sequence_len = 1
     dataset.windows = [record]
     dataset.prev_records = {record: None}
-    dataset.chips = [chip]
     dataset.meta = [
         {
             "incoming_valid": torch.zeros(1, dtype=torch.bool),
@@ -148,11 +144,12 @@ def make_sequence_dataset(chip, include_environment):
             "taxon_node_ids": torch.zeros(1, 7, dtype=torch.long),
             "target_loc_rowmajor": torch.tensor([50 * 101 + 59]),
             "target_xy_m": torch.tensor([[900.0, 0.0]], dtype=torch.float64),
+            "step_length_m": torch.tensor([900.0]),
+            "pixel_size_m": 100.0,
             "individual_id": ["individual"],
             "taxon_name": ["taxon"],
         }
     ]
-    dataset.band_ids = ["alphaearth_embeddings.A00"]
     return dataset
 
 
@@ -172,7 +169,7 @@ def make_aligned_sequence_datasets():
         duration_ns = step_time_ns * 5 // 4
         records = [
             StepRecord(
-                chip_idx=0,
+                meta_idx=0,
                 row_idx=row_idx,
                 point_id_start=point_id,
                 point_id_end=100 * (horizon_index + 1) + row_idx,
@@ -184,18 +181,9 @@ def make_aligned_sequence_datasets():
             )
             for row_idx, point_id in enumerate(point_ids)
         ]
-        chip = MagicMock()
-        chip.step_starts_df = pd.DataFrame(
-            {
-                "step_length_m": [10.0, 20.0, 30.0],
-            }
-        )
-        chip.pixel_size_m = float(100 * (horizon_index + 1))
-        chip.output_hw = (101, 101)
+        pixel_size_m = float(100 * (horizon_index + 1))
 
         dataset = object.__new__(AllStudyStepSequenceDataset)
-        dataset.include_environment = False
-        dataset.alphaearth_gpu_cache = False
         dataset.loss_boundary = "none"
         dataset.shared_predecessors = set()
         dataset.sequence_len = HORIZON_LENGTHS[horizon]
@@ -204,7 +192,6 @@ def make_aligned_sequence_datasets():
             records,
             step_time_ns=step_time_ns,
         )
-        dataset.chips = [chip]
         dataset.meta = [
             {
                 "incoming_valid": torch.ones(3, dtype=torch.bool),
@@ -227,12 +214,14 @@ def make_aligned_sequence_datasets():
                     dtype=torch.float64,
                 )
                 + horizon_index,
+                "step_length_m": torch.tensor([10.0, 20.0, 30.0]),
+                "pixel_size_m": pixel_size_m,
                 "individual_id": ["animal"] * 3,
                 "taxon_name": ["taxon"] * 3,
             }
         ]
-        dataset.band_ids = ["band"]
         dataset.output_hw = (101, 101)
+        dataset.pixel_sizes_m = [pixel_size_m]
         dataset.study_ids = ["study"]
         dataset.skipped = []
         datasets[horizon] = dataset
@@ -275,7 +264,7 @@ def make_aligned_dataset(
                 movement,
             )
         static_features[horizon, "study"] = (
-            torch.tensor([math.log(dataset.chips[0].pixel_size_m)]),
+            torch.tensor([math.log(metadata["pixel_size_m"])]),
             torch.tensor([math.log(HORIZON_HOURS[horizon])]),
         )
         context_available[horizon, "study"] = True
@@ -441,7 +430,7 @@ class IncomingMovementTest(unittest.TestCase):
         step_time_ns = 3_600_000_000_000
         records = [
             StepRecord(
-                chip_idx=0,
+                meta_idx=0,
                 row_idx=0,
                 point_id_start=1,
                 point_id_end=2,
@@ -450,7 +439,7 @@ class IncomingMovementTest(unittest.TestCase):
                 burst_id=1,
             ),
             StepRecord(
-                chip_idx=0,
+                meta_idx=0,
                 row_idx=1,
                 point_id_start=2,
                 point_id_end=3,
@@ -459,18 +448,7 @@ class IncomingMovementTest(unittest.TestCase):
                 burst_id=1,
             ),
         ]
-        chip = MagicMock()
-        chip.step_starts_df = pd.DataFrame(
-            {
-                "start_bearing": [0.1, 0.2],
-                "turn_angle_rad": [0.3, 0.4],
-                "step_length_m": [10.0, 20.0],
-            }
-        )
-        chip.pixel_size_m = 100.0
-        chip.output_hw = (101, 101)
         dataset = object.__new__(AllStudyStepSequenceDataset)
-        dataset.include_environment = False
         dataset.loss_boundary = "none"
         dataset.shared_predecessors = set()
         dataset.windows = [records[1]]
@@ -478,7 +456,6 @@ class IncomingMovementTest(unittest.TestCase):
             records[0]: None,
             records[1]: records[0],
         }
-        dataset.chips = [chip]
         dataset.meta = [
             {
                 "incoming_valid": torch.tensor([True, True]),
@@ -498,11 +475,12 @@ class IncomingMovementTest(unittest.TestCase):
                 "target_xy_m": torch.tensor(
                     [[0.0, 0.0], [100.0, 0.0]], dtype=torch.float64
                 ),
+                "step_length_m": torch.tensor([10.0, 20.0]),
+                "pixel_size_m": 100.0,
                 "individual_id": ["individual", "individual"],
                 "taxon_name": ["taxon", "taxon"],
             }
         ]
-        dataset.band_ids = ["band"]
 
         dataset.sequence_len = 1
         as_first = dataset[0]
@@ -522,44 +500,26 @@ class IncomingMovementTest(unittest.TestCase):
 
 
 class SequenceDatasetGeometryTest(unittest.TestCase):
-    def test_trajectory_item_skips_raster_and_matches_spatial_metadata(self):
-        chip = MagicMock()
-        chip.step_starts_df = pd.DataFrame(
-            {
-                "start_bearing": [0.0],
-                "turn_angle_rad": [0.0],
-                "step_length_m": [900.0],
-            }
+    def test_movement_item_and_collator_geometry(self):
+        item = make_sequence_dataset()[0]
+
+        self.assertNotIn("x", item)
+        self.assertNotIn("map_valid", item)
+        torch.testing.assert_close(
+            item["next_location_features"][0],
+            torch.tensor([math.log1p(900.0), 0.0, 0.0]),
         )
-        chip.pixel_size_m = 100.0
-        chip.__getitem__.return_value = (
-            torch.ones(1, 101, 101),
-            torch.ones(1, 101, 101, dtype=torch.bool),
+        torch.testing.assert_close(
+            item["scale_features"], torch.tensor([math.log(100.0)])
         )
 
-        spatial = make_sequence_dataset(chip, True)[0]
-        chip.__getitem__.reset_mock()
-        chip.__getitem__.side_effect = AssertionError(
-            "trajectory item loaded a raster"
-        )
-        trajectory = make_sequence_dataset(chip, False)[0]
-
-        chip.__getitem__.assert_not_called()
-        self.assertEqual(set(spatial) - set(trajectory), {"x", "map_valid"})
-        for key, value in trajectory.items():
-            if torch.is_tensor(value):
-                torch.testing.assert_close(value, spatial[key])
-            else:
-                self.assertEqual(value, spatial[key])
-
-        batch = collate_step_sequences([trajectory])
-        self.assertNotIn("x", batch)
-        self.assertNotIn("map_valid", batch)
+        batch = collate_step_sequences([item])
         self.assertEqual(batch["target_loc_rowmajor"].shape, (1, 1))
         self.assertEqual(batch["target_xy_m"].shape, (1, 2))
         self.assertEqual(batch["horizon_features"].shape, (1, 1))
         torch.testing.assert_close(batch["horizon_features"], torch.zeros(1, 1))
-        twelve_hour = make_sequence_dataset(chip, False)
+
+        twelve_hour = make_sequence_dataset()
         twelve_hour.meta[0]["step_time_ns"] *= 12
         torch.testing.assert_close(
             twelve_hour[0]["horizon_features"], torch.tensor([math.log(12.0)])

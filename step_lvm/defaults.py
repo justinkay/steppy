@@ -1,15 +1,19 @@
 import os
 from pathlib import Path
 
+from step_lvm.timescales import MOVEMENT_TIMESCALES
 
-MOVEBENCH_DATA_ROOT = os.environ.get("MOVEBENCH_DATA_ROOT", "/archive/vision/beery/movebench/")
+
+MOVEBENCH_DATA_ROOT = os.environ.get(
+    "MOVEBENCH_DATA_ROOT", "/archive/vision/beery/movebench/"
+)
 RUNS_DIR = Path("runs")
 WANDB_ENTITY = "justinkay"
 WANDB_PROJECT = "steppy3"
 VALIDATION_MANIFEST = "fixed_validation_v4.json"
 
 STUDY_SELECTION = "all"
-TIMESCALES = ("1h", "12h", "1d", "7d")
+TIMESCALES = tuple(MOVEMENT_TIMESCALES)
 TIMESCALE = "1h"
 TIMESCALE_DEFAULTS = {
     "12h": {"sequence_len": 64},
@@ -24,15 +28,11 @@ NUM_WORKERS = 16
 PIN_MEMORY = True
 PERSISTENT_WORKERS = True
 PREFETCH_FACTOR = 2
-ALPHAEARTH_GPU_CACHE = False
 SEED = 0
 TAXONOMY_CSV = Path("taxonomy_mappings.csv")
 
-ENCODER = "spatial"
 NEXT_LOCATION_ENCODING = "movement"
-IMAGE_STEM = "vitc"
-VIT_PATCH_SIZE = 16
-DECODER = "unet"
+DECODER = "movement"
 NUM_FILTERS = 4
 MOVEMENT_FILTER_BANK = ("gamma/von_mises=4",)
 MOVEMENT_WTA_LOSS = False

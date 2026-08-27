@@ -1,4 +1,3 @@
-ENCODER: trajectory
 DECODER: categorical_movement
 NEXT_LOCATION_ENCODING: movement
 SEQUENCE_LEN: 128

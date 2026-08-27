@@ -8,11 +8,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import seaborn as sns
-from movebench import Study, paths
-from movebench.bench import config as bench_config
+from movebench import Study
 from movebench.geometry import geodesic_distance_m
-from movebench.layers import REGISTRY
-from movebench.layers.config import load_layers_config
 from movebench.study import resolve_study_selection
 from movebench.trajectories import (
     INDIVIDUAL_COL,
@@ -30,6 +27,7 @@ from movebench.trajectories import (
 
 from step_lvm.data import StepRecord, predecessors_for_records
 from step_lvm.defaults import MOVEBENCH_DATA_ROOT
+from step_lvm.timescales import resolve_movement_timescale
 
 
 def parse_args():
@@ -66,9 +64,7 @@ def parse_args():
 def horizon_aligned_steps(study_id, horizon, train_split, target_split):
     study = Study(study_id)
     df = load_trajectories_csv(study.trajectories_path)
-    timescale = bench_config.resolve_timescale(horizon, study_id=study_id)
-    config = load_layers_config(paths.repo_root() / timescale["layers_config"])
-    step = REGISTRY.resolve(config).step_spec
+    step = resolve_movement_timescale(horizon)
     train = df[df[SET_COL] == train_split]
     support = fit_interval_step_support(
         train,

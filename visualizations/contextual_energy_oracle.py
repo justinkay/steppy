@@ -10,13 +10,11 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial import cKDTree
 from movebench import Study
-from movebench.bench import config as bench_config
 from movebench.geometry import LOCAL_GEOMETRY, local_xy_m_from_lonlat
 from movebench.trajectories import (
     INDIVIDUAL_COL,
     POINT_ID_COL,
     SET_COL,
-    fit_interval_gap_cutoffs,
     fit_interval_step_support,
     load_trajectories_csv,
     prepare_interval_step_starts,
@@ -36,6 +34,7 @@ from step_lvm.data import (
     _incoming_movement_metadata,
     time_features,
 )
+from step_lvm.timescales import resolve_movement_timescale
 from step_lvm.training import write_json
 from visualizations.marginal_energy_lower_bounds import TIMESCALES, metric_rows
 
@@ -141,16 +140,14 @@ def score_split(
     split,
     config,
     trajectories,
-    plan,
+    spec,
     support,
     neighbors,
 ):
-    step_time_s = int(plan.step_spec.step_time_s)
-    gap_q = float(plan.step_spec.gap_q)
+    step_time_s = int(spec.step_time_s)
+    gap_q = float(spec.gap_q)
     context = trajectories[trajectories[SET_COL].isin(("train", split))].copy()
-    gap_cutoffs = fit_interval_gap_cutoffs(
-        trajectories[trajectories[SET_COL] == "train"], gap_q=gap_q
-    )
+    gap_cutoffs = support.gap_cutoffs
     prepared = prepare_interval_step_starts(
         context,
         step_time_s=step_time_s,
@@ -278,9 +275,8 @@ def score_split(
 def score_study(task):
     timescale, study_id, split_configs, neighbors = task
     study = Study(study_id)
-    plan = bench_config.resolve_timescale(timescale, study_id=study_id)["plan"]
+    spec = resolve_movement_timescale(timescale)
     trajectories = load_trajectories_csv(study.trajectories_path)
-    spec = plan.step_spec
     support = fit_interval_step_support(
         trajectories[trajectories[SET_COL] == "train"],
         step_time_s=int(spec.step_time_s),
@@ -296,7 +292,7 @@ def score_study(task):
             split,
             config,
             trajectories,
-            plan,
+            spec,
             support,
             neighbors,
         )

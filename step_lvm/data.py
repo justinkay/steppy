@@ -1,7 +1,7 @@
 from bisect import bisect_left
 from collections import Counter
 from copy import copy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import hashlib
 import json
 import math
@@ -14,16 +14,12 @@ import torch
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import Dataset
 
-from movebench import Study, paths
-from movebench.bench import config as bench_config
-from movebench.datasets.chips import ChipDataset
+from movebench import Study
 from movebench.geometry import (
     LOCAL_GEOMETRY,
     geodesic_distance_m,
     local_xy_m_from_lonlat,
 )
-from movebench.layers import REGISTRY
-from movebench.layers.config import load_layers_config
 from movebench.study import resolve_study_selection
 from movebench.trajectories import (
     INDIVIDUAL_COL,
@@ -33,29 +29,29 @@ from movebench.trajectories import (
     SET_COL,
     TIME_COL,
     arrival_bearing_rad,
-    fit_interval_gap_cutoffs,
+    fit_interval_step_support,
     load_trajectories_csv,
     prepare_interval_step_starts,
+    select_step_starts_with_support,
 )
 
-from step_lvm.alphaearth import AlphaEarthCatalog, alphaearth_query_geometry
 from step_lvm.defaults import MOVEBENCH_DATA_ROOT
 from step_lvm.taxonomy import TaxonomyVocabulary
+from step_lvm.timescales import resolve_movement_timescale
 from step_lvm.training import atomic_torch_save
 
 os.environ.setdefault("MOVEBENCH_DATA_ROOT", MOVEBENCH_DATA_ROOT)
-os.environ.setdefault("CPL_LOG", os.devnull)
 
 
 TAXON_COL = "individual-taxon-canonical-name"
 ALIGNED_HORIZONS = ("1h", "12h", "1d", "7d")
 
-DATASET_CACHE_VERSION = 16
+DATASET_CACHE_VERSION = 17
 
 
 @dataclass(frozen=True)
 class StepRecord:
-    chip_idx: int
+    meta_idx: int
     row_idx: int
     point_id_start: int
     point_id_end: int
@@ -348,14 +344,10 @@ class AllStudyStepSequenceDataset(Dataset):
         split,
         sequence_len,
         taxonomy: TaxonomyVocabulary,
-        include_environment,
-        alphaearth_gpu_cache=False,
         loss_boundary="none",
         context_splits=None,
         allow_empty=False,
     ):
-        self.include_environment = bool(include_environment)
-        self.alphaearth_gpu_cache = bool(alphaearth_gpu_cache)
         self.loss_boundary = loss_boundary
         self.target_split = str(split)
         self.context_splits = list(
@@ -364,90 +356,84 @@ class AllStudyStepSequenceDataset(Dataset):
         if self.target_split not in self.context_splits:
             self.context_splits.append(self.target_split)
         self.sequence_len = int(sequence_len)
-        timescale = bench_config.resolve_timescale(timescale_key)
-        self.output_hw = tuple(timescale["output_hw"])
+        self.step_spec = resolve_movement_timescale(timescale_key)
+        self.output_hw = self.step_spec.output_hw
         self.study_ids = []
-        self.chips = []
         self.meta = []
         self.windows = []
         self.prev_records = {}
         self.skipped = []
-        self.band_ids = None
+        self.study_supports = {}
+        self.study_pixel_sizes_m = {}
+        self.pixel_sizes_m = []
 
-        study_plans = []
         for study_id in resolve_study_selection(studies):
             study = Study(study_id)
-            timescale = bench_config.resolve_timescale(timescale_key, study_id=study_id)
-            base_config = load_layers_config(paths.repo_root() / str(timescale["layers_config"]))
-            alphaearth_config = replace(base_config, layers=["alphaearth_embeddings"])
-            plan = REGISTRY.resolve(alphaearth_config)
-            tile_dir = study.study_dir / "rasters" / str(plan.rasters_hash) / "tiles" / "alphaearth_embeddings"
-            if not any(tile_dir.glob("index*.json")):
-                self.skipped.append((study_id, f"missing alphaearth_embeddings tile index: {tile_dir}"))
-                continue
-            study_plans.append((study_id, study, timescale, plan, tile_dir))
-
-        self.alphaearth_catalog = AlphaEarthCatalog.from_tile_directories(
-            (study_id, tile_dir)
-            for study_id, _, _, _, tile_dir in study_plans
-        )
-
-        for study_id, study, timescale, plan, _ in study_plans:
-            step_time_s = int(timescale["step_time_s"])
+            step_time_s = self.step_spec.step_time_s
             step_time_ns = step_time_s * 1_000_000_000
             trajectories = load_trajectories_csv(study.trajectories_path)
-            gap_q = float(plan.step_spec.gap_q)
-            gap_cutoffs = fit_interval_gap_cutoffs(
-                trajectories.loc[trajectories[SET_COL] == "train"],
-                gap_q=gap_q,
-            )
+            try:
+                support = fit_interval_step_support(
+                    trajectories.loc[trajectories[SET_COL] == "train"],
+                    step_time_s=step_time_s,
+                    gap_q=self.step_spec.gap_q,
+                    step_q=self.step_spec.step_q,
+                    max_step_q=self.step_spec.max_step_q,
+                    step_multiplier=self.step_spec.step_multiplier,
+                )
+            except ValueError as exc:
+                if "No valid interval step lengths computed" not in str(exc):
+                    raise
+                self.skipped.append((study_id, str(exc)))
+                continue
+            context_trajectories = trajectories.loc[
+                trajectories[SET_COL].isin(self.context_splits)
+            ].copy()
             prepared = prepare_interval_step_starts(
-                trajectories.loc[
-                    trajectories[SET_COL].isin(self.context_splits)
-                ].copy(),
+                context_trajectories,
                 step_time_s=step_time_s,
-                gap_q=gap_q,
-                gap_cutoffs=gap_cutoffs,
+                gap_q=self.step_spec.gap_q,
+                gap_cutoffs=support.gap_cutoffs,
+            )
+            all_steps = select_step_starts_with_support(
+                context_trajectories,
+                step_time_s=step_time_s,
+                gap_q=self.step_spec.gap_q,
+                support=support,
+            )
+            pixel_size_m = (
+                2.0 * support.max_step_length_m / (self.output_hw[1] - 1.0)
             )
 
             records_by_group = {}
             target_records = set()
 
             for split_key in self.context_splits:
-                try:
-                    chips = ChipDataset(
-                        study_dir=study.study_dir,
-                        trajectories_path=study.trajectories_path,
-                        split=split_key,
-                        selected_splits=self.context_splits,
-                        plan=plan,
-                        output_hw=self.output_hw,
-                        normalize=False,
-                        mode="steps",
-                    )
-                except ValueError as exc:
-                    msg = str(exc)
-                    if (
-                        "No valid step starts" in msg
-                        or "No rows found" in msg
-                        or "requires a non-empty train split" in msg
-                        or "No valid interval step lengths computed" in msg
-                    ):
-                        continue
-                    raise
-
-                band_ids = plan.band_ids_in_order()
-                if self.band_ids is None:
-                    self.band_ids = band_ids
-                elif band_ids != self.band_ids:
-                    raise ValueError(f"AlphaEarth band ids differ for study {study_id}")
-
-                steps = chips.step_starts_df.reset_index(drop=True).copy()
-                taxon_by_point = chips.df.drop_duplicates(POINT_ID_COL).set_index(POINT_ID_COL)[TAXON_COL]
-                steps["taxon_name"] = steps["point_id_start"].map(taxon_by_point).astype(str).str.strip()
-                missing_taxa = sorted(set(steps["taxon_name"]) - set(taxonomy.by_input))
+                steps = all_steps.loc[
+                    all_steps[SET_COL] == split_key
+                ].reset_index(drop=True)
+                if len(steps) == 0:
+                    continue
+                split_trajectories = trajectories.loc[
+                    trajectories[SET_COL] == split_key
+                ]
+                taxon_by_point = split_trajectories.drop_duplicates(
+                    POINT_ID_COL
+                ).set_index(POINT_ID_COL)[TAXON_COL]
+                steps["taxon_name"] = (
+                    steps["point_id_start"]
+                    .map(taxon_by_point)
+                    .astype(str)
+                    .str.strip()
+                )
+                missing_taxa = sorted(
+                    set(steps["taxon_name"]) - set(taxonomy.by_input)
+                )
                 if missing_taxa:
-                    raise KeyError(f"taxonomy vocabulary missing taxa for {study_id}: {missing_taxa}")
+                    raise KeyError(
+                        f"taxonomy vocabulary missing taxa for {study_id}: "
+                        f"{missing_taxa}"
+                    )
 
                 node_rows = [taxonomy.encode(name)[0] for name in steps["taxon_name"]]
 
@@ -458,25 +444,27 @@ class AllStudyStepSequenceDataset(Dataset):
                     steps["end_lat"].to_numpy(dtype=np.float64),
                 )
                 target_rows = np.floor(
-                    chips.output_hw[0] / 2.0 - target_y_m / chips.pixel_size_m
+                    self.output_hw[0] / 2.0 - target_y_m / pixel_size_m
                 ).astype(np.int64)
                 target_cols = np.floor(
-                    chips.output_hw[1] / 2.0 + target_x_m / chips.pixel_size_m
+                    self.output_hw[1] / 2.0 + target_x_m / pixel_size_m
                 ).astype(np.int64)
                 target_xy_m = torch.from_numpy(
                     np.column_stack((target_x_m, target_y_m))
                 )
                 target_loc_rowmajor = torch.from_numpy(
-                    target_rows * chips.output_hw[1] + target_cols
+                    target_rows * self.output_hw[1] + target_cols
                 )
-                chip_idx = len(self.chips)
-                self.chips.append(chips)
+                meta_idx = len(self.meta)
+                self.pixel_sizes_m.append(pixel_size_m)
+                self.study_supports.setdefault(study_id, support)
+                self.study_pixel_sizes_m.setdefault(study_id, pixel_size_m)
                 metadata = {
                     **_incoming_movement_metadata(
                         prepared,
                         steps,
                         step_time_s=step_time_s,
-                        max_step_length_m=chips.step_buffer_m,
+                        max_step_length_m=support.max_step_length_m,
                     ),
                     "study_id": study_id,
                     "step_time_ns": step_time_ns,
@@ -487,30 +475,17 @@ class AllStudyStepSequenceDataset(Dataset):
                     "target_loc_rowmajor": target_loc_rowmajor,
                     "target_xy_m": target_xy_m,
                     "individual_id": steps[INDIVIDUAL_COL].astype(str).tolist(),
+                    "step_length_m": torch.from_numpy(
+                        steps["step_length_m"].to_numpy(copy=True)
+                    ),
+                    "pixel_size_m": pixel_size_m,
                     "taxon_name": steps["taxon_name"].tolist(),
                 }
-                if self.include_environment and self.alphaearth_gpu_cache:
-                    years = pd.to_datetime(steps["timestamp"]).dt.year
-                    metadata["alphaearth_group_id"] = torch.tensor(
-                        [
-                            self.alphaearth_catalog.resolve_group_id(
-                                study_id, year
-                            )
-                            for year in years
-                        ],
-                        dtype=torch.long,
-                    )
-                    metadata["alphaearth_center_deg"] = torch.from_numpy(
-                        steps[["start_lon", "start_lat"]].to_numpy(
-                            dtype=np.float64,
-                            copy=True,
-                        )
-                    )
                 self.meta.append(metadata)
 
                 for row_idx, row in steps.iterrows():
                     record = StepRecord(
-                        chip_idx=chip_idx,
+                        meta_idx=meta_idx,
                         row_idx=int(row_idx),
                         point_id_start=int(row["point_id_start"]),
                         point_id_end=int(row["point_id_end"]),
@@ -569,19 +544,9 @@ class AllStudyStepSequenceDataset(Dataset):
             self.shared_predecessors,
         )
         n = len(window)
-        if self.include_environment and not self.alphaearth_gpu_cache:
-            rows = [
-                self.chips[record.chip_idx][record.row_idx]
-                for record in window
-            ]
-            env = torch.stack([row[0] for row in rows])
-            env_valid = torch.stack([row[1] for row in rows]).all(
-                dim=1,
-                keepdim=True,
-            )
         target_loc_rowmajor = torch.stack(
             [
-                self.meta[record.chip_idx]["target_loc_rowmajor"][record.row_idx]
+                self.meta[record.meta_idx]["target_loc_rowmajor"][record.row_idx]
                 for record in window
             ]
         )
@@ -591,16 +556,14 @@ class AllStudyStepSequenceDataset(Dataset):
         next_location_features = torch.zeros((n, 3), dtype=torch.float32)
         step_duration_features = torch.zeros((n, 1), dtype=torch.float32)
         first_record = window[0]
-        first_meta = self.meta[first_record.chip_idx]
+        first_meta = self.meta[first_record.meta_idx]
         taxon_node_ids = first_meta["taxon_node_ids"][first_record.row_idx]
         individual_id = []
         taxon_name = []
 
         for t, record in enumerate(window):
-            meta = self.meta[record.chip_idx]
+            meta = self.meta[record.meta_idx]
             row_idx = int(record.row_idx)
-            chip = self.chips[record.chip_idx]
-            steps = chip.step_starts_df
             incoming_valid = bool(meta["incoming_valid"][row_idx])
             start_bearing = float(meta["start_bearing"][row_idx])
             turn_angle = float(meta["turn_angle_rad"][row_idx])
@@ -617,7 +580,7 @@ class AllStudyStepSequenceDataset(Dataset):
             )
             next_location_features[t] = torch.tensor(
                 [
-                    math.log1p(float(steps.at[row_idx, "step_length_m"])),
+                    math.log1p(float(meta["step_length_m"][row_idx])),
                     math.sin(turn_angle) if incoming_valid else 0.0,
                     math.cos(turn_angle) if incoming_valid else 0.0,
                 ],
@@ -632,7 +595,7 @@ class AllStudyStepSequenceDataset(Dataset):
 
         real_mask = torch.ones((n,), dtype=torch.bool)
         final_record = window[-1]
-        final_meta = self.meta[final_record.chip_idx]
+        final_meta = self.meta[final_record.meta_idx]
 
         item = {
             "target_loc_rowmajor": target_loc_rowmajor,
@@ -644,7 +607,7 @@ class AllStudyStepSequenceDataset(Dataset):
             "movement_features": movement_features,
             "step_duration_features": step_duration_features,
             "scale_features": torch.tensor(
-                [math.log(float(self.chips[final_record.chip_idx].pixel_size_m))],
+                [math.log(final_meta["pixel_size_m"])],
                 dtype=torch.float32,
             ),
             "horizon_features": torch.tensor(
@@ -656,30 +619,7 @@ class AllStudyStepSequenceDataset(Dataset):
             "study_id": first_meta["study_id"],
             "individual_id": individual_id,
             "taxon_name": taxon_name,
-            "band_ids": list(self.band_ids),
         }
-        if self.include_environment:
-            if self.alphaearth_gpu_cache:
-                item["alphaearth_group_id"] = torch.stack(
-                    [
-                        self.meta[record.chip_idx]["alphaearth_group_id"][
-                            record.row_idx
-                        ]
-                        for record in window
-                    ]
-                )
-                item["alphaearth_center_deg"] = torch.stack(
-                    [
-                        self.meta[record.chip_idx]["alphaearth_center_deg"][
-                            record.row_idx
-                        ]
-                        for record in window
-                    ]
-                )
-                item["alphaearth_output_hw"] = self.output_hw
-            else:
-                item["x"] = env.contiguous()
-                item["map_valid"] = env_valid.contiguous()
         return item
 
     def sequence_records(self, record):
@@ -724,16 +664,10 @@ def _aligned_origin_metadata(datasets, reference_horizon, all_endpoints):
     study_static_features = {}
     study_context_available = {}
     for horizon, dataset in datasets.items():
-        chips_by_study = {}
-        for chip_idx, metadata in enumerate(dataset.meta):
-            chips_by_study.setdefault(
-                metadata["study_id"], dataset.chips[chip_idx]
-            )
-
         for study_id, required_keys in origins_by_study.items():
             trajectories = trajectories_by_study[study_id]
-            chip = chips_by_study.get(study_id)
-            if chip is None:
+            support = dataset.study_supports.get(study_id)
+            if support is None:
                 origin_features[horizon].update(
                     {
                         key: (torch.zeros(4), torch.zeros(5))
@@ -748,23 +682,17 @@ def _aligned_origin_metadata(datasets, reference_horizon, all_endpoints):
                 continue
 
             study_context_available[horizon, study_id] = True
-            plan = chip.plan
-            max_step_length_m = float(chip.step_buffer_m)
-            pixel_size_m = float(chip.pixel_size_m)
-
-            step_time_s = int(plan.step_spec.step_time_s)
-            gap_q = float(plan.step_spec.gap_q)
-            gap_cutoffs = fit_interval_gap_cutoffs(
-                trajectories.loc[trajectories[SET_COL] == "train"],
-                gap_q=gap_q,
-            )
+            max_step_length_m = support.max_step_length_m
+            pixel_size_m = dataset.study_pixel_sizes_m[study_id]
+            step_time_s = dataset.step_spec.step_time_s
+            gap_q = dataset.step_spec.gap_q
             prepared = prepare_interval_step_starts(
                 trajectories.loc[
                     trajectories[SET_COL].isin(dataset.context_splits)
                 ].copy(),
                 step_time_s=step_time_s,
                 gap_q=gap_q,
-                gap_cutoffs=gap_cutoffs,
+                gap_cutoffs=support.gap_cutoffs,
             )
             required_point_ids = {
                 key[1] for key in required_keys
@@ -879,7 +807,11 @@ class AlignedHorizonSequenceDataset(Dataset):
             horizon: dataset.sequence_len
             for horizon, dataset in self.datasets.items()
         }
-        self.band_ids = self.reference.band_ids
+        self.pixel_sizes_m = [
+            pixel_size_m
+            for dataset in self.datasets.values()
+            for pixel_size_m in dataset.pixel_sizes_m
+        ]
         self.output_hw = self.reference.output_hw
         self.study_ids = self.reference.study_ids
         self.skipped = {
@@ -905,7 +837,7 @@ class AlignedHorizonSequenceDataset(Dataset):
             for group, records in records_by_group.items():
                 first = records[0]
                 step_time_ns = int(
-                    dataset.meta[first.chip_idx]["step_time_ns"]
+                    dataset.meta[first.meta_idx]["step_time_ns"]
                 )
                 self.context_indexes[horizon, group] = _record_index(records)
                 self.step_time_ns[horizon, group] = step_time_ns
@@ -920,7 +852,7 @@ class AlignedHorizonSequenceDataset(Dataset):
 
     @staticmethod
     def _record_group(dataset, record):
-        meta = dataset.meta[record.chip_idx]
+        meta = dataset.meta[record.meta_idx]
         return (
             meta["study_id"],
             meta["individual_id"][record.row_idx],
@@ -1043,7 +975,7 @@ class AlignedHorizonSequenceDataset(Dataset):
         scale, horizon_feature = self.study_static_features[
             horizon, group[0]
         ]
-        reference_meta = self.reference.meta[endpoint.chip_idx]
+        reference_meta = self.reference.meta[endpoint.meta_idx]
         return {
             "target_loc_rowmajor": append_query(
                 "target_loc_rowmajor", torch.tensor(0, dtype=torch.long)
@@ -1084,15 +1016,12 @@ class AlignedHorizonSequenceDataset(Dataset):
 
 def load_dataset(args, taxonomy, split, context_splits, *, allow_empty=False):
     context_splits = list(context_splits)
-    timescale = bench_config.resolve_timescale(args.timescale)
-    alphaearth_gpu_cache = args.alphaearth_gpu_cache
+    step_spec = resolve_movement_timescale(args.timescale)
     loss_boundary = args.loss_boundary
     cache_path = None
     if args.dataset_cache_dir is not None:
         payload = {
             "version": DATASET_CACHE_VERSION,
-            "encoder": args.encoder,
-            "alphaearth_gpu_cache": alphaearth_gpu_cache,
             "loss_boundary": loss_boundary,
             "allow_empty": allow_empty,
             "studies": list(resolve_study_selection(args.studies)),
@@ -1100,11 +1029,13 @@ def load_dataset(args, taxonomy, split, context_splits, *, allow_empty=False):
             "split": split,
             "context_splits": context_splits,
             "sequence_len": args.sequence_len,
-            "output_hw": list(timescale["output_hw"]),
+            "output_hw": list(step_spec.output_hw),
             "geometry": LOCAL_GEOMETRY,
             "taxonomy_sha256": taxonomy.csv_sha256,
         }
-        digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+        digest = hashlib.sha256(
+            json.dumps(payload, sort_keys=True).encode()
+        ).hexdigest()
         cache_path = Path(args.dataset_cache_dir) / f"{digest}.pt"
         if cache_path.exists():
             print(f"loading dataset cache: {cache_path}")
@@ -1117,8 +1048,6 @@ def load_dataset(args, taxonomy, split, context_splits, *, allow_empty=False):
         context_splits=context_splits,
         sequence_len=args.sequence_len,
         taxonomy=taxonomy,
-        include_environment=args.encoder == "spatial",
-        alphaearth_gpu_cache=alphaearth_gpu_cache,
         loss_boundary=loss_boundary,
         allow_empty=allow_empty,
     )
@@ -1176,14 +1105,6 @@ def collate_step_sequences(items):
         "next_location_features",
         "step_duration_features",
     ]
-    if "alphaearth_group_id" in items[0]:
-        time_keys = [
-            "alphaearth_group_id",
-            "alphaearth_center_deg",
-            *time_keys,
-        ]
-    elif "x" in items[0]:
-        time_keys = ["x", "map_valid", *time_keys]
     batch = {
         key: pad_sequence([item[key] for item in items], batch_first=True)
         for key in time_keys
@@ -1195,21 +1116,6 @@ def collate_step_sequences(items):
     batch["horizon_features"] = torch.stack(
         [item["horizon_features"] for item in items]
     )
-    if "alphaearth_center_deg" in batch:
-        real_mask = batch["real_mask"].bool()
-        centers = batch.pop("alphaearth_center_deg")[real_mask].numpy()
-        scales = (
-            batch["scale_features"]
-            .exp()
-            .expand(-1, max_len)[real_mask]
-            .numpy()
-        )
-        longitude, latitude, bounds = alphaearth_query_geometry(
-            centers, scales, items[0]["alphaearth_output_hw"]
-        )
-        batch["alphaearth_longitude_deg"] = torch.from_numpy(longitude)
-        batch["alphaearth_latitude_deg"] = torch.from_numpy(latitude)
-        batch["alphaearth_bounds_deg"] = torch.from_numpy(bounds)
     batch["point_id_start"] = torch.stack([item["point_id_start"] for item in items])
     batch["study_id"] = [item["study_id"] for item in items]
     batch["individual_id"] = [
@@ -1220,7 +1126,6 @@ def collate_step_sequences(items):
         item["taxon_name"] + [""] * (max_len - len(item["taxon_name"]))
         for item in items
     ]
-    batch["band_ids"] = items[0]["band_ids"]
     return batch
 
 

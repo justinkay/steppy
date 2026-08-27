@@ -26,7 +26,6 @@ from launch_slurm import (
     render_script,
     submit_script,
 )
-from step_lvm.alphaearth import AlphaEarthGPUCache
 from step_lvm.data import collate_step_sequences, load_dataset
 from step_lvm.metrics import grid_energy_scores
 from step_lvm.movebench_results import (
@@ -186,7 +185,6 @@ def score_study(summary_path, study_id, output_root):
     taxonomy = TaxonomyVocabulary.from_dict(checkpoint["taxonomy"])
     device = torch.device("cuda")
     model = None
-    alphaearth_cache = None
     baseline_runs, _ = resolve_baseline_runs(
         RESULTS_ROOT, (summary["timescale"],)
     )
@@ -234,13 +232,6 @@ def score_study(summary_path, study_id, output_root):
             loader_kwargs["prefetch_factor"] = args.prefetch_factor
             loader_kwargs["persistent_workers"] = False
         loader = DataLoader(Subset(dataset, indices), **loader_kwargs)
-        if args.alphaearth_gpu_cache:
-            if alphaearth_cache is None:
-                alphaearth_cache = AlphaEarthGPUCache(
-                    dataset.alphaearth_catalog, device, load_workers=16
-                )
-            elif dataset.alphaearth_catalog != alphaearth_cache.catalog:
-                raise ValueError("AlphaEarth catalogs differ between splits")
         if model is None:
             model = build_model(dataset, taxonomy, args, device)
             restore_checkpoint(checkpoint, model)
@@ -252,8 +243,6 @@ def score_study(summary_path, study_id, output_root):
         with atomic_csv(outputs[split], FIELDS) as writer, torch.no_grad():
             for batch in loader:
                 n = int(batch["real_mask"].shape[0])
-                if alphaearth_cache is not None:
-                    batch = alphaearth_cache.materialize(batch)
                 out = forward_batch(
                     model, batch, device, use_amp=True, loss_last_n=1
                 )

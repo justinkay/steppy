@@ -71,7 +71,7 @@ class FixedValidationSubsetTest(unittest.TestCase):
     def test_resolves_manifest_order_and_metadata(self):
         records = [
             SimpleNamespace(
-                chip_idx=0,
+                meta_idx=0,
                 row_idx=index,
                 point_id_start=point_id,
                 point_id_end=point_id + 1,
