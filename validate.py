@@ -219,7 +219,8 @@ def main():
                 dataset = Subset(dataset, indices.tolist())
             num_examples[split] = len(dataset)
             loader_kwargs = {
-                "batch_size": args.batch_size,
+                "batch_size": getattr(args, "validation_batch_size", None)
+                or args.batch_size,
                 "shuffle": False,
                 "num_workers": args.num_workers,
                 "collate_fn": (

@@ -64,6 +64,7 @@ def parse_args():
         action=argparse.BooleanOptionalAction,
         default=False,
     )
+    parser.add_argument("--aligned-single-endpoint", action="store_true")
     parser.add_argument(
         "--validation-splits",
         nargs="+",
@@ -95,6 +96,7 @@ def parse_args():
     parser.add_argument("--timing-every", type=int, default=defaults.TIMING_EVERY)
     parser.add_argument("--val-every", type=int, default=defaults.VAL_EVERY)
     parser.add_argument("--val-examples", type=int, default=defaults.VAL_EXAMPLES)
+    parser.add_argument("--validation-batch-size", type=int)
     parser.add_argument("--no-val", action="store_true")
     parser.add_argument("--lr", type=float, default=defaults.LR)
     parser.add_argument("--weight-decay", type=float, default=defaults.WEIGHT_DECAY)
@@ -230,6 +232,8 @@ def main():
         args.run_dir = checkpoint_path.parent.parent
         args.max_steps = cli_args.max_steps
         args.validation_slurm_config = cli_args.validation_slurm_config
+        if cli_args.validation_batch_size is not None:
+            args.validation_batch_size = cli_args.validation_batch_size
         for key in (
             "taxonomy_csv",
             "dataset_cache_dir",
@@ -257,6 +261,9 @@ def main():
         )
 
     args.aligned_horizons = bool(getattr(args, "aligned_horizons", False))
+    args.aligned_single_endpoint = bool(
+        getattr(args, "aligned_single_endpoint", False)
+    )
     if args.aligned_horizons and tuple(
         getattr(args, "timescales", None) or ()
     ) != ALIGNED_HORIZONS:
@@ -328,6 +335,7 @@ def main():
             taxonomy,
             args.train_split,
             train_context,
+            all_endpoints=not args.aligned_single_endpoint,
         )
         train_dataset_size = len(train_dataset)
     else:
