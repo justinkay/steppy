@@ -9,20 +9,20 @@ import torch
 import torch.nn as nn
 from movebench.geometry import LOCAL_GEOMETRY
 
-from step_lvm.data import ALIGNED_HORIZONS
-from step_lvm.decoder import (
+from steppy.data import ALIGNED_HORIZONS
+from steppy.decoder import (
     CategoricalMovementDecoder,
     LinearCellDecoder,
     MovementKernelDecoder,
 )
-from step_lvm.model import (
+from steppy.model import (
     AlignedHorizonSteppy,
     Steppy,
     TrajectoryBackbone,
     build_transformer_encoder,
 )
-from step_lvm.sequence import StepSequenceBuilder, StepSequenceLayout
-from step_lvm.training import (
+from steppy.sequence import StepSequenceBuilder, StepSequenceLayout
+from steppy.training import (
     CHECKPOINT_VERSION,
     aligned_horizon_view,
     build_model,
@@ -52,7 +52,7 @@ def make_args(
     return SimpleNamespace(
         decoder=decoder,
         next_location_encoding=next_location_encoding,
-        num_filters=num_filters,
+        num_categorical_filters=num_filters,
         movement_filter_bank=[f"gamma/von_mises={num_filters}"],
         movement_length_units="pixels",
         movement_length_parameterization="softplus",
@@ -838,7 +838,7 @@ class EncoderIntegrationTest(unittest.TestCase):
                     config = {
                         "decoder": decoder,
                         "next_location_encoding": encoding,
-                        "num_filters": 2,
+                        "num_categorical_filters": 2,
                         "movement_filter_bank": args.movement_filter_bank,
                         "movement_wta_loss": False,
                     }
@@ -879,7 +879,7 @@ class EncoderIntegrationTest(unittest.TestCase):
                     )
                     self.assertEqual(checkpoint["taxonomy"], taxonomy.to_dict())
                     self.assertNotIn("encoder", checkpoint)
-                    self.assertNotIn("step_lvm_model", checkpoint)
+                    self.assertNotIn("steppy_model", checkpoint)
 
                     restored_model = build_model(
                         dataset,

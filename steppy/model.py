@@ -2,8 +2,8 @@ import torch
 import torch.nn as nn
 from einops import rearrange
 
-from step_lvm.decoder import DecoderFeatures
-from step_lvm.sequence import StepSequenceBuilder
+from steppy.decoder import DecoderFeatures
+from steppy.sequence import StepSequenceBuilder
 
 
 MODEL_DIM = 768

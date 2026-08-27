@@ -27,7 +27,7 @@ from scripts.build_validation_manifest import (
     selection_sha256,
     study_rows,
 )
-from step_lvm.movebench_results import (
+from steppy.movebench_results import (
     BASELINES,
     BASELINE_SPECS,
     MAIN_RESULTS_MANIFEST,
@@ -37,8 +37,8 @@ from step_lvm.movebench_results import (
     read_metric_scores,
     resolve_baseline_runs,
 )
-from step_lvm.training import write_json
-from step_lvm.wandb_logging import log_full_evaluation_result
+from steppy.training import write_json
+from steppy.wandb_logging import log_full_evaluation_result
 
 
 NATIVE_FIELDS = (
@@ -193,7 +193,7 @@ class FullEvaluateTest(unittest.TestCase):
                         "cohort_sha256": "temporal-cohort",
                         "source_metrics_sha256": "temporal-sources",
                         "methods": {
-                            "step_lvm": {
+                            "steppy": {
                                 "normalized_study_macro_energy": 0.8
                             },
                             "baseline_nomove": {
@@ -209,7 +209,7 @@ class FullEvaluateTest(unittest.TestCase):
                         "cohort_sha256": "individual-cohort",
                         "source_metrics_sha256": "individual-sources",
                         "methods": {
-                            "step_lvm": {
+                            "steppy": {
                                 "normalized_study_macro_energy": 0.9
                             },
                             "baseline_nomove": {
@@ -235,7 +235,7 @@ class FullEvaluateTest(unittest.TestCase):
         baseline_context.__enter__.return_value = baseline_run
 
         with tempfile.TemporaryDirectory() as directory, patch(
-            "step_lvm.wandb_logging.wandb.init",
+            "steppy.wandb_logging.wandb.init",
             side_effect=(model_context, baseline_context),
         ) as init:
             log_full_evaluation_result(
@@ -245,7 +245,7 @@ class FullEvaluateTest(unittest.TestCase):
         model_call, baseline_call = init.call_args_list
         self.assertEqual(model_call.kwargs["resume"], "never")
         self.assertEqual(model_call.kwargs["job_type"], "final-evaluation")
-        self.assertEqual(model_call.kwargs["config"]["method"], "step_lvm")
+        self.assertEqual(model_call.kwargs["config"]["method"], "steppy")
         self.assertEqual(
             model_call.kwargs["config"]["model_variant"], "specialist"
         )
@@ -430,11 +430,11 @@ class FullEvaluateTest(unittest.TestCase):
 
             with (
                 patch(
-                    "step_lvm.movebench_results.BASELINE_SPECS",
+                    "steppy.movebench_results.BASELINE_SPECS",
                     specs,
                 ),
                 patch(
-                    "step_lvm.movebench_results.BASELINES",
+                    "steppy.movebench_results.BASELINES",
                     tuple(specs),
                 ),
             ):
@@ -547,7 +547,7 @@ class FullEvaluateTest(unittest.TestCase):
                 self.assertEqual(split_result["common"]["num_points"], 4)
                 self.assertEqual(split_result["common"]["num_studies"], 2)
                 self.assertEqual(
-                    split_result["common"]["methods"]["step_lvm"][
+                    split_result["common"]["methods"]["steppy"][
                         "normalized_study_macro_energy"
                     ],
                     1.0,

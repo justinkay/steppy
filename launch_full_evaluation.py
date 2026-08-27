@@ -13,7 +13,7 @@ from launch_slurm import (
     render_script,
     submit_script,
 )
-from step_lvm import defaults as step_defaults
+from steppy import defaults as step_defaults
 
 
 CPU_CONFIG = REPO_DIR / "configs/slurm/full-evaluation-cpu.yaml"

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import yaml
 
-from step_lvm import defaults
+from steppy import defaults
 
 
 TIMESCALES = defaults.TIMESCALES
@@ -18,7 +18,7 @@ SLURM_DIRECTIVES = (
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Launch Step-LVM Slurm timescale runs.")
+    parser = argparse.ArgumentParser(description="Launch Steppy Slurm timescale runs.")
     parser.add_argument("--config", type=Path, default=Path("configs/slurm/beery.yaml"))
     parser.add_argument("--slurm-time")
     parser.add_argument(

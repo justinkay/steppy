@@ -7,7 +7,7 @@ import torch.nn.functional as F
 
 from movebench.bench.executors.ssf_grid import _parametric_raw_cell_mass
 
-from step_lvm.decoder import (
+from steppy.decoder import (
     CategoricalMovementDecoder,
     DecoderFeatures,
     MovementKernelDecoder,

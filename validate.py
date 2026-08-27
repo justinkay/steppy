@@ -10,16 +10,16 @@ import torch
 from movebench.geometry import LOCAL_GEOMETRY
 from torch.utils.data import DataLoader, Subset
 
-from step_lvm import defaults
-from step_lvm.data import (
+from steppy import defaults
+from steppy.data import (
     collate_aligned_horizon_sequences,
     collate_step_sequences,
     load_aligned_dataset,
     load_dataset,
 )
-from step_lvm.metrics import grid_energy_scores
-from step_lvm.taxonomy import TaxonomyVocabulary
-from step_lvm.training import (
+from steppy.metrics import grid_energy_scores
+from steppy.taxonomy import TaxonomyVocabulary
+from steppy.training import (
     aligned_horizon_view,
     build_model,
     configured_timescales,
@@ -31,7 +31,7 @@ from step_lvm.training import (
     timescale_args,
     write_json,
 )
-from step_lvm.wandb_logging import (
+from steppy.wandb_logging import (
     collect_validation_previews,
     log_validation_result,
 )
@@ -44,7 +44,7 @@ VALIDATION_MANIFEST = (
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Validate a Step-LVM checkpoint.")
+    parser = argparse.ArgumentParser(description="Validate a Steppy checkpoint.")
     parser.add_argument("--checkpoint", type=Path, required=True)
     return parser.parse_args()
 

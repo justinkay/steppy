@@ -22,15 +22,15 @@ from movebench.trajectories import (
 )
 
 from full_evaluate import read_scores
-from step_lvm.movebench_results import (
+from steppy.movebench_results import (
     BASELINES,
     RESULTS_ROOT,
     SPLITS,
     read_baseline_study_scores,
     resolve_baseline_runs,
 )
-from step_lvm.timescales import MOVEMENT_TIMESCALES, resolve_movement_timescale
-from step_lvm.training import write_json
+from steppy.timescales import MOVEMENT_TIMESCALES, resolve_movement_timescale
+from steppy.training import write_json
 
 
 TIMESCALES = tuple(MOVEMENT_TIMESCALES)

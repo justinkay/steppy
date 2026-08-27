@@ -26,16 +26,16 @@ from launch_slurm import (
     render_script,
     submit_script,
 )
-from step_lvm.data import collate_step_sequences, load_dataset
-from step_lvm.metrics import grid_energy_scores
-from step_lvm.movebench_results import (
+from steppy.data import collate_step_sequences, load_dataset
+from steppy.metrics import grid_energy_scores
+from steppy.movebench_results import (
     RESULTS_ROOT,
     SPLITS,
     read_baseline_study_scores,
     resolve_baseline_runs,
 )
-from step_lvm.taxonomy import TaxonomyVocabulary
-from step_lvm.training import (
+from steppy.taxonomy import TaxonomyVocabulary
+from steppy.training import (
     build_model,
     forward_batch,
     load_checkpoint,

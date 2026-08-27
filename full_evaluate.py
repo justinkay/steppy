@@ -15,15 +15,15 @@ import torch
 from movebench.geometry import LOCAL_GEOMETRY
 from torch.utils.data import DataLoader
 
-from step_lvm import defaults
-from step_lvm.data import (
+from steppy import defaults
+from steppy.data import (
     collate_aligned_horizon_sequences,
     collate_step_sequences,
     load_aligned_dataset,
     load_dataset,
 )
-from step_lvm.metrics import grid_energy_scores
-from step_lvm.movebench_results import (
+from steppy.metrics import grid_energy_scores
+from steppy.movebench_results import (
     BASELINES,
     RESULTS_ROOT,
     SPLITS,
@@ -31,9 +31,9 @@ from step_lvm.movebench_results import (
     resolve_baseline_runs,
     sha256,
 )
-from step_lvm.taxonomy import TaxonomyVocabulary
-from step_lvm.timescales import resolve_movement_timescale
-from step_lvm.training import (
+from steppy.taxonomy import TaxonomyVocabulary
+from steppy.timescales import resolve_movement_timescale
+from steppy.training import (
     aligned_horizon_view,
     atomic_file,
     build_model,
@@ -44,14 +44,14 @@ from step_lvm.training import (
     timescale_args,
     write_json,
 )
-from step_lvm.wandb_logging import log_full_evaluation_result
+from steppy.wandb_logging import log_full_evaluation_result
 
 
 VERSION = 3
 REPO_DIR = Path(__file__).resolve().parent
 DATA_ROOT = Path("/archive/vision/beery/movebench")
 os.environ.setdefault("MOVEBENCH_DATA_ROOT", str(DATA_ROOT))
-MODEL_METHOD = "step_lvm"
+MODEL_METHOD = "steppy"
 SCORE_FIELDS = ("study_id", "point_id_start", "energy_score_m")
 METRIC = {
     "name": "energy_score",
@@ -62,7 +62,7 @@ METRIC = {
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Score and aggregate full Step-LVM test-set energy metrics."
+        description="Score and aggregate full Steppy test-set energy metrics."
     )
     commands = parser.add_subparsers(dest="command", required=True)
 

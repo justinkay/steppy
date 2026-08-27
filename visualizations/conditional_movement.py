@@ -25,9 +25,9 @@ from movebench.trajectories import (
     prepare_interval_step_starts,
 )
 
-from step_lvm.data import StepRecord, predecessors_for_records
-from step_lvm.defaults import MOVEBENCH_DATA_ROOT
-from step_lvm.timescales import resolve_movement_timescale
+from steppy.data import StepRecord, predecessors_for_records
+from steppy.defaults import MOVEBENCH_DATA_ROOT
+from steppy.timescales import resolve_movement_timescale
 
 
 def parse_args():

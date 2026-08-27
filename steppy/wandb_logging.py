@@ -8,7 +8,7 @@ import numpy as np
 import torch
 import wandb
 
-from step_lvm.decoder import DecoderFeatures
+from steppy.decoder import DecoderFeatures
 
 
 def collect_validation_previews(previews, batch, out, decoder):
@@ -324,7 +324,7 @@ def log_full_evaluation_result(config, result, lock_path):
     with lock_path.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         for method in methods:
-            is_model = method == "step_lvm"
+            is_model = method == "steppy"
             run_id = hashlib.sha256(
                 (
                     f"model:{config['validation_wandb_id']}:"

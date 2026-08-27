@@ -15,7 +15,7 @@ from movebench.trajectories import (
     bearing_rad,
 )
 
-from step_lvm.data import (
+from steppy.data import (
     ALIGNED_HORIZONS,
     AlignedHorizonSequenceDataset,
     AllStudyStepSequenceDataset,

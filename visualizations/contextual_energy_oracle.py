@@ -22,20 +22,20 @@ from movebench.trajectories import (
 )
 
 from full_evaluate import read_scores
-from step_lvm.movebench_results import (
+from steppy.movebench_results import (
     BASELINES,
     RESULTS_ROOT,
     SPLITS,
     read_baseline_study_scores,
     resolve_baseline_runs,
 )
-from step_lvm.data import (
+from steppy.data import (
     TAXON_COL,
     _incoming_movement_metadata,
     time_features,
 )
-from step_lvm.timescales import resolve_movement_timescale
-from step_lvm.training import write_json
+from steppy.timescales import resolve_movement_timescale
+from steppy.training import write_json
 from visualizations.marginal_energy_lower_bounds import TIMESCALES, metric_rows
 
 

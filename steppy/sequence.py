@@ -45,7 +45,7 @@ class StepSequenceLayout:
     def attention_mask(
         self, num_timesteps: int, device: torch.device
     ) -> torch.Tensor:
-        """Return the blocked-attention mask for the Step-LVM token layout."""
+        """Return the blocked-attention mask for the Steppy token layout."""
         seq_len = self.sequence_length(num_timesteps)
         allowed = torch.zeros(
             seq_len,

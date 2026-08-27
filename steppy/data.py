@@ -35,10 +35,10 @@ from movebench.trajectories import (
     select_step_starts_with_support,
 )
 
-from step_lvm.defaults import MOVEBENCH_DATA_ROOT
-from step_lvm.taxonomy import TaxonomyVocabulary
-from step_lvm.timescales import resolve_movement_timescale
-from step_lvm.training import atomic_torch_save
+from steppy.defaults import MOVEBENCH_DATA_ROOT
+from steppy.taxonomy import TaxonomyVocabulary
+from steppy.timescales import resolve_movement_timescale
+from steppy.training import atomic_torch_save
 
 os.environ.setdefault("MOVEBENCH_DATA_ROOT", MOVEBENCH_DATA_ROOT)
 

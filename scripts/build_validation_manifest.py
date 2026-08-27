@@ -17,14 +17,14 @@ from movebench.trajectories import (
     select_step_starts_with_support,
 )
 
-from step_lvm.movebench_results import (
+from steppy.movebench_results import (
     BASELINES,
     RESULTS_ROOT,
     SPLITS,
     read_baseline_study_scores,
     resolve_baseline_runs,
 )
-from step_lvm.timescales import (
+from steppy.timescales import (
     MOVEMENT_TIMESCALES,
     resolve_movement_timescale,
 )

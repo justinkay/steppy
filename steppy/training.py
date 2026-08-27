@@ -13,15 +13,15 @@ import torch.nn.functional as F
 from movebench.geometry import LOCAL_GEOMETRY
 from torch.utils.data import BatchSampler, RandomSampler
 
-from step_lvm.decoder import MovementKernelDecoder, build_decoder
-from step_lvm.model import (
+from steppy.decoder import MovementKernelDecoder, build_decoder
+from steppy.model import (
     MODEL_DIM,
     AlignedHorizonSteppy,
     Steppy,
     TrajectoryBackbone,
     build_transformer_encoder,
 )
-from step_lvm.sequence import StepSequenceBuilder, StepSequenceLayout
+from steppy.sequence import StepSequenceBuilder, StepSequenceLayout
 
 
 CHECKPOINT_VERSION = 12
@@ -87,7 +87,7 @@ def build_model(dataset, taxonomy, args, device):
         hidden_dim,
         (height, width),
         classifier_weight=classifier_weight,
-        num_filters=args.num_filters,
+        num_categorical_filters=args.num_categorical_filters,
         movement_filter_bank=args.movement_filter_bank,
         movement_length_units=args.movement_length_units,
         movement_length_parameterization=args.movement_length_parameterization,

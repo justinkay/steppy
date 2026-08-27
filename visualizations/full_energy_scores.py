@@ -18,7 +18,7 @@ METHODS = (
     ("issf_mlp_alphaearth_only", "iSSF-MLP"),
     ("deepssf_alphaearth_only", "DeepSSF"),
     ("moveformer_alphaearth_only", "MoveFormer"),
-    ("step_lvm", "Ours"),
+    ("steppy", "Ours"),
 )
 
 

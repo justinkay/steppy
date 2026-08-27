@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 from movebench.geometry import LOCAL_GEOMETRY
 
-from step_lvm import defaults
+from steppy import defaults
 from validate import fixed_validation_subset, load_validation_manifest
 
 

@@ -17,8 +17,8 @@ from launch_slurm import (
     resolve_resume_checkpoint,
     submit_script,
 )
-from step_lvm import defaults
-from step_lvm.data import (
+from steppy import defaults
+from steppy.data import (
     ALIGNED_HORIZONS,
     collate_aligned_horizon_sequences,
     collate_step_sequences,
@@ -26,8 +26,8 @@ from step_lvm.data import (
     load_dataset,
     resolve_study_selection,
 )
-from step_lvm.taxonomy import TaxonomyVocabulary, load_taxonomy_vocabulary
-from step_lvm.training import (
+from steppy.taxonomy import TaxonomyVocabulary, load_taxonomy_vocabulary
+from steppy.training import (
     append_jsonl,
     build_model,
     configured_timescales,
@@ -41,13 +41,13 @@ from step_lvm.training import (
     timescale_args,
     write_json,
 )
-from step_lvm.wandb_logging import init_training_run, new_run_id
+from steppy.wandb_logging import init_training_run, new_run_id
 
 SMOKE_STUDY = "Batbayar_26c82518_raw_merged"
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Train Step-LVM.")
+    parser = argparse.ArgumentParser(description="Train Steppy.")
     parser.add_argument("--model-config", type=Path)
     parser.add_argument("--train-split", default="train")
     parser.add_argument("--studies", default=defaults.STUDY_SELECTION)
@@ -104,7 +104,11 @@ def parse_args():
         choices=("linear", "movement", "categorical_movement"),
         default=defaults.DECODER,
     )
-    parser.add_argument("--num-filters", type=int, default=defaults.NUM_FILTERS)
+    parser.add_argument(
+        "--num-categorical-filters",
+        type=int,
+        default=defaults.NUM_CATEGORICAL_FILTERS,
+    )
     parser.add_argument(
         "--movement-filter-bank",
         nargs="+",

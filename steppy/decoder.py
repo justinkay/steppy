@@ -113,7 +113,7 @@ def build_decoder(
     output_hw,
     *,
     classifier_weight=None,
-    num_filters=4,
+    num_categorical_filters=2,
     movement_filter_bank=("gamma/von_mises=4",),
     movement_length_units="pixels",
     movement_length_parameterization="softplus",
@@ -134,7 +134,7 @@ def build_decoder(
         )
     if decoder_type == "categorical_movement":
         return CategoricalMovementDecoder(
-            d_model, output_hw, num_filters=num_filters
+            d_model, output_hw, num_filters=num_categorical_filters
         )
     raise ValueError(f"Unknown decoder: {decoder_type}")
 
