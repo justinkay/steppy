@@ -13,7 +13,7 @@ from steppy import defaults
 TIMESCALES = defaults.TIMESCALES
 MOVEBENCH2_ENV = Path("/data/vision/beery/scratch/justin/micromamba/envs/movebench2")
 SLURM_DIRECTIVES = (
-    "partition qos account mem cpus_per_task gpus_per_node nodes nodelist time array"
+    "partition qos account mem cpus_per_task gpus_per_node nodes nodelist exclude time array"
 ).split()
 
 
@@ -36,6 +36,7 @@ def parse_args():
     )
     models = parser.add_mutually_exclusive_group()
     models.add_argument("--unified", action="store_true")
+    models.add_argument("--weighted-unified", action="store_true")
     models.add_argument("--aligned-horizons", action="store_true")
     parser.add_argument("--fresh", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
@@ -88,7 +89,7 @@ def render_script(repo_dir, slurm_defaults, job_name, command, output=None):
         "unset WANDB_SERVICE",
         f"cd {shlex.quote(str(repo_dir))}",
         f"export LD_LIBRARY_PATH={MOVEBENCH2_ENV / 'lib'}:${{LD_LIBRARY_PATH:-}}",
-        "export WANDB_MODE=online",
+        "export WANDB_MODE=${WANDB_MODE:-online}",
         shlex.join(["exec", *map(str, command)]),
         "",
     ]
@@ -123,13 +124,18 @@ def main():
     if len(set(args.timescales)) != len(args.timescales):
         raise SystemExit("--timescales must not contain duplicates")
 
+    unified = bool(getattr(args, "unified", False))
+    weighted = bool(getattr(args, "weighted_unified", False))
     aligned = bool(getattr(args, "aligned_horizons", False))
-    if aligned and tuple(args.timescales) != TIMESCALES:
+    if (aligned or weighted) and tuple(args.timescales) != TIMESCALES:
+        option = "--aligned-horizons" if aligned else "--weighted-unified"
         raise SystemExit(
-            "--aligned-horizons requires --timescales 1h 12h 1d 7d"
+            f"{option} requires --timescales 1h 12h 1d 7d"
         )
-    if args.unified or aligned:
-        label = "aligned" if aligned else "unified"
+    if unified or weighted or aligned:
+        label = (
+            "aligned" if aligned else "weighted-unified" if weighted else "unified"
+        )
         run_specs = [
             (
                 label,
@@ -163,11 +169,13 @@ def main():
         model_config = (
             "movement-only-aligned.yaml"
             if aligned
+            else "movement-only-unified-weighted.yaml"
+            if weighted
             else "movement-only-unified.yaml"
         )
         model_args = (
             ["--model-config", repo_dir / "configs/models" / model_config]
-            if args.unified or aligned
+            if unified or weighted or aligned
             else []
         )
         command = [

@@ -10,6 +10,9 @@ from matplotlib.lines import Line2D
 
 TIMESCALES = ("1h", "12h", "1d", "7d")
 SPLITS = ("test_temporal", "test_individual")
+DIRECT_METHOD = "ours_direct"
+UNIFIED_METHOD = "steppy_unified"
+UNIFIED_LABEL = "Ours-unified-1h83750-12h48750-1d58750-7d15000"
 METHODS = (
     ("baseline_nomove", "No-move"),
     ("baseline_constvel", "Constant velocity"),
@@ -18,13 +21,15 @@ METHODS = (
     ("issf_mlp_alphaearth_only", "iSSF-MLP"),
     ("deepssf_alphaearth_only", "DeepSSF"),
     ("moveformer_alphaearth_only", "MoveFormer"),
-    ("steppy", "Ours"),
+    (DIRECT_METHOD, "Ours-direct"),
+    (UNIFIED_METHOD, "Ours-unified"),
 )
 
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Plot full MoveBench energy scores.")
     parser.add_argument("summaries", nargs=4, type=Path)
+    parser.add_argument("--unified-summaries", nargs=4, type=Path)
     parser.add_argument(
         "--output-dir",
         type=Path,
@@ -38,9 +43,20 @@ def parse_args():
     return parser.parse_args()
 
 
+def load_results(paths):
+    results = [json.loads(path.read_text()) for path in paths]
+    for timescale, result in zip(TIMESCALES, results):
+        if result["timescale"] != timescale:
+            raise ValueError(f"expected {timescale}, got {result['timescale']}")
+    return results
+
+
 def main():
     args = parse_args()
-    results = [json.loads(path.read_text()) for path in args.summaries]
+    results = load_results(args.summaries)
+    unified_results = (
+        load_results(args.unified_summaries) if args.unified_summaries else None
+    )
     marginal = (
         json.loads(args.marginal_lower_bounds.read_text())
         if args.marginal_lower_bounds
@@ -66,10 +82,6 @@ def main():
         if args.smoothness_lower_bound
         else None
     )
-    for timescale, result in zip(TIMESCALES, results):
-        if result["timescale"] != timescale:
-            raise ValueError(f"expected {timescale}, got {result['timescale']}")
-
     colors = dict(
         zip((method for method, _ in METHODS), plt.get_cmap("tab10").colors)
     )
@@ -77,7 +89,13 @@ def main():
     maximum = 1.0
     for row, split in enumerate(SPLITS):
         for column, (timescale, result) in enumerate(zip(TIMESCALES, results)):
-            methods = result["splits"][split]["common"]["methods"]
+            methods = dict(result["splits"][split]["common"]["methods"])
+            direct_method = "steppy" if "steppy" in methods else "step_lvm"
+            methods[DIRECT_METHOD] = methods[direct_method]
+            if unified_results:
+                methods[UNIFIED_METHOD] = unified_results[column]["splits"][split][
+                    "common"
+                ]["methods"]["steppy"]
             available = [
                 (method, label) for method, label in METHODS if method in methods
             ]
@@ -191,7 +209,17 @@ def main():
             ncol=min(3, len(references)),
             frameon=False,
         )
-    figure.tight_layout(rect=(0, 0, 1, 0.9 if len(references) > 3 else 0.95))
+    if unified_results:
+        figure.text(
+            0.5,
+            0.01,
+            UNIFIED_LABEL,
+            horizontalalignment="center",
+        )
+    top = 0.9 if len(references) > 3 else 0.95
+    figure.tight_layout(
+        rect=(0, 0.05 if unified_results else 0, 1, top)
+    )
     args.output_dir.mkdir(parents=True, exist_ok=True)
     for suffix in ("png", "pdf"):
         figure.savefig(

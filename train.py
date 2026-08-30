@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import argparse
+import math
+import random
 import sys
 import time
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
@@ -31,6 +34,7 @@ from steppy.training import (
     append_jsonl,
     build_model,
     configured_timescales,
+    endpoint_grid_energy_loss,
     forward_aligned_batch,
     forward_batch,
     load_checkpoint,
@@ -46,6 +50,14 @@ from steppy.wandb_logging import init_training_run, new_run_id
 SMOKE_STUDY = "Batbayar_26c82518_raw_merged"
 
 
+def parse_task_step(value):
+    try:
+        timescale, steps = value.split("=", 1)
+        return timescale, int(steps)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected HORIZON=STEPS") from exc
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Train Steppy.")
     parser.add_argument("--model-config", type=Path)
@@ -57,6 +69,12 @@ def parse_args():
     )
     timescale.add_argument(
         "--timescales", nargs="+", choices=defaults.TIMESCALES, default=None
+    )
+    parser.add_argument(
+        "--task-steps",
+        nargs="+",
+        type=parse_task_step,
+        metavar="HORIZON=STEPS",
     )
     parser.add_argument(
         "--aligned-horizons",
@@ -72,6 +90,7 @@ def parse_args():
     parser.add_argument("--taxonomy-csv", type=Path, default=defaults.TAXONOMY_CSV)
     parser.add_argument("--sequence-len", type=int, default=defaults.SEQUENCE_LEN)
     parser.add_argument("--batch-size", type=int, default=defaults.BATCH_SIZE)
+    parser.add_argument("--study-sampling-alpha", type=float, default=1.0)
     parser.add_argument("--num-workers", type=int, default=defaults.NUM_WORKERS)
     parser.add_argument(
         "--pin-memory",
@@ -93,6 +112,12 @@ def parse_args():
     parser.add_argument("--validation-batch-size", type=int)
     parser.add_argument("--no-val", action="store_true")
     parser.add_argument("--lr", type=float, default=defaults.LR)
+    parser.add_argument(
+        "--lr-schedule", choices=("constant", "cosine"), default="constant"
+    )
+    parser.add_argument("--warmup-steps", type=int, default=0)
+    parser.add_argument("--lr-decay-start", type=int, default=0)
+    parser.add_argument("--min-lr-ratio", type=float, default=0.05)
     parser.add_argument("--weight-decay", type=float, default=defaults.WEIGHT_DECAY)
     parser.add_argument(
         "--next-location-encoding",
@@ -130,6 +155,7 @@ def parse_args():
         action="store_true",
         default=defaults.MOVEMENT_WTA_LOSS,
     )
+    parser.add_argument("--energy-loss-weight", type=float, default=0.0)
     parser.add_argument("--loss-last-n", type=int, default=0)
     parser.add_argument(
         "--loss-boundary",
@@ -157,6 +183,7 @@ def parse_args():
     )
     parser.add_argument("--wandb-entity", default=defaults.WANDB_ENTITY)
     parser.add_argument("--wandb-project", default=defaults.WANDB_PROJECT)
+    parser.add_argument("--wandb-visualizations", action="store_true")
     parser.add_argument("--smoke", action="store_true")
     config_args, _ = parser.parse_known_args()
     if config_args.model_config:
@@ -188,6 +215,20 @@ def timer(device):
     return time.perf_counter()
 
 
+def scheduled_learning_rate(args, step):
+    if args.warmup_steps and step < args.warmup_steps:
+        return args.lr * (step + 1) / args.warmup_steps
+    if args.lr_schedule == "constant":
+        return args.lr
+    decay_start = max(args.warmup_steps, getattr(args, "lr_decay_start", 0))
+    decay_steps = max(args.max_steps - decay_start - 1, 1)
+    progress = min(max((step - decay_start) / decay_steps, 0.0), 1.0)
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return args.lr * (
+        args.min_lr_ratio + (1.0 - args.min_lr_ratio) * cosine
+    )
+
+
 def configure_unified_args(args):
     if not args.timescales:
         return
@@ -206,6 +247,38 @@ def configure_unified_args(args):
     args.sequence_len = max(args.sequence_lens.values())
 
 
+def configure_task_steps(args):
+    raw = getattr(args, "task_steps", None) or {}
+    if not isinstance(raw, dict) and len(dict(raw)) != len(raw):
+        raise ValueError("--task-steps must not contain duplicates")
+    args.task_steps = {
+        timescale: int(steps) for timescale, steps in dict(raw).items()
+    }
+    if not args.task_steps:
+        return
+    timescales = tuple(getattr(args, "timescales", None) or ())
+    if getattr(args, "aligned_horizons", False) or not timescales:
+        raise ValueError("--task-steps requires unaligned --timescales")
+    if set(args.task_steps) != set(timescales):
+        raise ValueError("--task-steps must specify every configured timescale")
+    if any(steps <= 0 for steps in args.task_steps.values()):
+        raise ValueError("--task-steps values must be positive")
+    schedule_steps = sum(args.task_steps.values())
+    args.max_steps = args.max_steps or schedule_steps
+    if args.max_steps > schedule_steps:
+        raise ValueError("--max-steps exceeds the task schedule")
+
+
+def shuffled_task_schedule(timescales, task_steps, seed):
+    schedule = [
+        timescale
+        for timescale in timescales
+        for _ in range(task_steps[timescale])
+    ]
+    random.Random(seed).shuffle(schedule)
+    return schedule
+
+
 def main():
     cli_args = parse_args()
     checkpoint = None
@@ -218,6 +291,7 @@ def main():
         args.resume = checkpoint_path
         args.run_dir = checkpoint_path.parent.parent
         args.max_steps = cli_args.max_steps
+        args.wandb_visualizations = cli_args.wandb_visualizations
         args.validation_slurm_config = cli_args.validation_slurm_config
         if cli_args.validation_batch_size is not None:
             args.validation_batch_size = cli_args.validation_batch_size
@@ -251,6 +325,15 @@ def main():
     args.aligned_single_endpoint = bool(
         getattr(args, "aligned_single_endpoint", False)
     )
+    args.study_sampling_alpha = float(
+        getattr(args, "study_sampling_alpha", 1.0)
+    )
+    args.lr_schedule = getattr(args, "lr_schedule", "constant")
+    args.warmup_steps = int(getattr(args, "warmup_steps", 0))
+    args.lr_decay_start = int(getattr(args, "lr_decay_start", 0))
+    args.min_lr_ratio = float(getattr(args, "min_lr_ratio", 0.05))
+    args.energy_loss_weight = float(getattr(args, "energy_loss_weight", 0.0))
+    configure_task_steps(args)
     if args.aligned_horizons and tuple(
         getattr(args, "timescales", None) or ()
     ) != ALIGNED_HORIZONS:
@@ -259,6 +342,26 @@ def main():
         )
     if args.loss_last_n < 0:
         raise ValueError("--loss-last-n must be non-negative")
+    if not 0.0 <= args.study_sampling_alpha <= 1.0:
+        raise ValueError("--study-sampling-alpha must be between 0 and 1")
+    if args.aligned_horizons and args.study_sampling_alpha != 1.0:
+        raise ValueError("study sampling is not supported for aligned horizons")
+    if args.warmup_steps < 0:
+        raise ValueError("--warmup-steps must be non-negative")
+    if args.lr_decay_start < 0:
+        raise ValueError("--lr-decay-start must be non-negative")
+    if not 0.0 <= args.min_lr_ratio <= 1.0:
+        raise ValueError("--min-lr-ratio must be between 0 and 1")
+    if args.lr_schedule == "cosine" and not args.max_steps:
+        raise ValueError("--lr-schedule cosine requires --max-steps")
+    if args.max_steps and args.warmup_steps >= args.max_steps:
+        raise ValueError("--warmup-steps must be less than --max-steps")
+    if args.max_steps and args.lr_decay_start >= args.max_steps:
+        raise ValueError("--lr-decay-start must be less than --max-steps")
+    if args.energy_loss_weight < 0.0:
+        raise ValueError("--energy-loss-weight must be non-negative")
+    if args.energy_loss_weight and args.aligned_horizons:
+        raise ValueError("energy loss is not supported for aligned horizons")
     if args.movement_wta_loss and args.decoder != "movement":
         raise ValueError("--movement-wta-loss requires --decoder movement")
     if args.decoder != "movement" and (
@@ -350,6 +453,12 @@ def main():
         if wandb_run:
             wandb_run.finish()
         return
+    task_schedule = (
+        shuffled_task_schedule(timescales, args.task_steps, args.seed)
+        if args.task_steps
+        else None
+    )
+    task_loader_steps = Counter(task_schedule[:global_step]) if task_schedule else {}
 
     if aligned:
         loader_seed = args.seed
@@ -358,6 +467,7 @@ def main():
             args.batch_size,
             loader_seed,
             global_step,
+            args.study_sampling_alpha,
         )
         loader_kwargs = {
             "batch_sampler": batch_sampler,
@@ -379,7 +489,10 @@ def main():
                 train_datasets[timescale],
                 args.batch_size,
                 loader_seed,
-                global_step,
+                task_loader_steps.get(timescale, 0)
+                if task_schedule
+                else global_step,
+                args.study_sampling_alpha,
             )
             loader_kwargs = {
                 "batch_sampler": batch_sampler,
@@ -404,7 +517,7 @@ def main():
         model.decoder.compile(dynamic=True)
     optimizer = torch.optim.AdamW(
         model.parameters(),
-        lr=args.lr,
+        lr=scheduled_learning_rate(args, global_step),
         weight_decay=args.weight_decay,
         fused=device.type == "cuda",
     )
@@ -426,8 +539,14 @@ def main():
     model.train()
     data_start = timer(device) if args.timing_every else None
     while True:
+        current_lr = scheduled_learning_rate(args, global_step)
+        for group in optimizer.param_groups:
+            group["lr"] = current_lr
         if aligned:
             batch = next(train_loader_iter)
+        elif task_schedule:
+            timescale = task_schedule[global_step]
+            batches = {timescale: next(train_loader_iters[timescale])}
         else:
             batches = {
                 timescale: next(train_loader_iters[timescale])
@@ -455,6 +574,7 @@ def main():
                 for timescale, batch in batches.items()
             }
         train_losses = {}
+        train_energy_losses = {}
         loss_timesteps = {}
         optimizer.zero_grad(set_to_none=True)
         if aligned:
@@ -498,7 +618,20 @@ def main():
                 if args.timing_every:
                     forward_end = timer(device)
                     timings["forward_s"] += forward_end - forward_start
-                (out["loss"] / len(timescales)).backward()
+                objective = out["loss"]
+                if args.energy_loss_weight:
+                    energy_loss = endpoint_grid_energy_loss(
+                        out,
+                        batch,
+                        train_datasets[timescale].output_hw,
+                    )
+                    objective = (
+                        objective + args.energy_loss_weight * energy_loss
+                    )
+                    train_energy_losses[timescale] = float(
+                        energy_loss.detach().cpu()
+                    )
+                (objective / len(batches)).backward()
                 if args.timing_every:
                     backward_end = timer(device)
                     timings["backward_s"] += backward_end - forward_end
@@ -520,7 +653,12 @@ def main():
             global_step == 1 or global_step % args.timing_every == 0
         )
         if log_step or timing_step:
-            row = {"split": "train", "step": global_step, "loss": train_loss}
+            row = {
+                "split": "train",
+                "step": global_step,
+                "loss": train_loss,
+                "lr": current_lr,
+            }
             if unified:
                 row.update(
                     {
@@ -529,10 +667,14 @@ def main():
                         "loss_timesteps": loss_timesteps,
                     }
                 )
+                if train_energy_losses:
+                    row["energy_losses"] = train_energy_losses
             else:
                 timescale = timescales[0]
                 row["batch_timesteps"] = batch_timesteps[timescale]
                 row["loss_timesteps"] = loss_timesteps[timescale]
+                if train_energy_losses:
+                    row["energy_loss"] = train_energy_losses[timescale]
             if timing_step:
                 row.update(timings)
                 if device.type == "cuda":
@@ -555,6 +697,10 @@ def main():
                         f"train/{timescale}/loss": loss
                         for timescale, loss in train_losses.items()
                     },
+                    **{
+                        f"train/{timescale}/energy_loss": loss
+                        for timescale, loss in train_energy_losses.items()
+                    },
                 }
             else:
                 prefix = (
@@ -563,6 +709,11 @@ def main():
                     else "train"
                 )
                 wandb_metrics = {f"{prefix}/loss": train_loss}
+                if train_energy_losses:
+                    wandb_metrics[f"{prefix}/energy_loss"] = (
+                        train_energy_losses[timescales[0]]
+                    )
+            wandb_metrics["train/lr"] = current_lr
             wandb_run.log(wandb_metrics, step=global_step)
 
         validation_due = (

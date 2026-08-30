@@ -238,13 +238,14 @@ def log_validation_result(config, result, lock_path, previews):
                                 "energy_scores_m"
                             ].items():
                                 metrics[f"{prefix}/{split}_energy_score_m"] = score
-                        for split, examples in previews[timescale].items():
-                            if examples:
-                                metrics[f"{prefix}/{split}_predictions"] = (
-                                    _movement_validation_image(
-                                        split, examples, result["step"]
+                        if config.get("wandb_visualizations"):
+                            for split, examples in previews[timescale].items():
+                                if examples:
+                                    metrics[f"{prefix}/{split}_predictions"] = (
+                                        _movement_validation_image(
+                                            split, examples, result["step"]
+                                        )
                                     )
-                                )
                 else:
                     prefix = (
                         f"validation/{config['timescale']}"
@@ -269,13 +270,14 @@ def log_validation_result(config, result, lock_path, previews):
                         ]
                         for split, score in result["energy_scores_m"].items():
                             metrics[f"{prefix}/{split}_energy_score_m"] = score
-                    for split, examples in previews.items():
-                        if examples:
-                            metrics[f"{prefix}/{split}_predictions"] = (
-                                _movement_validation_image(
-                                    split, examples, result["step"]
+                    if config.get("wandb_visualizations"):
+                        for split, examples in previews.items():
+                            if examples:
+                                metrics[f"{prefix}/{split}_predictions"] = (
+                                    _movement_validation_image(
+                                        split, examples, result["step"]
+                                    )
                                 )
-                            )
                 run.log(metrics)
     except Exception as exc:
         print(f"W&B validation logging failed: {exc}")

@@ -29,6 +29,8 @@ def parse_args():
     model.add_argument(
         "--timescales", nargs="+", choices=step_defaults.TIMESCALES
     )
+    model.add_argument("--exclude")
+    model.add_argument("--step", type=int)
     return parser.parse_args()
 
 
@@ -51,8 +53,10 @@ def launch_pair(array, aggregate, dry_run):
     print(f"aggregate: {aggregate_job}")
 
 
-def launch_model_timescale(config, run_dir, dry_run, timescale):
-    manifest = prepare_model(run_dir, timescale=timescale)
+def launch_model_timescale(
+    config, run_dir, dry_run, timescale, exclude=None, step=None
+):
+    manifest = prepare_model(run_dir, step=step, timescale=timescale)
     output_dir = model_output_dir(manifest)
     summary_path = output_dir / "summary.json"
     if summary_path.exists():
@@ -65,6 +69,8 @@ def launch_model_timescale(config, run_dir, dry_run, timescale):
             print(f"model result already complete: {summary_path}")
             return
     slurm_defaults = load_slurm_defaults(Path(config["validation_slurm_config"]))
+    if exclude:
+        slurm_defaults["exclude"] = exclude
     cpu_defaults = load_slurm_defaults(CPU_CONFIG)
     logs = output_dir / "logs"
     logs.mkdir(parents=True, exist_ok=True)
@@ -98,7 +104,7 @@ def launch_model_timescale(config, run_dir, dry_run, timescale):
     launch_pair(array, aggregate, dry_run)
 
 
-def launch_model(run_dir, dry_run, timescales=None):
+def launch_model(run_dir, dry_run, timescales=None, exclude=None, step=None):
     config = json.loads((Path(run_dir) / "config.json").read_text())
     available = tuple(config.get("timescales") or (config["timescale"],))
     selected = tuple(timescales or available)
@@ -110,12 +116,20 @@ def launch_model(run_dir, dry_run, timescales=None):
     if len(set(selected)) != len(selected):
         raise ValueError("--timescales must not contain duplicates")
     for timescale in selected:
-        launch_model_timescale(config, run_dir, dry_run, timescale)
+        launch_model_timescale(
+            config, run_dir, dry_run, timescale, exclude, step
+        )
 
 
 def main():
     args = parse_args()
-    launch_model(args.run_dir, args.dry_run, args.timescales)
+    launch_model(
+        args.run_dir,
+        args.dry_run,
+        args.timescales,
+        args.exclude,
+        args.step,
+    )
 
 
 if __name__ == "__main__":

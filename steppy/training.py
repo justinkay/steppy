@@ -2,6 +2,7 @@ import json
 import os
 import tempfile
 import uuid
+from collections import Counter
 from contextlib import contextmanager
 from copy import copy
 from itertools import count, islice
@@ -11,9 +12,10 @@ from statistics import median
 import torch
 import torch.nn.functional as F
 from movebench.geometry import LOCAL_GEOMETRY
-from torch.utils.data import BatchSampler, RandomSampler
+from torch.utils.data import BatchSampler, RandomSampler, WeightedRandomSampler
 
 from steppy.decoder import MovementKernelDecoder, build_decoder
+from steppy.metrics import grid_energy_scores
 from steppy.model import (
     MODEL_DIM,
     AlignedHorizonSteppy,
@@ -40,13 +42,33 @@ def timescale_args(args, timescale):
     return current
 
 
-def shuffled_batches(dataset, batch_size, seed, start_step):
+def study_sampling_weights(dataset, alpha):
+    study_ids = [
+        dataset.meta[record.meta_idx]["study_id"] for record in dataset.windows
+    ]
+    counts = Counter(study_ids)
+    return torch.tensor(
+        [counts[study_id] ** (alpha - 1.0) for study_id in study_ids],
+        dtype=torch.double,
+    )
+
+
+def shuffled_batches(
+    dataset, batch_size, seed, start_step, study_sampling_alpha=1.0
+):
     batches_per_cycle = (len(dataset) + batch_size - 1) // batch_size
     cycle, start_batch = divmod(start_step, batches_per_cycle)
     for cycle in count(cycle):
-        sampler = RandomSampler(
-            dataset,
-            generator=torch.Generator().manual_seed(seed + cycle),
+        generator = torch.Generator().manual_seed(seed + cycle)
+        sampler = (
+            RandomSampler(dataset, generator=generator)
+            if study_sampling_alpha == 1.0
+            else WeightedRandomSampler(
+                study_sampling_weights(dataset, study_sampling_alpha),
+                len(dataset),
+                replacement=True,
+                generator=generator,
+            )
         )
         batches = BatchSampler(sampler, batch_size, drop_last=False)
         yield from islice(batches, start_batch, None)
@@ -218,6 +240,27 @@ def forward_aligned_batch(
         out["loss_mask"] = loss_mask
         out["target_loc_rowmajor"] = targets
     return out
+
+
+def endpoint_grid_energy_loss(out, batch, output_hw):
+    mask = out["loss_mask"]
+    positions = torch.arange(mask.shape[1], device=mask.device)
+    timesteps = torch.where(mask, positions, -1).max(dim=1).values
+    if (timesteps < 0).any():
+        raise ValueError("energy loss requires one supervised endpoint per window")
+    rows = torch.arange(len(timesteps), device=mask.device)
+    logits = out["next_step_logits"][rows, timesteps]
+    probs = torch.softmax(logits.double(), dim=-1).reshape(
+        len(rows), *output_hw
+    )
+    pixel_size_m = batch["scale_features"].exp().squeeze(-1).to(mask.device)
+    target_xy_pixels = batch["target_xy_m"].to(mask.device) / pixel_size_m[:, None]
+    scores = grid_energy_scores(
+        probs,
+        target_xy_pixels,
+        torch.ones_like(pixel_size_m),
+    )
+    return scores.mean().to(logits.dtype)
 
 
 def aligned_horizon_view(batch, out, horizon):

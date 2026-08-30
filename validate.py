@@ -264,7 +264,8 @@ def main():
                         )
                     total_examples += n
                     if (
-                        config.get("wandb_project")
+                        config.get("wandb_visualizations")
+                        and config.get("wandb_project")
                         and args.decoder == "movement"
                     ):
                         collect_validation_previews(
