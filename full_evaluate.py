@@ -182,6 +182,7 @@ def prepare_model(run_dir, step=None, timescale=None):
         "checkpoint": str(checkpoint_path),
         "checkpoint_sha256": sha256(checkpoint_path),
         "checkpoint_size": checkpoint_path.stat().st_size,
+        "model_weights": "ema" if "ema_model" in checkpoint else "raw",
         "timescale": timescale,
         "unified": bool(config.get("timescales")),
         "geometry": LOCAL_GEOMETRY,
@@ -298,7 +299,7 @@ def score_model_study(run_dir, step=None, study_id=None, timescale=None):
             continue
         if model is None:
             model = build_model(dataset, taxonomy, model_args, device)
-            restore_checkpoint(checkpoint, model)
+            restore_checkpoint(checkpoint, model, use_ema=True)
             model.eval()
 
         output_hw = dataset.output_hw

@@ -218,6 +218,16 @@ def log_validation_result(config, result, lock_path, previews):
                         "validation/mean_loss", step_metric="checkpoint_step"
                     )
                     metrics["validation/mean_loss"] = result["mean_loss"]
+                    if "mean_study_macro_loss" in result:
+                        for name in (
+                            "mean_study_macro_loss",
+                            "mean_normalized_study_macro_energy",
+                        ):
+                            run.define_metric(
+                                f"validation/{name}",
+                                step_metric="checkpoint_step",
+                            )
+                            metrics[f"validation/{name}"] = result[name]
                     for timescale, section in result["timescales"].items():
                         prefix = f"validation/{timescale}"
                         run.define_metric(
@@ -230,6 +240,18 @@ def log_validation_result(config, result, lock_path, previews):
                                 for split, loss in section["losses"].items()
                             }
                         )
+                        if "study_macro_losses" in section:
+                            metrics[f"{prefix}/mean_study_macro_loss"] = section[
+                                "mean_study_macro_loss"
+                            ]
+                            metrics.update(
+                                {
+                                    f"{prefix}/{split}_study_macro_loss": loss
+                                    for split, loss in section[
+                                        "study_macro_losses"
+                                    ].items()
+                                }
+                            )
                         if "energy_scores_m" in section:
                             metrics[f"{prefix}/mean_energy_score_m"] = section[
                                 "mean_energy_score_m"
@@ -238,6 +260,19 @@ def log_validation_result(config, result, lock_path, previews):
                                 "energy_scores_m"
                             ].items():
                                 metrics[f"{prefix}/{split}_energy_score_m"] = score
+                            if (
+                                "normalized_study_macro_energy_scores"
+                                in section
+                            ):
+                                metrics[
+                                    f"{prefix}/mean_normalized_study_macro_energy"
+                                ] = section["mean_normalized_study_macro_energy"]
+                                for split, score in section[
+                                    "normalized_study_macro_energy_scores"
+                                ].items():
+                                    metrics[
+                                        f"{prefix}/{split}_normalized_study_macro_energy"
+                                    ] = score
                         if config.get("wandb_visualizations"):
                             for split, examples in previews[timescale].items():
                                 if examples:
@@ -264,12 +299,34 @@ def log_validation_result(config, result, lock_path, previews):
                             },
                         }
                     )
+                    if "study_macro_losses" in result:
+                        metrics[f"{prefix}/mean_study_macro_loss"] = result[
+                            "mean_study_macro_loss"
+                        ]
+                        metrics.update(
+                            {
+                                f"{prefix}/{split}_study_macro_loss": loss
+                                for split, loss in result[
+                                    "study_macro_losses"
+                                ].items()
+                            }
+                        )
                     if "energy_scores_m" in result:
                         metrics[f"{prefix}/mean_energy_score_m"] = result[
                             "mean_energy_score_m"
                         ]
                         for split, score in result["energy_scores_m"].items():
                             metrics[f"{prefix}/{split}_energy_score_m"] = score
+                        if "normalized_study_macro_energy_scores" in result:
+                            metrics[
+                                f"{prefix}/mean_normalized_study_macro_energy"
+                            ] = result["mean_normalized_study_macro_energy"]
+                            for split, score in result[
+                                "normalized_study_macro_energy_scores"
+                            ].items():
+                                metrics[
+                                    f"{prefix}/{split}_normalized_study_macro_energy"
+                                ] = score
                     if config.get("wandb_visualizations"):
                         for split, examples in previews.items():
                             if examples:

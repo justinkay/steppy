@@ -4,9 +4,9 @@ import argparse
 import hashlib
 import json
 import os
+from collections import Counter
 from pathlib import Path
 
-import torch
 from movebench import Study
 from movebench.geometry import LOCAL_GEOMETRY
 from movebench.study import resolve_study_selection
@@ -16,6 +16,7 @@ from movebench.trajectories import (
     load_trajectories_csv,
     select_step_starts_with_support,
 )
+import torch
 
 from steppy.movebench_results import (
     BASELINES,
@@ -38,7 +39,7 @@ def parse_args():
         description="Select fixed validation cohorts from native MoveBench metrics."
     )
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--num-samples", type=int, default=2500)
+    parser.add_argument("--num-samples", type=int, default=5000)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
         "--timescales",
@@ -122,10 +123,34 @@ def select_rows(rows, count, seed):
         raise ValueError(
             f"requested {count} validation rows from an eligible pool of {len(rows)}"
         )
-    order = torch.randperm(
-        len(rows), generator=torch.Generator().manual_seed(seed)
-    )[:count]
-    return [rows[index] for index in order.tolist()]
+    rows_by_study = {}
+    for row in rows:
+        rows_by_study.setdefault(row["study_id"], []).append(row)
+    if len(rows_by_study) > count:
+        raise ValueError(
+            f"requested {count} validation rows for {len(rows_by_study)} studies"
+        )
+
+    sample_counts = {study_id: 0 for study_id in rows_by_study}
+    remaining = count
+    while remaining:
+        for study_id, study_rows in rows_by_study.items():
+            if sample_counts[study_id] < len(study_rows):
+                sample_counts[study_id] += 1
+                remaining -= 1
+                if not remaining:
+                    break
+
+    generator = torch.Generator().manual_seed(seed)
+    selected = []
+    for study_id, study_rows in rows_by_study.items():
+        order = torch.randperm(len(study_rows), generator=generator)
+        selected.extend(
+            study_rows[index]
+            for index in order[: sample_counts[study_id]].tolist()
+        )
+    order = torch.randperm(len(selected), generator=generator)
+    return [selected[index] for index in order.tolist()]
 
 
 def source_metrics_sha256(provenance):
@@ -155,16 +180,16 @@ def main():
     )
     studies = list(resolve_study_selection("all"))
     manifest = {
-        "version": 4,
-        "cohort_version": "4",
+        "version": 5,
+        "cohort_version": "5",
         "seed": args.seed,
         "num_samples_per_split": args.num_samples,
         "splits": list(SPLITS),
         "geometry": LOCAL_GEOMETRY,
         "baselines": sources,
         "selection": (
-            "torch.randperm(seed) over lexicographically sorted identities "
-            "with native finite metrics for every baseline"
+            "equalized study quotas with torch.randperm(seed) within each study "
+            "over identities with native finite metrics for every baseline"
         ),
         "timescales": {},
     }
@@ -173,19 +198,36 @@ def main():
         manifest["timescales"][timescale] = {}
         for split in SPLITS:
             eligible = []
+            eligible_by_study = {}
             provenance = {}
             for study_id in studies:
                 rows, sources_by_method = study_rows(
                     study_id, timescale, split, run_dirs
                 )
                 eligible.extend(rows)
+                if rows:
+                    eligible_by_study[study_id] = rows
                 if sources_by_method:
                     provenance[study_id] = sources_by_method
             selected = select_rows(eligible, args.num_samples, args.seed)
+            sample_counts = Counter(row["study_id"] for row in selected)
             manifest["timescales"][timescale][split] = {
                 "eligible_count": len(eligible),
+                "eligible_study_count": len(eligible_by_study),
                 "source_metrics_sha256": source_metrics_sha256(provenance),
                 "selection_sha256": selection_sha256(selected),
+                "studies": {
+                    study_id: {
+                        "eligible_count": len(rows),
+                        "sample_count": sample_counts[study_id],
+                        "baseline_nomove_mean_energy_m": sum(
+                            row["energy_score_m"]["baseline_nomove"]
+                            for row in rows
+                        )
+                        / len(rows),
+                    }
+                    for study_id, rows in eligible_by_study.items()
+                },
                 "samples": selected,
             }
             print(

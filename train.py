@@ -118,6 +118,8 @@ def parse_args():
     parser.add_argument("--warmup-steps", type=int, default=0)
     parser.add_argument("--lr-decay-start", type=int, default=0)
     parser.add_argument("--min-lr-ratio", type=float, default=0.05)
+    parser.add_argument("--ema-alpha", type=float, default=0.0)
+    parser.add_argument("--ema-start-step", type=int, default=0)
     parser.add_argument("--weight-decay", type=float, default=defaults.WEIGHT_DECAY)
     parser.add_argument(
         "--next-location-encoding",
@@ -229,6 +231,19 @@ def scheduled_learning_rate(args, step):
     )
 
 
+def initialize_ema_state(model):
+    return {key: value.detach().clone() for key, value in model.state_dict().items()}
+
+
+@torch.no_grad()
+def update_ema_state(ema_state, model, alpha):
+    for key, value in model.state_dict().items():
+        if value.is_floating_point():
+            ema_state[key].mul_(alpha).add_(value.detach(), alpha=1.0 - alpha)
+        else:
+            ema_state[key].copy_(value)
+
+
 def configure_unified_args(args):
     if not args.timescales:
         return
@@ -292,6 +307,7 @@ def main():
         args.run_dir = checkpoint_path.parent.parent
         args.max_steps = cli_args.max_steps
         args.wandb_visualizations = cli_args.wandb_visualizations
+        args.slurm_config = cli_args.slurm_config
         args.validation_slurm_config = cli_args.validation_slurm_config
         if cli_args.validation_batch_size is not None:
             args.validation_batch_size = cli_args.validation_batch_size
@@ -332,6 +348,8 @@ def main():
     args.warmup_steps = int(getattr(args, "warmup_steps", 0))
     args.lr_decay_start = int(getattr(args, "lr_decay_start", 0))
     args.min_lr_ratio = float(getattr(args, "min_lr_ratio", 0.05))
+    args.ema_alpha = float(getattr(args, "ema_alpha", 0.0))
+    args.ema_start_step = int(getattr(args, "ema_start_step", 0))
     args.energy_loss_weight = float(getattr(args, "energy_loss_weight", 0.0))
     configure_task_steps(args)
     if args.aligned_horizons and tuple(
@@ -358,6 +376,12 @@ def main():
         raise ValueError("--warmup-steps must be less than --max-steps")
     if args.max_steps and args.lr_decay_start >= args.max_steps:
         raise ValueError("--lr-decay-start must be less than --max-steps")
+    if not 0.0 <= args.ema_alpha < 1.0:
+        raise ValueError("--ema-alpha must be between 0 and 1")
+    if args.ema_start_step < 0:
+        raise ValueError("--ema-start-step must be non-negative")
+    if args.ema_alpha and args.max_steps and args.ema_start_step >= args.max_steps:
+        raise ValueError("--ema-start-step must be less than --max-steps")
     if args.energy_loss_weight < 0.0:
         raise ValueError("--energy-loss-weight must be non-negative")
     if args.energy_loss_weight and args.aligned_horizons:
@@ -522,12 +546,19 @@ def main():
         fused=device.type == "cuda",
     )
 
+    ema_state = None
     if checkpoint:
         restore_checkpoint(checkpoint, model, optimizer)
+        if "ema_model" in checkpoint:
+            ema_state = {
+                key: value.to(device) for key, value in checkpoint["ema_model"].items()
+            }
         torch.set_rng_state(checkpoint["torch_rng_state"])
         if device.type == "cuda":
             torch.cuda.set_rng_state_all(checkpoint["cuda_rng_states"])
         del checkpoint
+    if args.ema_alpha and ema_state is None and global_step >= args.ema_start_step:
+        ema_state = initialize_ema_state(model)
 
     metrics_path = run_dir / "metrics.jsonl"
     print(f"device={device} run_dir={run_dir}")
@@ -647,6 +678,11 @@ def main():
             timings["step_s"] = t4 - t0
 
         global_step += 1
+        if args.ema_alpha:
+            if ema_state is None and global_step >= args.ema_start_step:
+                ema_state = initialize_ema_state(model)
+            elif ema_state is not None:
+                update_ema_state(ema_state, model, args.ema_alpha)
         train_loss = sum(train_losses.values()) / len(train_losses)
         log_step = global_step == 1 or global_step % args.log_every == 0
         timing_step = args.timing_every and (
@@ -732,6 +768,7 @@ def main():
                 config,
                 step=global_step,
                 train_dataset_size=train_dataset_size,
+                ema_model=ema_state,
             )
             replace_hardlink(snapshot, checkpoints_dir / "last.pt")
             if validation_due:

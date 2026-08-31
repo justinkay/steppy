@@ -571,6 +571,21 @@ class FullEvaluateTest(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(selection_sha256(first), selection_sha256(second))
 
+    def test_validation_selection_balances_studies(self):
+        rows = [
+            {"study_id": study_id, "point_id_start": point_id}
+            for study_id, count in (("a", 10), ("b", 2), ("c", 10))
+            for point_id in range(count)
+        ]
+
+        selected = select_rows(rows, 9, 7)
+        counts = {
+            study_id: sum(row["study_id"] == study_id for row in selected)
+            for study_id in ("a", "b", "c")
+        }
+
+        self.assertEqual(counts, {"a": 4, "b": 2, "c": 3})
+
 
 if __name__ == "__main__":
     unittest.main()

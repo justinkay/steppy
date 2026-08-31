@@ -4,6 +4,8 @@ import argparse
 import fcntl
 import hashlib
 import json
+import math
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import torch
@@ -53,7 +55,7 @@ def load_validation_manifest(num_samples, path=VALIDATION_MANIFEST):
     payload = path.read_bytes()
     manifest = json.loads(payload)
     if (
-        manifest.get("version") != 4
+        manifest.get("version") != 5
         or manifest.get("geometry") != LOCAL_GEOMETRY
     ):
         raise ValueError("unsupported validation manifest geometry")
@@ -69,12 +71,29 @@ def load_validation_manifest(num_samples, path=VALIDATION_MANIFEST):
                 (sample["study_id"], sample["point_id_start"])
                 for sample in section["samples"]
             ]
+            sample_counts = Counter(study_id for study_id, _ in identities)
+            studies = section["studies"]
             encoded = json.dumps(identities, separators=(",", ":")).encode()
             digest = hashlib.sha256(encoded).hexdigest()
+            valid_studies = (
+                len(studies) == section["eligible_study_count"]
+                and set(sample_counts) == set(studies)
+                and sum(
+                    study["eligible_count"] for study in studies.values()
+                )
+                == section["eligible_count"]
+                and all(
+                    study["sample_count"] == sample_counts[study_id]
+                    and math.isfinite(study["baseline_nomove_mean_energy_m"])
+                    and study["baseline_nomove_mean_energy_m"] > 0
+                    for study_id, study in studies.items()
+                )
+            )
             if (
                 len(identities) != manifest_samples
                 or len(set(identities)) != manifest_samples
                 or digest != section["selection_sha256"]
+                or not valid_studies
             ):
                 raise ValueError(
                     f"validation manifest selection is invalid: {timescale} {split}"
@@ -119,6 +138,23 @@ def fixed_validation_subset(dataset, samples):
     return Subset(dataset, indices)
 
 
+def study_macro_metrics(loss_sums, energy_sums, counts, studies):
+    study_ids = sorted(counts)
+    mean_losses = [loss_sums[study_id] / counts[study_id] for study_id in study_ids]
+    mean_energies = [
+        energy_sums[study_id] / counts[study_id] for study_id in study_ids
+    ]
+    return (
+        sum(mean_losses) / len(mean_losses),
+        sum(
+            energy
+            / studies[study_id]["baseline_nomove_mean_energy_m"]
+            for study_id, energy in zip(study_ids, mean_energies)
+        )
+        / len(study_ids),
+    )
+
+
 def update_best(validation_dir, checkpoints_dir):
     with (validation_dir / "best.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -126,7 +162,21 @@ def update_best(validation_dir, checkpoints_dir):
             json.loads(path.read_text())
             for path in validation_dir.glob("step_*.json")
         ]
-        best = min(results, key=lambda result: (result["mean_loss"], result["step"]))
+        ema_results = [
+            result for result in results if result.get("model_weights") == "ema"
+        ]
+        if ema_results:
+            results = ema_results
+        best = min(
+            results,
+            key=lambda result: (
+                result.get(
+                    "mean_normalized_study_macro_energy",
+                    result["mean_loss"],
+                ),
+                result["step"],
+            ),
+        )
         replace_hardlink(
             checkpoints_dir / f"step_{best['step']}.pt",
             checkpoints_dir / "best.pt",
@@ -154,6 +204,7 @@ def main():
             base_args.val_examples, manifest_path
         )
     step = int(checkpoint["step"])
+    model_weights = "ema" if "ema_model" in checkpoint else "raw"
     taxonomy = TaxonomyVocabulary.from_dict(checkpoint["taxonomy"])
     timescales = configured_timescales(base_args)
     unified = bool(getattr(base_args, "timescales", None))
@@ -166,7 +217,9 @@ def main():
     for timescale in timescales:
         args = timescale_args(base_args, timescale)
         losses = {}
+        study_macro_losses = {}
         energy_scores_m = {}
+        normalized_study_macro_energy_scores = {}
         baseline_energy_scores_m = {}
         num_examples = {}
         previews = {}
@@ -188,11 +241,12 @@ def main():
             output_hw = dataset.output_hw
             if model is None:
                 model = build_model(dataset, taxonomy, base_args, device)
-                restore_checkpoint(checkpoint, model)
+                restore_checkpoint(checkpoint, model, use_ema=True)
                 del checkpoint
                 model.eval()
             if manifest is not None:
-                samples = manifest["timescales"][timescale][split]["samples"]
+                manifest_section = manifest["timescales"][timescale][split]
+                samples = manifest_section["samples"]
                 dataset = fixed_validation_subset(dataset, samples)
                 baseline_energy_scores_m[split] = {
                     baseline: sum(
@@ -226,6 +280,9 @@ def main():
             total_loss = 0.0
             total_energy = 0.0
             total_examples = 0
+            study_loss_sums = defaultdict(float)
+            study_energy_sums = defaultdict(float)
+            study_counts = Counter()
             split_previews = []
             with torch.no_grad():
                 for batch in loader:
@@ -243,25 +300,35 @@ def main():
                         )
                     n = int(eval_batch["real_mask"].shape[0])
                     total_loss += float(eval_out["loss"].detach().cpu()) * n
+                    logits = eval_out["next_step_logits"][eval_out["loss_mask"]]
+                    targets = eval_batch["target_loc_rowmajor"].to(device)[
+                        eval_out["loss_mask"]
+                    ]
+                    example_losses = -torch.log_softmax(
+                        logits.double(), dim=-1
+                    ).gather(1, targets[:, None]).squeeze(1)
+                    for study_id, loss in zip(
+                        eval_batch["study_id"], example_losses.tolist()
+                    ):
+                        study_loss_sums[study_id] += loss
+                        study_counts[study_id] += 1
                     if manifest is not None:
-                        logits = eval_out["next_step_logits"][
-                            eval_out["loss_mask"]
-                        ]
                         probs = torch.softmax(logits.double(), dim=-1).reshape(
                             n, *output_hw
                         )
-                        total_energy += float(
-                            grid_energy_scores(
-                                probs,
-                                eval_batch["target_xy_m"].to(device),
-                                eval_batch["scale_features"]
-                                .exp()
-                                .squeeze(-1)
-                                .to(device),
-                            )
-                            .sum()
-                            .cpu()
+                        example_energies = grid_energy_scores(
+                            probs,
+                            eval_batch["target_xy_m"].to(device),
+                            eval_batch["scale_features"]
+                            .exp()
+                            .squeeze(-1)
+                            .to(device),
                         )
+                        total_energy += float(example_energies.sum().cpu())
+                        for study_id, energy in zip(
+                            eval_batch["study_id"], example_energies.tolist()
+                        ):
+                            study_energy_sums[study_id] += energy
                     total_examples += n
                     if (
                         config.get("wandb_visualizations")
@@ -276,6 +343,15 @@ def main():
                         )
             losses[split] = total_loss / max(total_examples, 1)
             if manifest is not None:
+                (
+                    study_macro_losses[split],
+                    normalized_study_macro_energy_scores[split],
+                ) = study_macro_metrics(
+                    study_loss_sums,
+                    study_energy_sums,
+                    study_counts,
+                    manifest_section["studies"],
+                )
                 energy_scores_m[split] = total_energy / total_examples
             previews[split] = split_previews
             del loader, dataset
@@ -288,9 +364,19 @@ def main():
         if manifest is not None:
             timescale_result.update(
                 {
+                    "study_macro_losses": study_macro_losses,
+                    "mean_study_macro_loss": sum(study_macro_losses.values())
+                    / len(study_macro_losses),
                     "energy_scores_m": energy_scores_m,
                     "mean_energy_score_m": sum(energy_scores_m.values())
                     / len(energy_scores_m),
+                    "normalized_study_macro_energy_scores": (
+                        normalized_study_macro_energy_scores
+                    ),
+                    "mean_normalized_study_macro_energy": sum(
+                        normalized_study_macro_energy_scores.values()
+                    )
+                    / len(normalized_study_macro_energy_scores),
                     "baseline_energy_scores_m": baseline_energy_scores_m,
                 }
             )
@@ -307,6 +393,21 @@ def main():
             )
             / len(timescale_results),
         }
+        if manifest is not None:
+            result.update(
+                {
+                    "mean_study_macro_loss": sum(
+                        section["mean_study_macro_loss"]
+                        for section in timescale_results.values()
+                    )
+                    / len(timescale_results),
+                    "mean_normalized_study_macro_energy": sum(
+                        section["mean_normalized_study_macro_energy"]
+                        for section in timescale_results.values()
+                    )
+                    / len(timescale_results),
+                }
+            )
         previews = all_previews
     else:
         timescale = timescales[0]
@@ -318,6 +419,7 @@ def main():
         previews = all_previews[timescale]
     if manifest is not None:
         result["validation_manifest_sha256"] = manifest_sha256
+    result["model_weights"] = model_weights
 
     write_json(validation_dir / f"step_{step}.json", result)
     update_best(validation_dir, checkpoints_dir)

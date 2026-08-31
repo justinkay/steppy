@@ -414,32 +414,38 @@ def save_checkpoint(
     *,
     step,
     train_dataset_size,
+    ema_model=None,
 ):
-    atomic_torch_save(
-        path,
-        {
-            "checkpoint_version": CHECKPOINT_VERSION,
-            "geometry": LOCAL_GEOMETRY,
-            "step": int(step),
-            "train_dataset_size": (
-                {key: int(value) for key, value in train_dataset_size.items()}
-                if isinstance(train_dataset_size, dict)
-                else int(train_dataset_size)
-            ),
-            "torch_rng_state": torch.get_rng_state(),
-            "cuda_rng_states": torch.cuda.get_rng_state_all()
-            if torch.cuda.is_available()
-            else [],
-            "config": {**config, "geometry": LOCAL_GEOMETRY},
-            "taxonomy": taxonomy.to_dict(),
-            "optimizer": optimizer.state_dict(),
-            "model": model.state_dict(),
-        },
+    checkpoint = {
+        "checkpoint_version": CHECKPOINT_VERSION,
+        "geometry": LOCAL_GEOMETRY,
+        "step": int(step),
+        "train_dataset_size": (
+            {key: int(value) for key, value in train_dataset_size.items()}
+            if isinstance(train_dataset_size, dict)
+            else int(train_dataset_size)
+        ),
+        "torch_rng_state": torch.get_rng_state(),
+        "cuda_rng_states": (
+            torch.cuda.get_rng_state_all() if torch.cuda.is_available() else []
+        ),
+        "config": {**config, "geometry": LOCAL_GEOMETRY},
+        "taxonomy": taxonomy.to_dict(),
+        "optimizer": optimizer.state_dict(),
+        "model": model.state_dict(),
+    }
+    if ema_model is not None:
+        checkpoint["ema_model"] = ema_model
+    atomic_torch_save(path, checkpoint)
+
+
+def restore_checkpoint(checkpoint, model, optimizer=None, use_ema=False):
+    state = (
+        checkpoint["ema_model"]
+        if use_ema and "ema_model" in checkpoint
+        else checkpoint["model"]
     )
-
-
-def restore_checkpoint(checkpoint, model, optimizer=None):
-    model.load_state_dict(checkpoint["model"])
+    model.load_state_dict(state)
     if optimizer is not None:
         optimizer.load_state_dict(checkpoint["optimizer"])
 
