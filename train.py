@@ -30,6 +30,7 @@ from steppy.data import (
     resolve_study_selection,
 )
 from steppy.taxonomy import TaxonomyVocabulary, load_taxonomy_vocabulary
+from steppy.timescales import parse_movement_timescale
 from steppy.training import (
     append_jsonl,
     build_model,
@@ -65,10 +66,10 @@ def parse_args():
     parser.add_argument("--studies", default=defaults.STUDY_SELECTION)
     timescale = parser.add_mutually_exclusive_group()
     timescale.add_argument(
-        "--timescale", choices=defaults.TIMESCALES, default=defaults.TIMESCALE
+        "--timescale", type=parse_movement_timescale, default=defaults.TIMESCALE
     )
     timescale.add_argument(
-        "--timescales", nargs="+", choices=defaults.TIMESCALES, default=None
+        "--timescales", nargs="+", type=parse_movement_timescale, default=None
     )
     parser.add_argument(
         "--task-steps",
@@ -86,6 +87,9 @@ def parse_args():
         "--validation-splits",
         nargs="+",
         default=list(defaults.VALIDATION_SPLITS),
+    )
+    parser.add_argument(
+        "--validation-manifest", default=defaults.VALIDATION_MANIFEST
     )
     parser.add_argument("--taxonomy-csv", type=Path, default=defaults.TAXONOMY_CSV)
     parser.add_argument("--sequence-len", type=int, default=defaults.SEQUENCE_LEN)
@@ -420,7 +424,6 @@ def main():
     validation_dir.mkdir(parents=True, exist_ok=True)
     config = config_dict(args, run_dir)
     if checkpoint is None:
-        config["validation_manifest"] = defaults.VALIDATION_MANIFEST
         config["wandb_timescale_metrics"] = True
         config["validation_wandb_id"] = new_run_id() if args.wandb_project else None
     write_json(run_dir / "config.json", config)

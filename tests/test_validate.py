@@ -99,6 +99,37 @@ class StudyMacroMetricsTest(unittest.TestCase):
 
 
 class UpdateBestTest(unittest.TestCase):
+    def test_removes_only_completed_non_best_checkpoints(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            validation_dir = root / "validation"
+            checkpoints_dir = root / "checkpoints"
+            validation_dir.mkdir()
+            checkpoints_dir.mkdir()
+            for step, score in ((1, 3.0), (2, 1.0), (3, 2.0)):
+                (validation_dir / f"step_{step}.json").write_text(
+                    json.dumps({"step": step, "mean_loss": score})
+                )
+                (checkpoints_dir / f"step_{step}.pt").write_text(str(step))
+            pending = checkpoints_dir / "step_4.pt"
+            pending.write_text("4")
+            (checkpoints_dir / "last.pt").hardlink_to(
+                checkpoints_dir / "step_3.pt"
+            )
+
+            best = update_best(validation_dir, checkpoints_dir)
+
+            self.assertEqual(best["step"], 2)
+            self.assertFalse((checkpoints_dir / "step_1.pt").exists())
+            self.assertTrue((checkpoints_dir / "step_2.pt").exists())
+            self.assertTrue((checkpoints_dir / "step_3.pt").exists())
+            self.assertTrue(pending.exists())
+            self.assertTrue(
+                (checkpoints_dir / "best.pt").samefile(
+                    checkpoints_dir / "step_2.pt"
+                )
+            )
+
     def test_prefers_ema_results_after_ema_activates(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

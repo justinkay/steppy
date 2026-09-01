@@ -8,6 +8,7 @@ from pathlib import Path
 import yaml
 
 from steppy import defaults
+from steppy.timescales import parse_movement_timescale
 
 
 TIMESCALES = defaults.TIMESCALES
@@ -31,7 +32,7 @@ def parse_args():
     parser.add_argument(
         "--timescales",
         nargs="+",
-        choices=TIMESCALES,
+        type=parse_movement_timescale,
         default=list(TIMESCALES),
     )
     models = parser.add_mutually_exclusive_group()

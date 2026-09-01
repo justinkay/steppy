@@ -55,7 +55,7 @@ def load_validation_manifest(num_samples, path=VALIDATION_MANIFEST):
     payload = path.read_bytes()
     manifest = json.loads(payload)
     if (
-        manifest.get("version") != 5
+        manifest.get("version") not in (5, 6)
         or manifest.get("geometry") != LOCAL_GEOMETRY
     ):
         raise ValueError("unsupported validation manifest geometry")
@@ -165,10 +165,9 @@ def update_best(validation_dir, checkpoints_dir):
         ema_results = [
             result for result in results if result.get("model_weights") == "ema"
         ]
-        if ema_results:
-            results = ema_results
+        candidates = ema_results or results
         best = min(
-            results,
+            candidates,
             key=lambda result: (
                 result.get(
                     "mean_normalized_study_macro_energy",
@@ -177,10 +176,16 @@ def update_best(validation_dir, checkpoints_dir):
                 result["step"],
             ),
         )
-        replace_hardlink(
-            checkpoints_dir / f"step_{best['step']}.pt",
-            checkpoints_dir / "best.pt",
-        )
+        best_checkpoint = checkpoints_dir / f"step_{best['step']}.pt"
+        replace_hardlink(best_checkpoint, checkpoints_dir / "best.pt")
+        last_checkpoint = checkpoints_dir / "last.pt"
+        for result in results:
+            checkpoint = checkpoints_dir / f"step_{result['step']}.pt"
+            if not checkpoint.exists() or checkpoint == best_checkpoint:
+                continue
+            if last_checkpoint.exists() and checkpoint.samefile(last_checkpoint):
+                continue
+            checkpoint.unlink()
     return best
 
 def main():
@@ -254,6 +259,9 @@ def main():
                     )
                     / len(samples)
                     for baseline in manifest["baselines"]
+                    if all(
+                        baseline in sample["energy_score_m"] for sample in samples
+                    )
                 }
             elif args.val_examples:
                 generator = torch.Generator().manual_seed(0)
