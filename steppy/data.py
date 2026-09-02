@@ -1,4 +1,4 @@
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from copy import copy
 from dataclasses import dataclass
@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 
 import numpy as np
 import pandas as pd
@@ -29,6 +30,9 @@ from movebench.trajectories import (
     SET_COL,
     TIME_COL,
     arrival_bearing_rad,
+    bearing_rad,
+    fit_interval_gap_cutoffs,
+    fit_interval_step_length_cutoff_m,
     fit_interval_step_support,
     load_trajectories_csv,
     prepare_interval_step_starts,
@@ -37,7 +41,11 @@ from movebench.trajectories import (
 
 from steppy.defaults import MOVEBENCH_DATA_ROOT
 from steppy.taxonomy import TaxonomyVocabulary
-from steppy.timescales import resolve_movement_timescale
+from steppy.timescales import (
+    continuous_sequence_length,
+    power_law_horizon,
+    resolve_movement_timescale,
+)
 from steppy.training import atomic_torch_save
 
 os.environ.setdefault("MOVEBENCH_DATA_ROOT", MOVEBENCH_DATA_ROOT)
@@ -47,6 +55,8 @@ TAXON_COL = "individual-taxon-canonical-name"
 ALIGNED_HORIZONS = ("1h", "12h", "1d", "7d")
 
 DATASET_CACHE_VERSION = 17
+CONTINUOUS_DATASET_CACHE_VERSION = 1
+HOUR_NS = 3_600_000_000_000
 
 
 @dataclass(frozen=True)
@@ -638,6 +648,556 @@ class AllStudyStepSequenceDataset(Dataset):
         return dataset[0]
 
 
+@dataclass
+class ContinuousStudyData:
+    meta_idx: int
+    study_id: str
+    point_ids: np.ndarray
+    timestamps_ns: np.ndarray
+    latitudes: np.ndarray
+    longitudes: np.ndarray
+    individual_ids: np.ndarray
+    taxon_names: np.ndarray
+    taxon_node_ids: torch.Tensor
+    time_features: torch.Tensor
+    burst_ids: np.ndarray
+    individual_starts: np.ndarray
+    burst_starts: np.ndarray
+    burst_ends: np.ndarray
+    support_horizons: np.ndarray
+    support_meters: np.ndarray
+
+    def support(self, horizon_hours):
+        """Interpolate the training-fitted spatial extent in log-log space."""
+        return math.exp(
+            np.interp(
+                math.log(float(horizon_hours)),
+                np.log(self.support_horizons),
+                np.log(self.support_meters),
+            )
+        )
+
+
+def _group_bounds(changes):
+    starts = np.flatnonzero(changes)
+    ends = np.r_[starts[1:], len(changes)]
+    lengths = ends - starts
+    return np.repeat(starts, lengths), np.repeat(ends, lengths)
+
+
+def _load_continuous_study(
+    study_id,
+    *,
+    meta_idx,
+    split,
+    taxonomy,
+    support_horizons,
+):
+    step_spec = resolve_movement_timescale("1h")
+    trajectories = load_trajectories_csv(Study(study_id).trajectories_path)
+    fit_trajectories = trajectories.loc[trajectories[SET_COL] == "train"]
+    gap_cutoffs = fit_interval_gap_cutoffs(
+        fit_trajectories,
+        gap_q=step_spec.gap_q,
+    )
+
+    fitted_horizons = []
+    support_meters = []
+    for horizon in support_horizons:
+        try:
+            support = fit_interval_step_length_cutoff_m(
+                fit_trajectories,
+                step_time_s=round(float(horizon) * 3600),
+                gap_q=step_spec.gap_q,
+                gap_cutoffs=gap_cutoffs,
+                step_q=step_spec.step_q,
+                max_step_q=step_spec.max_step_q,
+                step_multiplier=step_spec.step_multiplier,
+            )
+        except ValueError as exc:
+            if "No valid interval step lengths computed" not in str(exc):
+                raise
+            continue
+        fitted_horizons.append(float(horizon))
+        support_meters.append(float(support))
+    if not support_meters:
+        return None
+
+    prepared = prepare_interval_step_starts(
+        trajectories.loc[trajectories[SET_COL] == split].copy(),
+        step_time_s=3600,
+        gap_q=step_spec.gap_q,
+        gap_cutoffs=gap_cutoffs,
+    )
+    if len(prepared) == 0:
+        return None
+    prepared = prepared.sort_values(
+        [INDIVIDUAL_COL, TIME_COL, POINT_ID_COL]
+    ).reset_index(drop=True)
+
+    taxon_names = (
+        prepared[TAXON_COL].astype(str).str.strip().to_numpy(copy=True)
+    )
+    missing_taxa = sorted(set(taxon_names) - set(taxonomy.by_input))
+    if missing_taxa:
+        raise KeyError(
+            f"taxonomy vocabulary missing taxa for {study_id}: {missing_taxa}"
+        )
+    taxon_node_ids = torch.stack(
+        [taxonomy.encode(name)[0] for name in taxon_names]
+    )
+    individual_ids = prepared[INDIVIDUAL_COL].astype(str).to_numpy(copy=True)
+    burst_ids = prepared["burst_id"].to_numpy(dtype=np.int64, copy=True)
+    individual_changes = np.r_[
+        True, individual_ids[1:] != individual_ids[:-1]
+    ]
+    burst_changes = individual_changes | np.r_[
+        True, burst_ids[1:] != burst_ids[:-1]
+    ]
+    individual_starts, _ = _group_bounds(individual_changes)
+    burst_starts, burst_ends = _group_bounds(burst_changes)
+
+    return ContinuousStudyData(
+        meta_idx=meta_idx,
+        study_id=study_id,
+        point_ids=prepared[POINT_ID_COL].to_numpy(dtype=np.int64, copy=True),
+        timestamps_ns=(
+            prepared[TIME_COL]
+            .to_numpy(dtype="datetime64[ns]", copy=False)
+            .astype(np.int64, copy=True)
+        ),
+        latitudes=prepared[LAT_COL].to_numpy(dtype=np.float64, copy=True),
+        longitudes=prepared[LON_COL].to_numpy(dtype=np.float64, copy=True),
+        individual_ids=individual_ids,
+        taxon_names=taxon_names,
+        taxon_node_ids=taxon_node_ids,
+        time_features=time_features(
+            prepared[TIME_COL], prepared[LON_COL]
+        ),
+        burst_ids=burst_ids,
+        individual_starts=individual_starts,
+        burst_starts=burst_starts,
+        burst_ends=burst_ends,
+        support_horizons=np.asarray(fitted_horizons, dtype=np.float64),
+        support_meters=np.asarray(support_meters, dtype=np.float64),
+    )
+
+
+def _nearest_index(times, start, end, target, predicate=None):
+    if start >= end:
+        return -1
+    values = times[start:end]
+    insert = start + int(np.searchsorted(values, target, side="left"))
+    candidates = [
+        index
+        for index in (insert - 1, insert)
+        if start <= index < end
+        and (predicate is None or predicate(index))
+    ]
+    if not candidates:
+        return -1
+    return min(
+        candidates,
+        key=lambda index: (
+            abs(int(times[index]) - int(target)),
+            -int(times[index]),
+            -index,
+        ),
+    )
+
+
+def _future_index(source, start, horizon_ns):
+    return _nearest_index(
+        source.timestamps_ns,
+        start + 1,
+        int(source.burst_ends[start]),
+        int(source.timestamps_ns[start]) + int(horizon_ns),
+    )
+
+
+def _past_index(source, start, horizon_ns):
+    start_time = int(source.timestamps_ns[start])
+    return _nearest_index(
+        source.timestamps_ns,
+        int(source.individual_starts[start]),
+        start,
+        start_time - int(horizon_ns),
+        lambda index: int(source.timestamps_ns[index]) < start_time,
+    )
+
+
+def _distance_m(source, start, end):
+    return float(
+        geodesic_distance_m(
+            source.latitudes[[start]],
+            source.longitudes[[start]],
+            source.latitudes[[end]],
+            source.longitudes[[end]],
+        )[0]
+    )
+
+
+def _scalar_bearing(function, source, start, end):
+    return float(
+        function(
+            source.latitudes[[start]],
+            source.longitudes[[start]],
+            source.latitudes[[end]],
+            source.longitudes[[end]],
+        )[0]
+    )
+
+
+def _continuous_record(source, start, horizon_ns, support_m):
+    if start <= int(source.burst_starts[start]):
+        return None
+    end = _future_index(source, start, horizon_ns)
+    if end < 0:
+        return None
+    duration_ns = int(source.timestamps_ns[end] - source.timestamps_ns[start])
+    if 2 * abs(duration_ns - horizon_ns) > horizon_ns:
+        return None
+    distance_m = _distance_m(source, start, end)
+    incoming_bearing = _scalar_bearing(
+        arrival_bearing_rad, source, start - 1, start
+    )
+    outgoing_bearing = _scalar_bearing(bearing_rad, source, start, end)
+    if not (
+        np.isfinite(distance_m)
+        and 0.0 < distance_m <= support_m
+        and np.isfinite(incoming_bearing)
+        and np.isfinite(outgoing_bearing)
+    ):
+        return None
+    return StepRecord(
+        meta_idx=source.meta_idx,
+        row_idx=int(start),
+        point_id_start=int(source.point_ids[start]),
+        point_id_end=int(source.point_ids[end]),
+        timestamp_ns=int(source.timestamps_ns[start]),
+        timestamp_end_ns=int(source.timestamps_ns[end]),
+        burst_id=int(source.burst_ids[start]),
+    )
+
+
+def _records_ending_at(source, end, horizon_ns, support_m):
+    end_time = int(source.timestamps_ns[end])
+    burst_start = int(source.burst_starts[end])
+    times = source.timestamps_ns[burst_start:end]
+    lower = end_time - (3 * horizon_ns) // 2 - 1
+    upper = end_time - horizon_ns // 2 + 1
+    start = burst_start + int(np.searchsorted(times, lower, side="left"))
+    stop = burst_start + int(np.searchsorted(times, upper, side="right"))
+    records = []
+    for row_idx in range(start, stop):
+        record = _continuous_record(
+            source, row_idx, horizon_ns, support_m
+        )
+        if (
+            record is not None
+            and record.point_id_end == int(source.point_ids[end])
+            and record.timestamp_end_ns == end_time
+        ):
+            records.append(record)
+    return records
+
+
+def _continuous_predecessor(source, record, horizon_ns, support_m):
+    exact = _records_ending_at(
+        source, record.row_idx, horizon_ns, support_m
+    )
+    if exact:
+        return _choose_record(exact, horizon_ns)
+
+    individual_start = int(source.individual_starts[record.row_idx])
+    individual_times = source.timestamps_ns[
+        individual_start : record.row_idx
+    ]
+    position = record.row_idx - 1
+    while position >= individual_start:
+        end_time = int(source.timestamps_ns[position])
+        left = individual_start + int(
+            np.searchsorted(individual_times, end_time, side="left")
+        )
+        right = individual_start + int(
+            np.searchsorted(individual_times, end_time, side="right")
+        )
+        if end_time < record.timestamp_ns:
+            candidates = {
+                candidate
+                for end in range(left, right)
+                for candidate in _records_ending_at(
+                    source, end, horizon_ns, support_m
+                )
+            }
+            if candidates:
+                return _choose_record(candidates, horizon_ns)
+        position = left - 1
+    return None
+
+
+def _continuous_item(
+    source,
+    window,
+    *,
+    horizon_ns,
+    support_m,
+    output_hw,
+    loss_boundary,
+):
+    n = len(window)
+    pixel_size_m = 2.0 * support_m / (output_hw[1] - 1.0)
+    target_loc_rowmajor = torch.empty(n, dtype=torch.long)
+    movement_features = torch.zeros((n, 5), dtype=torch.float32)
+    next_location_features = torch.zeros((n, 3), dtype=torch.float32)
+    step_duration_features = torch.empty((n, 1), dtype=torch.float32)
+    individual_id = []
+    taxon_name = []
+    target_xy_m = None
+
+    for timestep, record in enumerate(window):
+        start = record.row_idx
+        end = _future_index(source, start, horizon_ns)
+        target_x_m, target_y_m = local_xy_m_from_lonlat(
+            source.longitudes[[start]],
+            source.latitudes[[start]],
+            source.longitudes[[end]],
+            source.latitudes[[end]],
+        )
+        x_m = float(target_x_m[0])
+        y_m = float(target_y_m[0])
+        row = math.floor(output_hw[0] / 2.0 - y_m / pixel_size_m)
+        col = math.floor(output_hw[1] / 2.0 + x_m / pixel_size_m)
+        target_loc_rowmajor[timestep] = row * output_hw[1] + col
+        target_xy_m = torch.tensor([x_m, y_m], dtype=torch.float64)
+
+        past = _past_index(source, start, horizon_ns)
+        incoming_valid = False
+        incoming_bearing = 0.0
+        if past >= 0:
+            incoming_duration_ns = int(
+                source.timestamps_ns[start] - source.timestamps_ns[past]
+            )
+            movement_features[timestep, 4] = math.log(
+                incoming_duration_ns / horizon_ns
+            )
+            previous_length_m = _distance_m(source, past, start)
+            incoming_bearing = _scalar_bearing(
+                arrival_bearing_rad, source, past, start
+            )
+            incoming_valid = (
+                source.burst_ids[past] == source.burst_ids[start]
+                and 2
+                * abs(incoming_duration_ns - horizon_ns)
+                <= horizon_ns
+                and np.isfinite(previous_length_m)
+                and 0.0 < previous_length_m <= support_m
+                and np.isfinite(incoming_bearing)
+            )
+            if incoming_valid:
+                movement_features[timestep, :4] = torch.tensor(
+                    [
+                        math.sin(incoming_bearing),
+                        math.cos(incoming_bearing),
+                        math.log1p(previous_length_m),
+                        1.0,
+                    ]
+                )
+
+        distance_m = _distance_m(source, start, end)
+        outgoing_bearing = _scalar_bearing(
+            bearing_rad, source, start, end
+        )
+        turn_angle = (
+            outgoing_bearing - incoming_bearing + math.pi
+        ) % (2.0 * math.pi) - math.pi
+        next_location_features[timestep] = torch.tensor(
+            [
+                math.log1p(distance_m),
+                math.sin(turn_angle) if incoming_valid else 0.0,
+                math.cos(turn_angle) if incoming_valid else 0.0,
+            ]
+        )
+        step_duration_features[timestep, 0] = math.log(
+            (record.timestamp_end_ns - record.timestamp_ns) / horizon_ns
+        )
+        individual_id.append(str(source.individual_ids[start]))
+        taxon_name.append(str(source.taxon_names[start]))
+
+    first = window[0].row_idx
+    return {
+        "target_loc_rowmajor": target_loc_rowmajor,
+        "target_xy_m": target_xy_m,
+        "real_mask": torch.ones(n, dtype=torch.bool),
+        "loss_boundary_mask": loss_boundary_mask(
+            window, loss_boundary
+        ),
+        "time_features": source.time_features[
+            [record.row_idx for record in window]
+        ],
+        "next_location_features": next_location_features,
+        "movement_features": movement_features,
+        "step_duration_features": step_duration_features,
+        "scale_features": torch.tensor(
+            [math.log(pixel_size_m)], dtype=torch.float32
+        ),
+        "horizon_features": torch.tensor(
+            [math.log(horizon_ns / HOUR_NS)], dtype=torch.float32
+        ),
+        "point_id_start": torch.tensor(
+            window[-1].point_id_start, dtype=torch.long
+        ),
+        "taxon_node_ids": source.taxon_node_ids[first],
+        "study_id": source.study_id,
+        "individual_id": individual_id,
+        "taxon_name": taxon_name,
+    }
+
+
+class LazyContinuousBatchDataset(Dataset):
+    """Build deterministic batches lazily at one continuous horizon per step."""
+
+    def __init__(
+        self,
+        *,
+        studies,
+        split,
+        taxonomy,
+        support_horizons,
+        batch_size,
+        sequence_len,
+        horizon_min_hours,
+        horizon_max_hours,
+        horizon_power,
+        max_steps,
+        seed,
+        loss_boundary,
+    ):
+        self.output_hw = resolve_movement_timescale("1h").output_hw
+        self.sources = []
+        self.skipped = []
+        for study_id in resolve_study_selection(studies):
+            source = _load_continuous_study(
+                study_id,
+                meta_idx=len(self.sources),
+                split=split,
+                taxonomy=taxonomy,
+                support_horizons=support_horizons,
+            )
+            if source is None:
+                self.skipped.append(study_id)
+            else:
+                self.sources.append(source)
+        if not self.sources:
+            raise ValueError(
+                f"No continuous sequence sources found for studies={studies!r}"
+            )
+        self.study_ids = [source.study_id for source in self.sources]
+        self.cumulative_candidates = np.cumsum(
+            [len(source.point_ids) for source in self.sources]
+        )
+        self.num_candidates = int(self.cumulative_candidates[-1])
+        self.pixel_sizes_m = [
+            2.0 * support / (self.output_hw[1] - 1.0)
+            for source in self.sources
+            for support in source.support_meters
+        ]
+        self.configure(
+            batch_size=batch_size,
+            sequence_len=sequence_len,
+            horizon_min_hours=horizon_min_hours,
+            horizon_max_hours=horizon_max_hours,
+            horizon_power=horizon_power,
+            max_steps=max_steps,
+            seed=seed,
+            loss_boundary=loss_boundary,
+        )
+
+    def configure(
+        self,
+        *,
+        batch_size,
+        sequence_len,
+        horizon_min_hours,
+        horizon_max_hours,
+        horizon_power,
+        max_steps,
+        seed,
+        loss_boundary,
+    ):
+        self.batch_size = int(batch_size)
+        self.sequence_len = int(sequence_len)
+        self.horizon_min_hours = float(horizon_min_hours)
+        self.horizon_max_hours = float(horizon_max_hours)
+        self.horizon_power = float(horizon_power)
+        self.max_steps = int(max_steps)
+        self.seed = int(seed)
+        self.loss_boundary = str(loss_boundary)
+
+    def __len__(self):
+        return self.max_steps
+
+    def __getitem__(self, global_step):
+        rng = random.Random(f"{self.seed}:{int(global_step)}")
+        horizon_hours = power_law_horizon(
+            rng.random(),
+            self.horizon_min_hours,
+            self.horizon_max_hours,
+            self.horizon_power,
+        )
+        horizon_ns = round(horizon_hours * HOUR_NS)
+        horizon_hours = horizon_ns / HOUR_NS
+        sequence_len = continuous_sequence_length(horizon_hours)
+
+        items = []
+        selected = set()
+        while len(items) < self.batch_size:
+            candidate = rng.randrange(self.num_candidates)
+            source_index = bisect_right(
+                self.cumulative_candidates, candidate
+            )
+            offset = (
+                0
+                if source_index == 0
+                else int(self.cumulative_candidates[source_index - 1])
+            )
+            row_idx = candidate - offset
+            key = (source_index, row_idx)
+            if key in selected:
+                continue
+            source = self.sources[source_index]
+            support_m = source.support(horizon_hours)
+            record = _continuous_record(
+                source, row_idx, horizon_ns, support_m
+            )
+            if record is None:
+                continue
+            selected.add(key)
+
+            window = []
+            while record is not None and len(window) < sequence_len:
+                window.append(record)
+                record = _continuous_predecessor(
+                    source, record, horizon_ns, support_m
+                )
+            window.reverse()
+            items.append(
+                _continuous_item(
+                    source,
+                    window,
+                    horizon_ns=horizon_ns,
+                    support_m=support_m,
+                    output_hw=self.output_hw,
+                    loss_boundary=self.loss_boundary,
+                )
+            )
+
+        batch = collate_step_sequences(items)
+        batch["horizon_hours"] = horizon_hours
+        batch["sequence_length"] = sequence_len
+        return batch
+
+
 def _aligned_origin_metadata(datasets, reference_horizon, all_endpoints):
     reference = datasets[reference_horizon]
     origins_by_study = {}
@@ -1012,6 +1572,56 @@ class AlignedHorizonSequenceDataset(Dataset):
             "point_id_end": torch.tensor(-1, dtype=torch.long),
             "timestamp_end_ns": torch.tensor(-1, dtype=torch.long),
         }
+
+
+def load_continuous_dataset(args, taxonomy):
+    support_horizons = [
+        float(horizon) for horizon in args.continuous_support_horizons
+    ]
+    runtime = {
+        "batch_size": args.batch_size,
+        "sequence_len": args.sequence_len,
+        "horizon_min_hours": args.continuous_horizon_min_hours,
+        "horizon_max_hours": args.continuous_horizon_max_hours,
+        "horizon_power": args.continuous_horizon_power,
+        "max_steps": args.max_steps,
+        "seed": args.seed,
+        "loss_boundary": args.loss_boundary,
+    }
+    cache_path = None
+    if args.dataset_cache_dir is not None:
+        payload = {
+            "version": CONTINUOUS_DATASET_CACHE_VERSION,
+            "studies": list(resolve_study_selection(args.studies)),
+            "split": args.train_split,
+            "support_horizons": support_horizons,
+            "output_hw": list(resolve_movement_timescale("1h").output_hw),
+            "geometry": LOCAL_GEOMETRY,
+            "taxonomy_sha256": taxonomy.csv_sha256,
+        }
+        digest = hashlib.sha256(
+            json.dumps(payload, sort_keys=True).encode()
+        ).hexdigest()
+        cache_path = (
+            Path(args.dataset_cache_dir) / f"continuous-{digest}.pt"
+        )
+        if cache_path.exists():
+            print(f"loading continuous dataset cache: {cache_path}")
+            dataset = torch.load(cache_path, weights_only=False)
+            dataset.configure(**runtime)
+            return dataset
+
+    dataset = LazyContinuousBatchDataset(
+        studies=args.studies,
+        split=args.train_split,
+        taxonomy=taxonomy,
+        support_horizons=support_horizons,
+        **runtime,
+    )
+    if cache_path is not None:
+        atomic_torch_save(cache_path, dataset)
+        print(f"saved continuous dataset cache: {cache_path}")
+    return dataset
 
 
 def load_dataset(args, taxonomy, split, context_splits, *, allow_empty=False):

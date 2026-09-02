@@ -38,6 +38,7 @@ def parse_args():
     models = parser.add_mutually_exclusive_group()
     models.add_argument("--unified", action="store_true")
     models.add_argument("--weighted-unified", action="store_true")
+    models.add_argument("--continuous-unified", action="store_true")
     models.add_argument("--aligned-horizons", action="store_true")
     parser.add_argument("--fresh", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
@@ -127,15 +128,28 @@ def main():
 
     unified = bool(getattr(args, "unified", False))
     weighted = bool(getattr(args, "weighted_unified", False))
+    continuous = bool(getattr(args, "continuous_unified", False))
     aligned = bool(getattr(args, "aligned_horizons", False))
-    if (aligned or weighted) and tuple(args.timescales) != TIMESCALES:
-        option = "--aligned-horizons" if aligned else "--weighted-unified"
+    if (aligned or weighted or continuous) and tuple(args.timescales) != TIMESCALES:
+        option = (
+            "--aligned-horizons"
+            if aligned
+            else "--weighted-unified"
+            if weighted
+            else "--continuous-unified"
+        )
         raise SystemExit(
             f"{option} requires --timescales 1h 12h 1d 7d"
         )
-    if unified or weighted or aligned:
+    if unified or weighted or continuous or aligned:
         label = (
-            "aligned" if aligned else "weighted-unified" if weighted else "unified"
+            "aligned"
+            if aligned
+            else "weighted-unified"
+            if weighted
+            else "continuous-unified"
+            if continuous
+            else "unified"
         )
         run_specs = [
             (
@@ -170,13 +184,15 @@ def main():
         model_config = (
             "movement-only-aligned.yaml"
             if aligned
+            else "movement-only-continuous-unified.yaml"
+            if continuous
             else "movement-only-unified-weighted.yaml"
             if weighted
             else "movement-only-unified.yaml"
         )
         model_args = (
             ["--model-config", repo_dir / "configs/models" / model_config]
-            if unified or weighted or aligned
+            if unified or weighted or continuous or aligned
             else []
         )
         command = [

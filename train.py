@@ -26,11 +26,21 @@ from steppy.data import (
     collate_aligned_horizon_sequences,
     collate_step_sequences,
     load_aligned_dataset,
+    load_continuous_dataset,
     load_dataset,
     resolve_study_selection,
 )
 from steppy.taxonomy import TaxonomyVocabulary, load_taxonomy_vocabulary
-from steppy.timescales import parse_movement_timescale
+from steppy.timescales import (
+    CONTINUOUS_HORIZON_MAX_HOURS,
+    CONTINUOUS_HORIZON_MIN_HOURS,
+    CONTINUOUS_HORIZON_POWER,
+    CONTINUOUS_SUPPORT_ANCHOR_COUNT,
+    continuous_sequence_length,
+    continuous_support_horizons,
+    parse_movement_timescale,
+    timescale_hours,
+)
 from steppy.training import (
     append_jsonl,
     build_model,
@@ -76,6 +86,31 @@ def parse_args():
         nargs="+",
         type=parse_task_step,
         metavar="HORIZON=STEPS",
+    )
+    parser.add_argument(
+        "--continuous-unified",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
+    parser.add_argument(
+        "--continuous-horizon-min-hours",
+        type=float,
+        default=CONTINUOUS_HORIZON_MIN_HOURS,
+    )
+    parser.add_argument(
+        "--continuous-horizon-max-hours",
+        type=float,
+        default=CONTINUOUS_HORIZON_MAX_HOURS,
+    )
+    parser.add_argument(
+        "--continuous-horizon-power",
+        type=float,
+        default=CONTINUOUS_HORIZON_POWER,
+    )
+    parser.add_argument(
+        "--continuous-support-anchor-count",
+        type=int,
+        default=CONTINUOUS_SUPPORT_ANCHOR_COUNT,
     )
     parser.add_argument(
         "--aligned-horizons",
@@ -266,6 +301,28 @@ def configure_unified_args(args):
     args.sequence_len = max(args.sequence_lens.values())
 
 
+def configure_continuous_args(args):
+    if not getattr(args, "continuous_unified", False):
+        return
+    if not args.timescales:
+        raise ValueError("--continuous-unified requires --timescales")
+    args.sequence_lens = {
+        timescale: continuous_sequence_length(timescale_hours(timescale))
+        for timescale in args.timescales
+    }
+    args.sequence_len = max(
+        max(args.sequence_lens.values()),
+        continuous_sequence_length(args.continuous_horizon_min_hours),
+    )
+    args.continuous_support_horizons = list(
+        continuous_support_horizons(
+            args.continuous_horizon_min_hours,
+            args.continuous_horizon_max_hours,
+            args.continuous_support_anchor_count,
+        )
+    )
+
+
 def configure_task_steps(args):
     raw = getattr(args, "task_steps", None) or {}
     if not isinstance(raw, dict) and len(dict(raw)) != len(raw):
@@ -328,6 +385,7 @@ def main():
     else:
         args = cli_args
         configure_unified_args(args)
+        configure_continuous_args(args)
         if args.smoke:
             args.studies = SMOKE_STUDY
             args.sequence_len = 2
@@ -342,6 +400,7 @@ def main():
         )
 
     args.aligned_horizons = bool(getattr(args, "aligned_horizons", False))
+    args.continuous_unified = bool(getattr(args, "continuous_unified", False))
     args.aligned_single_endpoint = bool(
         getattr(args, "aligned_single_endpoint", False)
     )
@@ -356,6 +415,22 @@ def main():
     args.ema_start_step = int(getattr(args, "ema_start_step", 0))
     args.energy_loss_weight = float(getattr(args, "energy_loss_weight", 0.0))
     configure_task_steps(args)
+    if args.continuous_unified:
+        if tuple(args.timescales or ()) != defaults.TIMESCALES:
+            raise ValueError(
+                "--continuous-unified requires --timescales 1h 12h 1d 7d"
+            )
+        if args.aligned_horizons or args.task_steps:
+            raise ValueError(
+                "--continuous-unified is incompatible with aligned horizons "
+                "and task steps"
+            )
+        if args.study_sampling_alpha != 1.0:
+            raise ValueError(
+                "--continuous-unified requires study sampling alpha 1"
+            )
+        if not args.max_steps:
+            raise ValueError("--continuous-unified requires --max-steps")
     if args.aligned_horizons and tuple(
         getattr(args, "timescales", None) or ()
     ) != ALIGNED_HORIZONS:
@@ -433,6 +508,7 @@ def main():
     timescales = configured_timescales(args)
     unified = bool(getattr(args, "timescales", None))
     aligned = args.aligned_horizons
+    continuous = args.continuous_unified
     torch.manual_seed(args.seed)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -443,7 +519,10 @@ def main():
         else load_taxonomy_vocabulary(args.taxonomy_csv)
     )
     train_context = [args.train_split]
-    if aligned:
+    if continuous:
+        train_dataset = load_continuous_dataset(args, taxonomy)
+        train_dataset_size = train_dataset.num_candidates
+    elif aligned:
         train_dataset = load_aligned_dataset(
             args,
             taxonomy,
@@ -487,7 +566,21 @@ def main():
     )
     task_loader_steps = Counter(task_schedule[:global_step]) if task_schedule else {}
 
-    if aligned:
+    if continuous:
+        loader_seed = args.seed
+        loader_kwargs = {
+            "batch_size": None,
+            "sampler": range(global_step, args.max_steps),
+            "num_workers": args.num_workers,
+            "pin_memory": args.pin_memory,
+            "generator": torch.Generator().manual_seed(loader_seed),
+        }
+        if args.num_workers:
+            loader_kwargs["persistent_workers"] = args.persistent_workers
+            loader_kwargs["prefetch_factor"] = args.prefetch_factor
+        train_loader_iter = iter(DataLoader(train_dataset, **loader_kwargs))
+        model_dataset = train_dataset
+    elif aligned:
         loader_seed = args.seed
         batch_sampler = shuffled_batches(
             train_dataset,
@@ -576,7 +669,9 @@ def main():
         current_lr = scheduled_learning_rate(args, global_step)
         for group in optimizer.param_groups:
             group["lr"] = current_lr
-        if aligned:
+        if continuous:
+            batches = {"continuous": next(train_loader_iter)}
+        elif aligned:
             batch = next(train_loader_iter)
         elif task_schedule:
             timescale = task_schedule[global_step]
@@ -657,7 +752,7 @@ def main():
                     energy_loss = endpoint_grid_energy_loss(
                         out,
                         batch,
-                        train_datasets[timescale].output_hw,
+                        model_dataset.output_hw,
                     )
                     objective = (
                         objective + args.energy_loss_weight * energy_loss
@@ -698,7 +793,19 @@ def main():
                 "loss": train_loss,
                 "lr": current_lr,
             }
-            if unified:
+            if continuous:
+                key = "continuous"
+                row.update(
+                    {
+                        "horizon_hours": batch["horizon_hours"],
+                        "sequence_length": batch["sequence_length"],
+                        "batch_timesteps": batch_timesteps[key],
+                        "loss_timesteps": loss_timesteps[key],
+                    }
+                )
+                if train_energy_losses:
+                    row["energy_loss"] = train_energy_losses[key]
+            elif unified:
                 row.update(
                     {
                         "losses": train_losses,
@@ -729,7 +836,17 @@ def main():
             data_start = timer(device)
 
         if wandb_run and (log_step or timing_step):
-            if unified:
+            if continuous:
+                wandb_metrics = {
+                    "train/loss": train_loss,
+                    "train/horizon_hours": batch["horizon_hours"],
+                    "train/sequence_length": batch["sequence_length"],
+                }
+                if train_energy_losses:
+                    wandb_metrics["train/energy_loss"] = train_energy_losses[
+                        "continuous"
+                    ]
+            elif unified:
                 wandb_metrics = {
                     "train/mean_loss": train_loss,
                     **{
