@@ -191,11 +191,6 @@ def parse_args():
     )
     parser.add_argument("--energy-loss-weight", type=float, default=0.0)
     parser.add_argument("--loss-last-n", type=int, default=0)
-    parser.add_argument(
-        "--loss-boundary",
-        choices=("none", "fallback"),
-        default="none",
-    )
     parser.add_argument("--n-layers", type=int, default=defaults.N_LAYERS)
     parser.add_argument("--n-heads", type=int, default=defaults.N_HEADS)
     parser.add_argument("--mlp-ratio", type=float, default=defaults.MLP_RATIO)

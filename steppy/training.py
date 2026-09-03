@@ -127,7 +127,7 @@ def forward_batch(
     }
     B, _ = batch["real_mask"].shape
     real_mask = batch["real_mask"].bool()
-    loss_mask = batch.get("loss_boundary_mask", real_mask).bool() & real_mask
+    loss_mask = real_mask.clone()
     if loss_last_n:
         loss_mask &= real_mask.cumsum(1) > real_mask.sum(1, True) - loss_last_n
     target_loc_rowmajor = batch["target_loc_rowmajor"]

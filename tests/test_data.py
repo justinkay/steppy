@@ -19,11 +19,9 @@ from steppy.data import (
     ContinuousStudyData,
     EvaluationSequenceDataset,
     HOUR_NS,
-    StepRecord,
     _continuous_record,
     _incoming_movement_metadata,
     collate_step_sequences,
-    loss_boundary_mask,
     time_features,
 )
 
@@ -88,28 +86,6 @@ class TargetGridGeometryTest(unittest.TestCase):
         self.assertEqual(math.floor(2.0 - (-20.0) / pixel_size_m), 4)
 
 
-class LossBoundaryMaskTest(unittest.TestCase):
-    def test_masks_before_latest_fallback_or_shared_predecessor(self):
-        records = [
-            StepRecord(0, 0, 1, 2, 0, 10, 1),
-            StepRecord(0, 1, 2, 3, 10, 20, 1),
-            StepRecord(0, 2, 8, 9, 50, 60, 2),
-            StepRecord(0, 3, 9, 10, 60, 70, 2),
-        ]
-        torch.testing.assert_close(
-            loss_boundary_mask(records, "none"),
-            torch.tensor([True, True, True, True]),
-        )
-        torch.testing.assert_close(
-            loss_boundary_mask(records, "fallback"),
-            torch.tensor([False, False, True, True]),
-        )
-        torch.testing.assert_close(
-            loss_boundary_mask(records, "fanout", {records[0]}),
-            torch.tensor([False, True, True, True]),
-        )
-
-
 def make_sequence_dataset(horizon_hours=1.0):
     count = 4
     horizon_ns = round(horizon_hours * HOUR_NS)
@@ -135,7 +111,6 @@ def make_sequence_dataset(horizon_hours=1.0):
     record = _continuous_record(source, 2, horizon_ns, 5_000.0)
     dataset = object.__new__(EvaluationSequenceDataset)
     dataset.sequence_len = 1
-    dataset.loss_boundary = "none"
     dataset.output_hw = (101, 101)
     dataset.horizon_ns = horizon_ns
     dataset.horizon_hours = horizon_hours

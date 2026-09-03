@@ -344,27 +344,6 @@ def _choose_record(candidates, step_time_ns):
     )
 
 
-def loss_boundary_mask(window, mode, shared_predecessors=()):
-    """Mask loss before the most recent fallback or fan-out boundary."""
-    mask = torch.ones(len(window), dtype=torch.bool)
-    if mode == "none":
-        return mask
-
-    start = 0
-    for i, (older, newer) in enumerate(zip(window, window[1:]), start=1):
-        exact = (
-            older.burst_id == newer.burst_id
-            and older.point_id_end == newer.point_id_start
-            and older.timestamp_end_ns == newer.timestamp_ns
-        )
-        if (mode == "fallback" and not exact) or (
-            mode == "fanout" and older in shared_predecessors
-        ):
-            start = i
-    mask[:start] = False
-    return mask
-
-
 @dataclass
 class ContinuousStudyData:
     meta_idx: int
@@ -686,7 +665,6 @@ def _continuous_item(
     horizon_ns,
     support_m,
     output_hw,
-    loss_boundary,
 ):
     n = len(window)
     pixel_size_m = 2.0 * support_m / (output_hw[1] - 1.0)
@@ -772,9 +750,6 @@ def _continuous_item(
         "target_loc_rowmajor": target_loc_rowmajor,
         "target_xy_m": target_xy_m,
         "real_mask": torch.ones(n, dtype=torch.bool),
-        "loss_boundary_mask": loss_boundary_mask(
-            window, loss_boundary
-        ),
         "time_features": source.time_features[
             [record.row_idx for record in window]
         ],
@@ -808,13 +783,11 @@ class EvaluationSequenceDataset(Dataset):
         split,
         sequence_len,
         taxonomy,
-        loss_boundary="none",
         context_splits=None,
         allow_empty=False,
         trajectory_paths=None,
     ):
         self.sequence_len = int(sequence_len)
-        self.loss_boundary = str(loss_boundary)
         self.step_spec = resolve_movement_timescale(timescale_key)
         self.output_hw = self.step_spec.output_hw
         self.horizon_ns = self.step_spec.step_time_s * 1_000_000_000
@@ -883,7 +856,6 @@ class EvaluationSequenceDataset(Dataset):
             horizon_ns=self.horizon_ns,
             support_m=support_m,
             output_hw=self.output_hw,
-            loss_boundary=self.loss_boundary,
         )
 
 
@@ -905,7 +877,6 @@ class LazyBatchDataset(Dataset):
         study_sampling_alpha,
         max_steps,
         seed,
-        loss_boundary,
         fixed_horizon_hours=None,
         trajectory_paths=None,
     ):
@@ -948,7 +919,6 @@ class LazyBatchDataset(Dataset):
             study_sampling_alpha=study_sampling_alpha,
             max_steps=max_steps,
             seed=seed,
-            loss_boundary=loss_boundary,
             fixed_horizon_hours=fixed_horizon_hours,
         )
 
@@ -963,7 +933,6 @@ class LazyBatchDataset(Dataset):
         study_sampling_alpha,
         max_steps,
         seed,
-        loss_boundary,
         fixed_horizon_hours=None,
     ):
         self.batch_size = int(batch_size)
@@ -981,7 +950,6 @@ class LazyBatchDataset(Dataset):
         )
         self.max_steps = int(max_steps)
         self.seed = int(seed)
-        self.loss_boundary = str(loss_boundary)
         self.fixed_horizon_hours = (
             None if fixed_horizon_hours is None else float(fixed_horizon_hours)
         )
@@ -1053,7 +1021,6 @@ class LazyBatchDataset(Dataset):
                     horizon_ns=horizon_ns,
                     support_m=support_m,
                     output_hw=self.output_hw,
-                    loss_boundary=self.loss_boundary,
                 )
             )
 
@@ -1064,8 +1031,6 @@ class LazyBatchDataset(Dataset):
 
 
 def load_training_dataset(args, taxonomy, *, trajectory_paths=None):
-    if args.loss_boundary == "fanout":
-        raise ValueError("fanout loss boundaries are unavailable with lazy batching")
     support_horizons = [
         float(horizon) for horizon in args.continuous_support_horizons
     ]
@@ -1078,7 +1043,6 @@ def load_training_dataset(args, taxonomy, *, trajectory_paths=None):
         "study_sampling_alpha": args.study_sampling_alpha,
         "max_steps": args.max_steps,
         "seed": args.seed,
-        "loss_boundary": args.loss_boundary,
         "fixed_horizon_hours": getattr(args, "fixed_horizon_hours", None),
     }
     cache_path = None
@@ -1131,12 +1095,10 @@ def load_evaluation_dataset(
 ):
     context_splits = list(context_splits)
     step_spec = resolve_movement_timescale(args.timescale)
-    loss_boundary = args.loss_boundary
     cache_path = None
     if args.dataset_cache_dir is not None:
         payload = {
             "version": DATASET_CACHE_VERSION,
-            "loss_boundary": loss_boundary,
             "allow_empty": allow_empty,
             "studies": _source_study_ids(args.studies, trajectory_paths),
             "timescale": args.timescale,
@@ -1166,7 +1128,6 @@ def load_evaluation_dataset(
         context_splits=context_splits,
         sequence_len=args.sequence_len,
         taxonomy=taxonomy,
-        loss_boundary=loss_boundary,
         allow_empty=allow_empty,
         trajectory_paths=trajectory_paths,
     )
@@ -1180,7 +1141,6 @@ def collate_step_sequences(items):
     time_keys = [
         "target_loc_rowmajor",
         "real_mask",
-        "loss_boundary_mask",
         "time_features",
         "movement_features",
         "next_location_features",
