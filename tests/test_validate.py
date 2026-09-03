@@ -213,8 +213,8 @@ class FixedValidationSubsetTest(unittest.TestCase):
             for index, point_id in enumerate((10, 20))
         ]
         dataset = SimpleNamespace(
+            sources=[SimpleNamespace(study_id="study")],
             windows=records,
-            meta=[{"study_id": "study"}],
         )
         samples = [
             {

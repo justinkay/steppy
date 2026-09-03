@@ -6,6 +6,7 @@ import random
 import sys
 import time
 from collections import Counter
+from copy import copy
 from datetime import datetime
 from pathlib import Path
 
@@ -22,12 +23,8 @@ from launch_slurm import (
 )
 from steppy import defaults
 from steppy.data import (
-    ALIGNED_HORIZONS,
-    collate_aligned_horizon_sequences,
-    collate_step_sequences,
-    load_aligned_dataset,
-    load_continuous_dataset,
-    load_dataset,
+    load_training_dataset,
+    resolve_training_csvs,
     resolve_study_selection,
 )
 from steppy.taxonomy import TaxonomyVocabulary, load_taxonomy_vocabulary
@@ -46,14 +43,11 @@ from steppy.training import (
     build_model,
     configured_timescales,
     endpoint_grid_energy_loss,
-    forward_aligned_batch,
     forward_batch,
     load_checkpoint,
     replace_hardlink,
     restore_checkpoint,
     save_checkpoint,
-    shuffled_batches,
-    timescale_args,
     write_json,
 )
 from steppy.wandb_logging import init_training_run, new_run_id
@@ -74,6 +68,11 @@ def parse_args():
     parser.add_argument("--model-config", type=Path)
     parser.add_argument("--train-split", default="train")
     parser.add_argument("--studies", default=defaults.STUDY_SELECTION)
+    parser.add_argument(
+        "--train-csv-dir",
+        type=Path,
+        help="Train on every CSV in this directory instead of MoveBench studies.",
+    )
     timescale = parser.add_mutually_exclusive_group()
     timescale.add_argument(
         "--timescale", type=parse_movement_timescale, default=defaults.TIMESCALE
@@ -112,12 +111,6 @@ def parse_args():
         type=int,
         default=CONTINUOUS_SUPPORT_ANCHOR_COUNT,
     )
-    parser.add_argument(
-        "--aligned-horizons",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-    )
-    parser.add_argument("--aligned-single-endpoint", action="store_true")
     parser.add_argument(
         "--validation-splits",
         nargs="+",
@@ -200,7 +193,7 @@ def parse_args():
     parser.add_argument("--loss-last-n", type=int, default=0)
     parser.add_argument(
         "--loss-boundary",
-        choices=("none", "fallback", "fanout"),
+        choices=("none", "fallback"),
         default="none",
     )
     parser.add_argument("--n-layers", type=int, default=defaults.N_LAYERS)
@@ -333,8 +326,8 @@ def configure_task_steps(args):
     if not args.task_steps:
         return
     timescales = tuple(getattr(args, "timescales", None) or ())
-    if getattr(args, "aligned_horizons", False) or not timescales:
-        raise ValueError("--task-steps requires unaligned --timescales")
+    if not timescales:
+        raise ValueError("--task-steps requires --timescales")
     if set(args.task_steps) != set(timescales):
         raise ValueError("--task-steps must specify every configured timescale")
     if any(steps <= 0 for steps in args.task_steps.values()):
@@ -377,6 +370,7 @@ def main():
             "dataset_cache_dir",
             "model_config",
             "slurm_config",
+            "train_csv_dir",
             "validation_slurm_config",
         ):
             value = getattr(args, key, None)
@@ -388,9 +382,12 @@ def main():
         configure_continuous_args(args)
         if args.smoke:
             args.studies = SMOKE_STUDY
-            args.sequence_len = 2
-            if args.timescales:
-                args.sequence_lens = {timescale: 2 for timescale in args.timescales}
+            if not args.continuous_unified:
+                args.sequence_len = 2
+                if args.timescales:
+                    args.sequence_lens = {
+                        timescale: 2 for timescale in args.timescales
+                    }
             args.batch_size = 1
             args.max_steps = args.max_steps or 1
             args.val_examples = min(args.val_examples, 2)
@@ -399,10 +396,14 @@ def main():
             "%Y%m%d_%H%M%S"
         )
 
-    args.aligned_horizons = bool(getattr(args, "aligned_horizons", False))
     args.continuous_unified = bool(getattr(args, "continuous_unified", False))
-    args.aligned_single_endpoint = bool(
-        getattr(args, "aligned_single_endpoint", False)
+    args.train_csv_dir = getattr(args, "train_csv_dir", None)
+    if args.train_csv_dir is not None:
+        args.train_csv_dir = Path(args.train_csv_dir).resolve()
+    trajectory_paths = (
+        resolve_training_csvs(args.train_csv_dir)
+        if args.train_csv_dir is not None
+        else None
     )
     args.study_sampling_alpha = float(
         getattr(args, "study_sampling_alpha", 1.0)
@@ -420,29 +421,14 @@ def main():
             raise ValueError(
                 "--continuous-unified requires --timescales 1h 12h 1d 7d"
             )
-        if args.aligned_horizons or args.task_steps:
-            raise ValueError(
-                "--continuous-unified is incompatible with aligned horizons "
-                "and task steps"
-            )
-        if args.study_sampling_alpha != 1.0:
-            raise ValueError(
-                "--continuous-unified requires study sampling alpha 1"
-            )
+        if args.task_steps:
+            raise ValueError("--continuous-unified is incompatible with task steps")
         if not args.max_steps:
             raise ValueError("--continuous-unified requires --max-steps")
-    if args.aligned_horizons and tuple(
-        getattr(args, "timescales", None) or ()
-    ) != ALIGNED_HORIZONS:
-        raise ValueError(
-            "--aligned-horizons requires --timescales 1h 12h 1d 7d"
-        )
     if args.loss_last_n < 0:
         raise ValueError("--loss-last-n must be non-negative")
     if not 0.0 <= args.study_sampling_alpha <= 1.0:
         raise ValueError("--study-sampling-alpha must be between 0 and 1")
-    if args.aligned_horizons and args.study_sampling_alpha != 1.0:
-        raise ValueError("study sampling is not supported for aligned horizons")
     if args.warmup_steps < 0:
         raise ValueError("--warmup-steps must be non-negative")
     if args.lr_decay_start < 0:
@@ -463,8 +449,6 @@ def main():
         raise ValueError("--ema-start-step must be less than --max-steps")
     if args.energy_loss_weight < 0.0:
         raise ValueError("--energy-loss-weight must be non-negative")
-    if args.energy_loss_weight and args.aligned_horizons:
-        raise ValueError("energy loss is not supported for aligned horizons")
     if args.movement_wta_loss and args.decoder != "movement":
         raise ValueError("--movement-wta-loss requires --decoder movement")
     if args.decoder != "movement" and (
@@ -507,7 +491,6 @@ def main():
     )
     timescales = configured_timescales(args)
     unified = bool(getattr(args, "timescales", None))
-    aligned = args.aligned_horizons
     continuous = args.continuous_unified
     torch.manual_seed(args.seed)
 
@@ -518,37 +501,38 @@ def main():
         if checkpoint
         else load_taxonomy_vocabulary(args.taxonomy_csv)
     )
-    train_context = [args.train_split]
+    train_datasets = {}
     if continuous:
-        train_dataset = load_continuous_dataset(args, taxonomy)
-        train_dataset_size = train_dataset.num_candidates
-    elif aligned:
-        train_dataset = load_aligned_dataset(
+        train_datasets["continuous"] = load_training_dataset(
             args,
             taxonomy,
-            args.train_split,
-            train_context,
-            all_endpoints=not args.aligned_single_endpoint,
+            trajectory_paths=trajectory_paths,
         )
-        train_dataset_size = len(train_dataset)
     else:
-        train_datasets = {
-            timescale: load_dataset(
-                timescale_args(args, timescale),
-                taxonomy,
-                args.train_split,
-                train_context,
+        for index, timescale in enumerate(timescales):
+            current = copy(args)
+            horizon_hours = timescale_hours(timescale)
+            current.seed = args.seed + index
+            current.sequence_len = (
+                args.sequence_lens[timescale] if unified else args.sequence_len
             )
-            for timescale in timescales
-        }
-        train_dataset_size = (
-            {
-                timescale: len(dataset)
-                for timescale, dataset in train_datasets.items()
-            }
-            if unified
-            else len(train_datasets[timescales[0]])
-        )
+            current.fixed_horizon_hours = horizon_hours
+            current.continuous_horizon_min_hours = horizon_hours
+            current.continuous_horizon_max_hours = horizon_hours
+            current.continuous_support_horizons = (horizon_hours,)
+            train_datasets[timescale] = load_training_dataset(
+                current,
+                taxonomy,
+                trajectory_paths=trajectory_paths,
+            )
+    dataset_sizes = {
+        task: dataset.num_candidates for task, dataset in train_datasets.items()
+    }
+    train_dataset_size = (
+        dataset_sizes
+        if unified and not continuous
+        else next(iter(dataset_sizes.values()))
+    )
     if checkpoint and train_dataset_size != checkpoint["train_dataset_size"]:
         raise ValueError(
             f"training dataset size changed: "
@@ -565,73 +549,25 @@ def main():
         else None
     )
     task_loader_steps = Counter(task_schedule[:global_step]) if task_schedule else {}
+    loader_stop = args.max_steps or sys.maxsize
 
-    if continuous:
-        loader_seed = args.seed
-        loader_kwargs = {
-            "batch_size": None,
-            "sampler": range(global_step, args.max_steps),
-            "num_workers": args.num_workers,
-            "pin_memory": args.pin_memory,
-            "generator": torch.Generator().manual_seed(loader_seed),
-        }
-        if args.num_workers:
-            loader_kwargs["persistent_workers"] = args.persistent_workers
-            loader_kwargs["prefetch_factor"] = args.prefetch_factor
-        train_loader_iter = iter(DataLoader(train_dataset, **loader_kwargs))
-        model_dataset = train_dataset
-    elif aligned:
-        loader_seed = args.seed
-        batch_sampler = shuffled_batches(
-            train_dataset,
-            args.batch_size,
-            loader_seed,
-            global_step,
-            args.study_sampling_alpha,
+    train_loader_iters = {}
+    for index, (task, dataset) in enumerate(train_datasets.items()):
+        start_step = (
+            task_loader_steps.get(task, 0) if task_schedule else global_step
         )
         loader_kwargs = {
-            "batch_sampler": batch_sampler,
+            "batch_size": None,
+            "sampler": range(start_step, loader_stop),
             "num_workers": args.num_workers,
-            "collate_fn": collate_aligned_horizon_sequences,
             "pin_memory": args.pin_memory,
-            "generator": torch.Generator().manual_seed(loader_seed),
+            "generator": torch.Generator().manual_seed(args.seed + index),
         }
         if args.num_workers:
             loader_kwargs["persistent_workers"] = args.persistent_workers
             loader_kwargs["prefetch_factor"] = args.prefetch_factor
-        train_loader_iter = iter(DataLoader(train_dataset, **loader_kwargs))
-        model_dataset = train_dataset
-    else:
-        train_loaders = {}
-        for index, timescale in enumerate(timescales):
-            loader_seed = args.seed + index
-            batch_sampler = shuffled_batches(
-                train_datasets[timescale],
-                args.batch_size,
-                loader_seed,
-                task_loader_steps.get(timescale, 0)
-                if task_schedule
-                else global_step,
-                args.study_sampling_alpha,
-            )
-            loader_kwargs = {
-                "batch_sampler": batch_sampler,
-                "num_workers": args.num_workers,
-                "collate_fn": collate_step_sequences,
-                "pin_memory": args.pin_memory,
-                "generator": torch.Generator().manual_seed(loader_seed),
-            }
-            if args.num_workers:
-                loader_kwargs["persistent_workers"] = args.persistent_workers
-                loader_kwargs["prefetch_factor"] = args.prefetch_factor
-            train_loaders[timescale] = DataLoader(
-                train_datasets[timescale], **loader_kwargs
-            )
-        train_loader_iters = {
-            timescale: iter(loader)
-            for timescale, loader in train_loaders.items()
-        }
-        model_dataset = train_datasets[timescales[0]]
+        train_loader_iters[task] = iter(DataLoader(dataset, **loader_kwargs))
+    model_dataset = next(iter(train_datasets.values()))
     model = build_model(model_dataset, taxonomy, args, device)
     if device.type == "cuda" and args.decoder == "movement":
         model.decoder.compile(dynamic=True)
@@ -669,47 +605,26 @@ def main():
         current_lr = scheduled_learning_rate(args, global_step)
         for group in optimizer.param_groups:
             group["lr"] = current_lr
-        if continuous:
-            batches = {"continuous": next(train_loader_iter)}
-        elif aligned:
-            batch = next(train_loader_iter)
-        elif task_schedule:
-            timescale = task_schedule[global_step]
-            batches = {timescale: next(train_loader_iters[timescale])}
-        else:
-            batches = {
-                timescale: next(train_loader_iters[timescale])
-                for timescale in timescales
-            }
+        tasks = (task_schedule[global_step],) if task_schedule else train_datasets
+        batches = {task: next(train_loader_iters[task]) for task in tasks}
         timings = {}
         if args.timing_every:
             t0 = timer(device)
             timings.update(
                 {"data_s": t0 - data_start, "forward_s": 0.0, "backward_s": 0.0}
             )
-        if aligned:
-            batch_timesteps = {
-                horizon: int(
-                    batch["contexts"][horizon]["real_mask"]
-                    .sum(dim=2)
-                    .max()
-                    .item()
-                )
-                for horizon in timescales
-            }
-        else:
-            batch_timesteps = {
-                timescale: int(batch["real_mask"].sum(dim=1).max().item())
-                for timescale, batch in batches.items()
-            }
+        batch_timesteps = {
+            timescale: int(batch["real_mask"].sum(dim=1).max().item())
+            for timescale, batch in batches.items()
+        }
         train_losses = {}
         train_energy_losses = {}
         loss_timesteps = {}
         optimizer.zero_grad(set_to_none=True)
-        if aligned:
+        for timescale, batch in batches.items():
             if args.timing_every:
                 forward_start = timer(device)
-            out = forward_aligned_batch(
+            out = forward_batch(
                 model,
                 batch,
                 device,
@@ -719,53 +634,24 @@ def main():
             )
             if args.timing_every:
                 forward_end = timer(device)
-                timings["forward_s"] = forward_end - forward_start
-            out["loss"].backward()
+                timings["forward_s"] += forward_end - forward_start
+            objective = out["loss"]
+            if args.energy_loss_weight:
+                energy_loss = endpoint_grid_energy_loss(
+                    out,
+                    batch,
+                    model_dataset.output_hw,
+                )
+                objective = objective + args.energy_loss_weight * energy_loss
+                train_energy_losses[timescale] = float(
+                    energy_loss.detach().cpu()
+                )
+            (objective / len(batches)).backward()
             if args.timing_every:
                 backward_end = timer(device)
-                timings["backward_s"] = backward_end - forward_end
-            train_losses = {
-                horizon: float(loss.detach().cpu())
-                for horizon, loss in out["losses"].items()
-            }
-            loss_timesteps = {
-                horizon: int(out["loss_mask"][:, :, index].sum().item())
-                for index, horizon in enumerate(timescales)
-            }
-        else:
-            for timescale, batch in batches.items():
-                if args.timing_every:
-                    forward_start = timer(device)
-                out = forward_batch(
-                    model,
-                    batch,
-                    device,
-                    use_amp=use_amp,
-                    loss_last_n=args.loss_last_n,
-                    movement_wta_loss=args.movement_wta_loss,
-                )
-                if args.timing_every:
-                    forward_end = timer(device)
-                    timings["forward_s"] += forward_end - forward_start
-                objective = out["loss"]
-                if args.energy_loss_weight:
-                    energy_loss = endpoint_grid_energy_loss(
-                        out,
-                        batch,
-                        model_dataset.output_hw,
-                    )
-                    objective = (
-                        objective + args.energy_loss_weight * energy_loss
-                    )
-                    train_energy_losses[timescale] = float(
-                        energy_loss.detach().cpu()
-                    )
-                (objective / len(batches)).backward()
-                if args.timing_every:
-                    backward_end = timer(device)
-                    timings["backward_s"] += backward_end - forward_end
-                train_losses[timescale] = float(out["loss"].detach().cpu())
-                loss_timesteps[timescale] = int(out["loss_mask"].sum().item())
+                timings["backward_s"] += backward_end - forward_end
+            train_losses[timescale] = float(out["loss"].detach().cpu())
+            loss_timesteps[timescale] = int(out["loss_mask"].sum().item())
 
         if args.grad_clip:
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)

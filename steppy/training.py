@@ -2,23 +2,19 @@ import json
 import os
 import tempfile
 import uuid
-from collections import Counter
 from contextlib import contextmanager
 from copy import copy
-from itertools import count, islice
 from pathlib import Path
 from statistics import median
 
 import torch
 import torch.nn.functional as F
 from movebench.geometry import LOCAL_GEOMETRY
-from torch.utils.data import BatchSampler, RandomSampler, WeightedRandomSampler
 
 from steppy.decoder import MovementKernelDecoder, build_decoder
 from steppy.metrics import grid_energy_scores
 from steppy.model import (
     MODEL_DIM,
-    AlignedHorizonSteppy,
     Steppy,
     TrajectoryBackbone,
     build_transformer_encoder,
@@ -40,39 +36,6 @@ def timescale_args(args, timescale):
     if sequence_lens:
         current.sequence_len = int(sequence_lens[timescale])
     return current
-
-
-def study_sampling_weights(dataset, alpha):
-    study_ids = [
-        dataset.meta[record.meta_idx]["study_id"] for record in dataset.windows
-    ]
-    counts = Counter(study_ids)
-    return torch.tensor(
-        [counts[study_id] ** (alpha - 1.0) for study_id in study_ids],
-        dtype=torch.double,
-    )
-
-
-def shuffled_batches(
-    dataset, batch_size, seed, start_step, study_sampling_alpha=1.0
-):
-    batches_per_cycle = (len(dataset) + batch_size - 1) // batch_size
-    cycle, start_batch = divmod(start_step, batches_per_cycle)
-    for cycle in count(cycle):
-        generator = torch.Generator().manual_seed(seed + cycle)
-        sampler = (
-            RandomSampler(dataset, generator=generator)
-            if study_sampling_alpha == 1.0
-            else WeightedRandomSampler(
-                study_sampling_weights(dataset, study_sampling_alpha),
-                len(dataset),
-                replacement=True,
-                generator=generator,
-            )
-        )
-        batches = BatchSampler(sampler, batch_size, drop_last=False)
-        yield from islice(batches, start_batch, None)
-        start_batch = 0
 
 
 def build_model(dataset, taxonomy, args, device):
@@ -124,122 +87,7 @@ def build_model(dataset, taxonomy, args, device):
     )
     backbone = TrajectoryBackbone(sequence_builder, transformer)
 
-    if getattr(args, "aligned_horizons", False):
-        horizon_layer = torch.nn.TransformerEncoderLayer(
-            d_model=hidden_dim,
-            nhead=args.n_heads,
-            dim_feedforward=int(hidden_dim * args.mlp_ratio),
-            dropout=args.dropout,
-            activation="gelu",
-            batch_first=True,
-            norm_first=True,
-        )
-        horizon_transformer = torch.nn.TransformerEncoder(
-            horizon_layer,
-            num_layers=1,
-            norm=torch.nn.LayerNorm(hidden_dim),
-        )
-        return AlignedHorizonSteppy(
-            backbone,
-            horizon_transformer,
-            decoder,
-            args.timescales,
-        ).to(device)
     return Steppy(backbone, decoder).to(device)
-
-
-def forward_aligned_batch(
-    model,
-    batch,
-    device,
-    *,
-    use_amp=False,
-    amp_dtype=torch.bfloat16,
-    loss_last_n=0,
-    movement_wta_loss=False,
-):
-    moved = {
-        "horizons": batch["horizons"],
-        "endpoint_mask": batch["endpoint_mask"].to(
-            device, non_blocking=True
-        ),
-    }
-    moved["contexts"] = {
-        horizon: {
-            key: value.to(device, non_blocking=True)
-            for key, value in context.items()
-        }
-        for horizon, context in batch["contexts"].items()
-    }
-    moved["targets"] = {
-        horizon: {
-            key: target[key].to(device, non_blocking=True)
-            for key in ("target_valid", "target_loc_rowmajor")
-        }
-        for horizon, target in batch["targets"].items()
-    }
-    horizons = tuple(batch["horizons"])
-    endpoint_mask = moved["endpoint_mask"].bool()
-    target_valid = torch.stack(
-        [moved["targets"][horizon]["target_valid"] for horizon in horizons],
-        dim=2,
-    ).bool()
-    context_available = torch.stack(
-        [moved["contexts"][h]["context_available"] for h in horizons],
-        dim=2,
-    ).bool()
-    loss_mask = endpoint_mask.unsqueeze(2) & target_valid & context_available
-    if loss_last_n:
-        last_endpoints = endpoint_mask.cumsum(1) > (
-            endpoint_mask.sum(1, keepdim=True) - loss_last_n
-        )
-        loss_mask &= last_endpoints.unsqueeze(2)
-    targets = torch.stack(
-        [
-            moved["targets"][horizon]["target_loc_rowmajor"]
-            for horizon in horizons
-        ],
-        dim=2,
-    ).long()
-
-    with torch.autocast(
-        device_type=device.type,
-        dtype=amp_dtype,
-        enabled=use_amp,
-    ):
-        out = model(moved, return_components=movement_wta_loss)
-        losses = {}
-        for horizon_index, horizon in enumerate(horizons):
-            horizon_mask = loss_mask[:, :, horizon_index]
-            if not horizon_mask.any():
-                continue
-            if movement_wta_loss:
-                target_log_probs = out["target_component_log_probs"][
-                    :, :, horizon_index
-                ][horizon_mask]
-                log_mixture = out["log_mixture"][:, :, horizon_index][
-                    horizon_mask
-                ]
-                winners = target_log_probs.argmax(dim=1, keepdim=True)
-                losses[horizon] = -(
-                    target_log_probs.gather(1, winners)
-                    + log_mixture.gather(1, winners)
-                ).mean()
-            else:
-                loss_fn = (
-                    F.nll_loss
-                    if isinstance(model.decoder, MovementKernelDecoder)
-                    else F.cross_entropy
-                )
-                losses[horizon] = loss_fn(
-                    out["next_step_logits"][:, :, horizon_index][horizon_mask],
-                    targets[:, :, horizon_index][horizon_mask],
-                )
-        out["loss"] = torch.stack(tuple(losses.values())).mean()
-        out["losses"] = losses
-        out["loss_mask"] = loss_mask
-        out["target_loc_rowmajor"] = targets
-    return out
 
 
 def endpoint_grid_energy_loss(out, batch, output_hw):
@@ -261,45 +109,6 @@ def endpoint_grid_energy_loss(out, batch, output_hw):
         torch.ones_like(pixel_size_m),
     )
     return scores.mean().to(logits.dtype)
-
-
-def aligned_horizon_view(batch, out, horizon):
-    """Select one supervised horizon in the ordinary evaluation shape."""
-    horizon_index = tuple(batch["horizons"]).index(horizon)
-    mask = out["loss_mask"][:, :, horizon_index]
-    cpu_mask = mask.cpu()
-    context = batch["contexts"][horizon]
-    target = batch["targets"][horizon]
-    context_real = context["real_mask"][cpu_mask]
-    query_timestep = context_real.sum(1).long() - 1
-    row = torch.arange(len(query_timestep))
-    movement = context["movement_features"][cpu_mask]
-    selected = {
-        "real_mask": torch.ones((len(row), 1), dtype=torch.bool),
-        "target_loc_rowmajor": target["target_loc_rowmajor"][cpu_mask, None],
-        "target_xy_m": target["target_xy_m"][cpu_mask],
-        "movement_features": movement[row, query_timestep, None],
-        "scale_features": context["scale_features"][cpu_mask],
-        "point_id_start": batch["point_id_start"][cpu_mask],
-        "study_id": [
-            batch["study_id"][batch_index][endpoint_index]
-            for batch_index, endpoint_index in cpu_mask.nonzero().tolist()
-        ],
-    }
-    selected_out = {
-        "loss": out["losses"][horizon],
-        "loss_mask": torch.ones(
-            (len(row), 1), dtype=torch.bool, device=mask.device
-        ),
-        "query_hidden": out["query_hidden"][:, :, horizon_index][mask, None],
-        "next_step_logits": out["next_step_logits"][:, :, horizon_index][
-            mask, None
-        ],
-        "next_step_heatmaps": out["next_step_heatmaps"][:, :, horizon_index][
-            mask, None
-        ],
-    }
-    return selected, selected_out
 
 
 def forward_batch(

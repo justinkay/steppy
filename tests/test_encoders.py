@@ -1,22 +1,18 @@
-import copy
 import math
 import tempfile
 import unittest
-from itertools import islice
 from types import SimpleNamespace
 
 import torch
 import torch.nn as nn
 from movebench.geometry import LOCAL_GEOMETRY
 
-from steppy.data import ALIGNED_HORIZONS
 from steppy.decoder import (
     CategoricalMovementDecoder,
     LinearCellDecoder,
     MovementKernelDecoder,
 )
 from steppy.model import (
-    AlignedHorizonSteppy,
     Steppy,
     TrajectoryBackbone,
     build_transformer_encoder,
@@ -24,14 +20,11 @@ from steppy.model import (
 from steppy.sequence import StepSequenceBuilder, StepSequenceLayout
 from steppy.training import (
     CHECKPOINT_VERSION,
-    aligned_horizon_view,
     build_model,
-    forward_aligned_batch,
     forward_batch,
     load_checkpoint,
     restore_checkpoint,
     save_checkpoint,
-    shuffled_batches,
 )
 
 
@@ -99,58 +92,6 @@ def make_batch(output_hw, *, batch_size=1, timesteps=2):
             7,
             dtype=torch.long,
         ),
-    }
-
-
-def make_aligned_batch(output_hw, *, batch_size=1, endpoints=3, timesteps=2):
-    endpoint_mask = torch.ones(batch_size, endpoints, dtype=torch.bool)
-    contexts = {}
-    targets = {}
-    hours = {"1h": 1, "12h": 12, "1d": 24, "7d": 168}
-    for horizon_index, horizon in enumerate(ALIGNED_HORIZONS):
-        flat = make_batch(
-            output_hw,
-            batch_size=batch_size * endpoints,
-            timesteps=timesteps,
-        )
-        context = {
-            key: value.reshape(batch_size, endpoints, *value.shape[1:])
-            for key, value in flat.items()
-        }
-        context["time_features"] = (
-            context["time_features"] + horizon_index
-        )
-        context["context_available"] = endpoint_mask.clone()
-        context["horizon_features"].fill_(math.log(hours[horizon]))
-        context["target_loc_rowmajor"][:, :, -1] = 0
-        context["next_location_features"][:, :, -1] = 0
-        context["step_duration_features"][:, :, -1] = 0
-        contexts[horizon] = context
-        target_loc = (
-            torch.arange(batch_size * endpoints).reshape(batch_size, endpoints)
-            + horizon_index
-        ) % (output_hw[0] * output_hw[1])
-        targets[horizon] = {
-            "target_valid": endpoint_mask.clone(),
-            "target_loc_rowmajor": target_loc,
-            "target_xy_m": torch.zeros(batch_size, endpoints, 2),
-            "next_location_features": torch.zeros(batch_size, endpoints, 3),
-            "step_duration_features": torch.zeros(batch_size, endpoints, 1),
-            "point_id_end": target_loc + 100,
-            "timestamp_end_ns": target_loc + 1_000,
-        }
-    point_ids = torch.arange(batch_size * endpoints).reshape(
-        batch_size, endpoints
-    )
-    return {
-        "horizons": ALIGNED_HORIZONS,
-        "endpoint_mask": endpoint_mask,
-        "point_id_start": point_ids,
-        "timestamp_ns": point_ids * 10,
-        "study_id": [["study"] * endpoints for _ in range(batch_size)],
-        "individual_id": [["animal"] * endpoints for _ in range(batch_size)],
-        "contexts": contexts,
-        "targets": targets,
     }
 
 
@@ -329,126 +270,6 @@ class EncoderIntegrationTest(unittest.TestCase):
         out = forward_batch(model, batch, torch.device("cpu"))
         out["loss"].backward()
         gradient = builder.horizon_proj.weight.grad
-        self.assertTrue(torch.isfinite(gradient).all())
-        self.assertGreater(float(gradient.abs().sum()), 0)
-
-    @torch.random.fork_rng()
-    def test_aligned_horizons_share_causal_queries_and_train_valid_origins(self):
-        torch.manual_seed(0)
-        dataset = SimpleNamespace(output_hw=(9, 9))
-        args = make_args("movement", sequence_len=3)
-        args.timescales = list(ALIGNED_HORIZONS)
-        args.sequence_lens = {horizon: 3 for horizon in ALIGNED_HORIZONS}
-        args.aligned_horizons = True
-        model = build_model(dataset, FakeTaxonomy(), args, torch.device("cpu"))
-        model.eval()
-        batch = make_aligned_batch((9, 9))
-        batch["targets"]["7d"]["target_valid"][0, 1] = False
-
-        with torch.no_grad():
-            base = model(batch)
-        self.assertIsInstance(model, AlignedHorizonSteppy)
-        self.assertEqual(base["query_hidden"].shape, (1, 3, 4, 768))
-        self.assertEqual(base["next_step_logits"].shape, (1, 3, 4, 81))
-
-        changed_invalid = copy.deepcopy(batch)
-        changed_invalid["contexts"]["7d"]["time_features"][0, 1, -1, 0] = 9
-        with torch.no_grad():
-            invalid_out = model(changed_invalid)
-        self.assertGreater(
-            float(
-                (
-                    base["next_step_logits"][0, 1, 0]
-                    - invalid_out["next_step_logits"][0, 1, 0]
-                )
-                .abs()
-                .max()
-            ),
-            0,
-        )
-        unavailable = copy.deepcopy(batch)
-        unavailable["contexts"]["7d"]["context_available"][0, 1] = False
-        unavailable["targets"]["7d"]["target_valid"][0, 1] = True
-        with torch.no_grad():
-            unavailable_base = model(unavailable)
-
-        changed_unavailable = copy.deepcopy(unavailable)
-        for key in (
-            "time_features",
-            "movement_features",
-            "scale_features",
-        ):
-            changed_unavailable["contexts"]["7d"][key][0, 1] = float("nan")
-        with torch.no_grad():
-            unavailable_changed = model(changed_unavailable)
-
-        torch.testing.assert_close(
-            unavailable_base["next_step_logits"],
-            unavailable_changed["next_step_logits"],
-            rtol=0,
-            atol=0,
-        )
-        self.assertTrue(
-            torch.isfinite(unavailable_changed["next_step_logits"]).all()
-        )
-        self.assertFalse(
-            unavailable_changed["next_step_logits"][0, 1, 3].any()
-        )
-        unavailable_out = forward_aligned_batch(
-            model, changed_unavailable, torch.device("cpu")
-        )
-        self.assertFalse(unavailable_out["loss_mask"][0, 1, 3])
-        self.assertTrue(torch.isfinite(unavailable_out["loss"]))
-
-        changed_future = copy.deepcopy(batch)
-        changed_future["contexts"]["12h"]["time_features"][0, 2] = 20
-        with torch.no_grad():
-            future_out = model(changed_future)
-        torch.testing.assert_close(
-            base["next_step_logits"][:, :2],
-            future_out["next_step_logits"][:, :2],
-            rtol=0,
-            atol=0,
-        )
-
-        changed_query_target = copy.deepcopy(batch)
-        changed_query_target["contexts"]["1d"]["target_loc_rowmajor"][
-            :, :, -1
-        ] = 80
-        changed_query_target["contexts"]["1d"]["next_location_features"][
-            :, :, -1
-        ] = 10
-        changed_query_target["contexts"]["1d"]["step_duration_features"][
-            :, :, -1
-        ] = 10
-        with torch.no_grad():
-            target_out = model(changed_query_target)
-        torch.testing.assert_close(
-            base["next_step_logits"],
-            target_out["next_step_logits"],
-            rtol=0,
-            atol=0,
-        )
-
-        out = forward_aligned_batch(model, batch, torch.device("cpu"))
-        expected_mask = torch.stack(
-            [
-                batch["targets"][horizon]["target_valid"]
-                for horizon in ALIGNED_HORIZONS
-            ],
-            dim=2,
-        )
-        torch.testing.assert_close(out["loss_mask"], expected_mask)
-        self.assertEqual(int(out["loss_mask"].sum()), 11)
-        self.assertEqual(set(out["losses"]), set(ALIGNED_HORIZONS))
-        selected_batch, selected_out = aligned_horizon_view(batch, out, "7d")
-        self.assertEqual(selected_batch["real_mask"].shape, (2, 1))
-        self.assertEqual(selected_out["next_step_logits"].shape, (2, 1, 81))
-
-        out["loss"].backward()
-        gradient = model.horizon_transformer.layers[
-            0
-        ].self_attn.in_proj_weight.grad
         self.assertTrue(torch.isfinite(gradient).all())
         self.assertGreater(float(gradient.abs().sum()), 0)
 
@@ -761,12 +582,6 @@ class EncoderIntegrationTest(unittest.TestCase):
             model.decoder.classifier.weight,
         )
         self.assertFalse(torch.equal(shared, before))
-
-    def test_shuffled_batches_resume_at_global_step(self):
-        uninterrupted = list(islice(shuffled_batches(range(10), 4, 7, 0), 8))
-        resumed = list(islice(shuffled_batches(range(10), 4, 7, 5), 3))
-
-        self.assertEqual(resumed, uninterrupted[5:])
 
     def test_version12_checkpoint_round_trips_both_encodings(self):
         taxonomy = FakeTaxonomy()

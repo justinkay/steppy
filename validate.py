@@ -14,18 +14,14 @@ from torch.utils.data import DataLoader, Subset
 
 from steppy import defaults
 from steppy.data import (
-    collate_aligned_horizon_sequences,
     collate_step_sequences,
-    load_aligned_dataset,
-    load_dataset,
+    load_evaluation_dataset,
 )
 from steppy.metrics import grid_energy_scores
 from steppy.taxonomy import TaxonomyVocabulary
 from steppy.training import (
-    aligned_horizon_view,
     build_model,
     configured_timescales,
-    forward_aligned_batch,
     forward_batch,
     load_checkpoint,
     replace_hardlink,
@@ -108,7 +104,7 @@ def fixed_validation_subset(dataset, samples):
     found = {}
     for index, record in enumerate(dataset.windows):
         key = (
-            dataset.meta[record.meta_idx]["study_id"],
+            dataset.sources[record.meta_idx].study_id,
             record.point_id_start,
         )
         if key in requested:
@@ -213,7 +209,6 @@ def main():
     taxonomy = TaxonomyVocabulary.from_dict(checkpoint["taxonomy"])
     timescales = configured_timescales(base_args)
     unified = bool(getattr(base_args, "timescales", None))
-    aligned = bool(getattr(base_args, "aligned_horizons", False))
     device = torch.device("cuda")
     model = None
     timescale_results = {}
@@ -231,18 +226,7 @@ def main():
 
         for split in args.validation_splits:
             context_splits = [args.train_split, split]
-            dataset = (
-                load_aligned_dataset(
-                    base_args,
-                    taxonomy,
-                    split,
-                    context_splits,
-                    reference_horizon=timescale,
-                    all_endpoints=False,
-                )
-                if aligned
-                else load_dataset(args, taxonomy, split, context_splits)
-            )
+            dataset = load_evaluation_dataset(args, taxonomy, split, context_splits)
             output_hw = dataset.output_hw
             if model is None:
                 model = build_model(dataset, taxonomy, base_args, device)
@@ -274,11 +258,7 @@ def main():
                 or args.batch_size,
                 "shuffle": False,
                 "num_workers": args.num_workers,
-                "collate_fn": (
-                    collate_aligned_horizon_sequences
-                    if aligned
-                    else collate_step_sequences
-                ),
+                "collate_fn": collate_step_sequences,
                 "pin_memory": args.pin_memory,
             }
             if args.num_workers:
@@ -294,18 +274,10 @@ def main():
             split_previews = []
             with torch.no_grad():
                 for batch in loader:
-                    if aligned:
-                        out = forward_aligned_batch(
-                            model, batch, device, use_amp=True, loss_last_n=1
-                        )
-                        eval_batch, eval_out = aligned_horizon_view(
-                            batch, out, timescale
-                        )
-                    else:
-                        eval_batch = batch
-                        eval_out = forward_batch(
-                            model, batch, device, use_amp=True, loss_last_n=1
-                        )
+                    eval_batch = batch
+                    eval_out = forward_batch(
+                        model, batch, device, use_amp=True, loss_last_n=1
+                    )
                     n = int(eval_batch["real_mask"].shape[0])
                     total_loss += float(eval_out["loss"].detach().cpu()) * n
                     logits = eval_out["next_step_logits"][eval_out["loss_mask"]]

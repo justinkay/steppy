@@ -39,7 +39,6 @@ def parse_args():
     models.add_argument("--unified", action="store_true")
     models.add_argument("--weighted-unified", action="store_true")
     models.add_argument("--continuous-unified", action="store_true")
-    models.add_argument("--aligned-horizons", action="store_true")
     parser.add_argument("--fresh", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("train_args", nargs=argparse.REMAINDER)
@@ -129,23 +128,16 @@ def main():
     unified = bool(getattr(args, "unified", False))
     weighted = bool(getattr(args, "weighted_unified", False))
     continuous = bool(getattr(args, "continuous_unified", False))
-    aligned = bool(getattr(args, "aligned_horizons", False))
-    if (aligned or weighted or continuous) and tuple(args.timescales) != TIMESCALES:
+    if (weighted or continuous) and tuple(args.timescales) != TIMESCALES:
         option = (
-            "--aligned-horizons"
-            if aligned
-            else "--weighted-unified"
-            if weighted
-            else "--continuous-unified"
+            "--weighted-unified" if weighted else "--continuous-unified"
         )
         raise SystemExit(
             f"{option} requires --timescales 1h 12h 1d 7d"
         )
-    if unified or weighted or continuous or aligned:
+    if unified or weighted or continuous:
         label = (
-            "aligned"
-            if aligned
-            else "weighted-unified"
+            "weighted-unified"
             if weighted
             else "continuous-unified"
             if continuous
@@ -182,9 +174,7 @@ def main():
                     raise SystemExit(f"run dir exists but has no checkpoint: {run_dir}")
         train_args.append("--resume-latest")
         model_config = (
-            "movement-only-aligned.yaml"
-            if aligned
-            else "movement-only-continuous-unified.yaml"
+            "movement-only-continuous-unified.yaml"
             if continuous
             else "movement-only-unified-weighted.yaml"
             if weighted
@@ -192,7 +182,7 @@ def main():
         )
         model_args = (
             ["--model-config", repo_dir / "configs/models" / model_config]
-            if unified or weighted or continuous or aligned
+            if unified or weighted or continuous
             else []
         )
         command = [

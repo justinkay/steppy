@@ -26,7 +26,7 @@ from launch_slurm import (
     render_script,
     submit_script,
 )
-from steppy.data import collate_step_sequences, load_dataset
+from steppy.data import collate_step_sequences, load_evaluation_dataset
 from steppy.metrics import grid_energy_scores
 from steppy.movebench_results import (
     RESULTS_ROOT,
@@ -203,7 +203,9 @@ def score_study(summary_path, study_id, output_root):
                 f"{summary['timescale']} {split} {study_id}"
             )
         try:
-            dataset = load_dataset(args, taxonomy, split, [args.train_split, split])
+            dataset = load_evaluation_dataset(
+                args, taxonomy, split, [args.train_split, split]
+            )
         except ValueError as exc:
             if empty_dataset_error(exc, split):
                 raise ValueError(
