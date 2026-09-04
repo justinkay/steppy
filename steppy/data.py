@@ -443,6 +443,7 @@ def _continuous_item(
     n = len(window)
     pixel_size_m = 2.0 * support_m / (output_hw[1] - 1.0)
     target_loc_rowmajor = torch.empty(n, dtype=torch.long)
+    target_movement_features = torch.empty((n, 3), dtype=torch.float32)
     movement_features = torch.zeros((n, 5), dtype=torch.float32)
     next_location_features = torch.zeros((n, 3), dtype=torch.float32)
     step_duration_features = torch.empty((n, 1), dtype=torch.float32)
@@ -542,6 +543,13 @@ def _continuous_item(
 
         distance_m = float(distances_m[timestep])
         outgoing_bearing = float(outgoing_bearings[timestep])
+        target_movement_features[timestep] = torch.tensor(
+            [
+                math.log1p(distance_m),
+                math.sin(outgoing_bearing),
+                math.cos(outgoing_bearing),
+            ]
+        )
         turn_angle = (
             outgoing_bearing - incoming_bearing + math.pi
         ) % (2.0 * math.pi) - math.pi
@@ -561,6 +569,7 @@ def _continuous_item(
     first = window[0].row_idx
     return {
         "target_loc_rowmajor": target_loc_rowmajor,
+        "target_movement_features": target_movement_features,
         "target_xy_m": target_xy_m,
         "real_mask": torch.ones(n, dtype=torch.bool),
         "time_features": source.time_features_for(
@@ -675,6 +684,9 @@ class EvaluationSequenceDataset(Dataset):
         return {
             "target_loc_rowmajor": torch.cat(
                 [item["target_loc_rowmajor"] for item in items]
+            ),
+            "target_movement_features": torch.cat(
+                [item["target_movement_features"] for item in items]
             ),
             "target_xy_m": items[-1]["target_xy_m"].clone(),
             "real_mask": torch.cat([item["real_mask"] for item in items]),
@@ -935,6 +947,7 @@ def load_evaluation_dataset(args, taxonomy, split, allow_empty=False):
 def collate_step_sequences(items):
     time_keys = [
         "target_loc_rowmajor",
+        "target_movement_features",
         "real_mask",
         "time_features",
         "movement_features",

@@ -4,6 +4,9 @@ import unittest
 import numpy as np
 import torch
 import torch.nn.functional as F
+from scipy.integrate import dblquad, quad
+from scipy.special import gammainc, gammaincc, i0e, softmax
+from scipy.stats import gamma, vonmises
 
 from movebench.bench.executors.ssf_grid import _parametric_raw_cell_mass
 
@@ -32,12 +35,77 @@ def set_parameters(decoder, components):
                 mean_parameter,
                 inverse_softplus(shape - 1e-4),
                 mean_turn,
-                inverse_softplus(concentration),
+                inverse_softplus(concentration) if concentration else -1000.0,
             ]
         )
     with torch.no_grad():
         decoder.parameter_head.weight.zero_()
         decoder.parameter_head.bias.copy_(torch.tensor(bias))
+
+
+def continuous_cell_mass(
+    east, north, mean, shape, direction, concentration, half_width=0.5
+):
+    """Independent float64 polar integral over an axis-aligned square."""
+    center = math.atan2(east, north)
+    corners = [
+        math.atan2(east + x, north + y)
+        for x in (-half_width, half_width)
+        for y in (-half_width, half_width)
+    ]
+    corners = [
+        center + math.atan2(math.sin(angle - center), math.cos(angle - center))
+        for angle in corners
+    ]
+    lower, upper = (
+        (-math.pi, math.pi)
+        if east == north == 0
+        else (min(corners), max(corners))
+    )
+    direction = math.atan2(math.sin(direction), math.cos(direction))
+    peak_width = 1 / math.sqrt(max(concentration, 1))
+    points = corners + [
+        direction + shift + offset * peak_width
+        for shift in (-2 * math.pi, 0, 2 * math.pi)
+        for offset in (-8, -4, -2, -1, 0, 1, 2, 4, 8)
+    ]
+
+    def integrand(angle):
+        inner, outer = 0.0, math.inf
+        for coordinate, velocity in ((east, math.sin(angle)), (north, math.cos(angle))):
+            if abs(velocity) < 1e-15:
+                if abs(coordinate) > half_width:
+                    return 0.0
+                continue
+            intersections = sorted(
+                (
+                    (coordinate - half_width) / velocity,
+                    (coordinate + half_width) / velocity,
+                )
+            )
+            inner, outer = max(inner, intersections[0]), min(outer, intersections[1])
+        if outer <= inner:
+            return 0.0
+        low, high = inner * shape / mean, outer * shape / mean
+        radial_mass = (
+            gammaincc(shape, low) - gammaincc(shape, high)
+            if gammainc(shape, low) > 0.5
+            else gammainc(shape, high) - gammainc(shape, low)
+        )
+        angular_density = math.exp(
+            concentration * (math.cos(angle - direction) - 1)
+        ) / (2 * math.pi * i0e(concentration))
+        return radial_mass * angular_density
+
+    return quad(
+        integrand,
+        lower,
+        upper,
+        points=sorted({point for point in points if lower < point < upper}),
+        epsabs=1e-13,
+        epsrel=1e-10,
+        limit=200,
+    )[0]
 
 
 def set_categorical_parameters(decoder, mixture, lengths, turns):
@@ -96,6 +164,212 @@ def categorical_reference(
 
 
 class MovementKernelDecoderTest(unittest.TestCase):
+    def test_continuous_pdf_matches_gamma_von_mises_log_density(self):
+        decoder = MovementKernelDecoder(
+            1,
+            (9, 9),
+            ["gamma/von_mises=1"],
+            continuous_pdf=True,
+        )
+        set_parameters(decoder, [(0.0, 3.0, 4.0, 0.2, 2.0)])
+        start_bearing = 0.4
+        target_bearing = 0.6
+        features = DecoderFeatures(
+            query_hidden=torch.zeros(1, 1),
+            movement_features=torch.tensor(
+                [
+                    [
+                        math.sin(start_bearing),
+                        math.cos(start_bearing),
+                        0.0,
+                        1.0,
+                        0.0,
+                    ]
+                ]
+            ),
+            log_meters_per_pixel=torch.tensor([[math.log(100.0)]]),
+        )
+        targets = torch.tensor(
+            [
+                [
+                    math.log1p(300.0),
+                    math.sin(target_bearing),
+                    math.cos(target_bearing),
+                ]
+            ]
+        )
+
+        actual, log_mixture = decoder.continuous_target_log_probs(
+            features, targets
+        )
+        expected = torch.distributions.Gamma(
+            torch.tensor(4.0), torch.tensor(4.0 / 3.0)
+        ).log_prob(torch.tensor(3.0)) + torch.distributions.VonMises(
+            torch.tensor(target_bearing), torch.tensor(2.0)
+        ).log_prob(torch.tensor(target_bearing))
+
+        torch.testing.assert_close(actual, expected.reshape(1, 1))
+        torch.testing.assert_close(log_mixture, torch.zeros(1, 1))
+
+    def test_continuous_grid_matches_independent_integrals(self):
+        output_hw = (9, 9)
+        features = DecoderFeatures(
+            query_hidden=torch.zeros(1, 2),
+            movement_features=torch.tensor([[0.0, 1.0, 0.0, 1.0, 0.0]]),
+            log_meters_per_pixel=torch.zeros(1, 1),
+        )
+        cases = [
+            [(0.0, 1.0, 2.0, 0.0, 0.0)],
+            [(0.0, 1.0, 0.3, 0.0, 1.0)],
+            [(0.0, 1.0, 2.0, 0.0, 1000.0)],
+            [(0.0, 1.5, 1000.0, 0.3, 100.0)],
+            [(0.0, math.sqrt(0.5), 1000.0, math.pi / 4, 1000.0)],
+            [
+                (0.4, 2.0, 2.5, math.pi - 0.02, 15.0),
+                (-0.4, 6.0, 5.0, -0.8, 3.0),
+            ],
+        ]
+        for components in cases:
+            with self.subTest(components=components):
+                decoder = MovementKernelDecoder(
+                    2,
+                    output_hw,
+                    [f"gamma/von_mises={len(components)}"],
+                    continuous_pdf=True,
+                ).eval()
+                set_parameters(decoder, components)
+                with torch.inference_mode():
+                    actual = decoder(features).exp()[0, 0].double().numpy()
+                weights = softmax([component[0] for component in components])
+                reference = np.array(
+                    [
+                        [
+                            sum(
+                                weight * continuous_cell_mass(
+                                    column - 4, 4 - row, *component[1:]
+                                )
+                                for weight, component in zip(weights, components)
+                            )
+                            for column in range(9)
+                        ]
+                        for row in range(9)
+                    ]
+                )
+                reference /= reference.sum()
+                self.assertAlmostEqual(actual.sum(), 1.0, places=6)
+                self.assertLess(np.abs(actual - reference).sum() / 2, 0.002)
+                np.testing.assert_allclose(
+                    actual[3:6, 3:6], reference[3:6, 3:6], atol=0.002
+                )
+
+    def test_continuous_grid_preserves_tail_log_probabilities(self):
+        decoder = MovementKernelDecoder(
+            1, (101, 101), ["gamma/von_mises=1"], continuous_pdf=True
+        ).eval()
+        set_parameters(decoder, [(0.0, 1.0, 2.0, 0.0, 1.0)])
+        features = DecoderFeatures(
+            query_hidden=torch.zeros(1, 1),
+            movement_features=torch.tensor([[0.0, 1.0, 0.0, 1.0, 0.0]]),
+            log_meters_per_pixel=torch.zeros(1, 1),
+        )
+        with torch.inference_mode():
+            actual = decoder(features)[0, 0, 38, 50].item()
+        mass = continuous_cell_mass(0, 12, 1.0, 2.0, 0.0, 1.0)
+        retained_mass = continuous_cell_mass(
+            0, 0, 1.0, 2.0, 0.0, 1.0, half_width=50.5
+        )
+        self.assertAlmostEqual(actual, math.log(mass / retained_mass), delta=0.002)
+
+    def test_continuous_extreme_tails_match_cartesian_integrals(self):
+        decoder = MovementKernelDecoder(
+            1, (9, 9), ["gamma/von_mises=1"], continuous_pdf=True
+        ).eval()
+        features = DecoderFeatures(
+            query_hidden=torch.zeros(1, 1),
+            movement_features=torch.tensor([[0.0, 1.0, 0.0, 1.0, 0.0]]),
+            log_meters_per_pixel=torch.zeros(1, 1),
+        )
+        for shape, concentration, north in ((2.0, 1000.0, -2), (1000.0, 1.0, 4)):
+            with self.subTest(shape=shape, concentration=concentration):
+                set_parameters(decoder, [(0.0, 1.0, shape, 0.0, concentration)])
+                radial = gamma(shape, scale=1 / shape)
+                angular = vonmises(concentration)
+
+                def log_density(east, north):
+                    radius = math.hypot(east, north)
+                    return (
+                        radial.logpdf(radius)
+                        + angular.logpdf(math.atan2(east, north))
+                        - math.log(radius)
+                    )
+
+                # Shift before exponentiation: these cell masses are smaller
+                # than float64 can represent, even though their logs are finite.
+                shift = max(
+                    log_density(east, north + offset)
+                    for east in (-0.5, 0, 0.5)
+                    for offset in (-0.5, 0, 0.5)
+                )
+                shifted_mass = dblquad(
+                    lambda y, x: math.exp(log_density(x, y) - shift),
+                    -0.5,
+                    0.5,
+                    north - 0.5,
+                    north + 0.5,
+                    epsabs=1e-12,
+                    epsrel=1e-10,
+                )[0]
+                retained_mass = continuous_cell_mass(
+                    0, 0, 1.0, shape, 0.0, concentration, half_width=4.5
+                )
+                expected = math.log(shifted_mass / retained_mass) + shift
+                with torch.inference_mode():
+                    actual = decoder(features)[0, 0, 4 - north, 4].item()
+                self.assertAlmostEqual(actual, expected, delta=0.002)
+
+    def test_continuous_component_targets_match_full_components(self):
+        decoder = MovementKernelDecoder(
+            2, (9, 9), ["gamma/von_mises=2"], continuous_pdf=True
+        ).eval()
+        components = [(1.0, 1.5, 3.0, -0.5, 2.0), (-1.0, 6.0, 5.0, 0.75, 4.0)]
+        set_parameters(decoder, components)
+        features = DecoderFeatures(
+            query_hidden=torch.zeros(2, 2),
+            movement_features=torch.tensor([[0.0, 1.0, 0.0, 1.0, 0.0]]).expand(2, -1),
+            log_meters_per_pixel=torch.zeros(2, 1),
+        )
+        targets = torch.tensor([17, 40])
+        with torch.inference_mode():
+            heatmaps, component_log_probs, log_mixture = decoder(
+                features, return_components=True
+            )
+            target_log_probs, target_log_mixture = decoder(
+                features, component_targets=targets
+            )
+        self.assertEqual(target_log_probs.shape, (2, 2))
+        torch.testing.assert_close(
+            target_log_probs,
+            component_log_probs.gather(
+                2, targets[:, None, None].expand(-1, 2, 1)
+            ).squeeze(2),
+        )
+        torch.testing.assert_close(target_log_mixture, log_mixture)
+        torch.testing.assert_close(component_log_probs.exp().sum(-1), torch.ones(2, 2))
+        torch.testing.assert_close(
+            torch.logsumexp(component_log_probs + log_mixture[..., None], dim=1),
+            heatmaps.flatten(1),
+        )
+        retained = np.array([
+            continuous_cell_mass(0, 0, *component[1:], half_width=4.5)
+            for component in components
+        ])
+        expected_mixture = softmax(
+            np.array([component[0] for component in components]) + np.log(retained)
+        )
+        np.testing.assert_allclose(
+            log_mixture[0].exp().numpy(), expected_mixture, atol=0.002
+        )
+
     def test_matches_movebench_scipy_cell_probabilities(self):
         output_hw = (9, 9)
         d_model = 3
@@ -150,110 +424,118 @@ class MovementKernelDecoderTest(unittest.TestCase):
         movement = torch.tensor(
             [[math.sin(0.3), math.cos(0.3), 0.0, 1.0, 0.0]]
         )
-        outputs = {}
-
-        for length_units in ("pixels", "meters"):
-            for length_parameterization in ("softplus", "log-mean"):
-                with self.subTest(
-                    length_units=length_units,
-                    length_parameterization=length_parameterization,
-                ):
-                    decoder = MovementKernelDecoder(
-                        3,
-                        output_hw,
-                        filter_bank=["gamma/von_mises=2"],
+        for continuous_pdf in (False, True):
+            outputs = {}
+            for length_units in ("pixels", "meters"):
+                for length_parameterization in ("softplus", "log-mean"):
+                    with self.subTest(
+                        continuous_pdf=continuous_pdf,
                         length_units=length_units,
                         length_parameterization=length_parameterization,
-                        initial_meters_per_pixel=meters_per_pixel,
-                    ).eval()
-                    length_scale = (
-                        meters_per_pixel if length_units == "meters" else 1.0
-                    )
-                    set_parameters(
-                        decoder,
-                        [
-                            (0.4, 3.5 * length_scale, 4.0, -0.3, 3.0),
-                            (-0.4, 7.0 * length_scale, 6.0, 0.6, 5.0),
-                        ],
-                    )
-                    features = DecoderFeatures(
-                        query_hidden=torch.zeros(1, 3),
-                        movement_features=movement,
-                        log_meters_per_pixel=(
-                            torch.tensor([[math.log(meters_per_pixel)]])
-                            if length_units == "meters"
-                            else None
-                        ),
-                    )
-                    with torch.no_grad():
-                        outputs[
-                            length_units, length_parameterization
-                        ] = decoder(features)
+                    ):
+                        decoder = MovementKernelDecoder(
+                            3,
+                            output_hw,
+                            filter_bank=["gamma/von_mises=2"],
+                            length_units=length_units,
+                            length_parameterization=length_parameterization,
+                            initial_meters_per_pixel=meters_per_pixel,
+                            continuous_pdf=continuous_pdf,
+                        ).eval()
+                        length_scale = (
+                            meters_per_pixel if length_units == "meters" else 1.0
+                        )
+                        set_parameters(
+                            decoder,
+                            [
+                                (0.4, 3.5 * length_scale, 4.0, -0.3, 3.0),
+                                (-0.4, 7.0 * length_scale, 6.0, 0.6, 5.0),
+                            ],
+                        )
+                        features = DecoderFeatures(
+                            query_hidden=torch.zeros(1, 3),
+                            movement_features=movement,
+                            log_meters_per_pixel=(
+                                torch.tensor([[math.log(meters_per_pixel)]])
+                                if length_units == "meters"
+                                else None
+                            ),
+                        )
+                        with torch.no_grad():
+                            outputs[
+                                length_units, length_parameterization
+                            ] = decoder(features)
 
-        expected = outputs["pixels", "softplus"]
-        for configuration, actual in outputs.items():
-            with self.subTest(configuration=configuration):
-                torch.testing.assert_close(
-                    actual,
-                    expected,
-                    rtol=2e-6,
-                    atol=1e-7,
-                )
+            expected = outputs["pixels", "softplus"]
+            for configuration, actual in outputs.items():
+                with self.subTest(
+                    continuous_pdf=continuous_pdf, configuration=configuration
+                ):
+                    torch.testing.assert_close(
+                        actual,
+                        expected,
+                        rtol=2e-6,
+                        atol=1e-7,
+                    )
 
     def test_meter_space_uses_each_example_scale(self):
         output_hw = (21, 21)
         movement = torch.tensor(
             [[math.sin(0.2), math.cos(0.2), 0.0, 1.0, 0.0]]
         )
-        meter_decoder = MovementKernelDecoder(
-            2,
-            output_hw,
-            filter_bank=["gamma/von_mises=1"],
-            length_units="meters",
-            length_parameterization="log-mean",
-            initial_meters_per_pixel=100.0,
-        ).eval()
-        set_parameters(meter_decoder, [(0.0, 500.0, 5.0, 0.1, 4.0)])
+        for continuous_pdf in (False, True):
+            with self.subTest(continuous_pdf=continuous_pdf):
+                meter_decoder = MovementKernelDecoder(
+                    2,
+                    output_hw,
+                    filter_bank=["gamma/von_mises=1"],
+                    length_units="meters",
+                    length_parameterization="log-mean",
+                    initial_meters_per_pixel=100.0,
+                    continuous_pdf=continuous_pdf,
+                ).eval()
+                set_parameters(meter_decoder, [(0.0, 500.0, 5.0, 0.1, 4.0)])
 
-        with torch.no_grad():
-            actual = meter_decoder(
-                DecoderFeatures(
-                    query_hidden=torch.zeros(2, 2),
-                    movement_features=movement.expand(2, -1),
-                    log_meters_per_pixel=torch.tensor(
-                        [[math.log(100.0)], [math.log(200.0)]]
-                    ),
-                )
-            )
-
-        pixel_decoder = MovementKernelDecoder(
-            2,
-            output_hw,
-            filter_bank=["gamma/von_mises=1"],
-            length_parameterization="log-mean",
-        ).eval()
-        expected = []
-        with torch.no_grad():
-            for mean_pixels in (5.0, 2.5):
-                set_parameters(
-                    pixel_decoder,
-                    [(0.0, mean_pixels, 5.0, 0.1, 4.0)],
-                )
-                expected.append(
-                    pixel_decoder(
+                with torch.no_grad():
+                    actual = meter_decoder(
                         DecoderFeatures(
-                            query_hidden=torch.zeros(1, 2),
-                            movement_features=movement,
+                            query_hidden=torch.zeros(2, 2),
+                            movement_features=movement.expand(2, -1),
+                            log_meters_per_pixel=torch.tensor(
+                                [[math.log(100.0)], [math.log(200.0)]]
+                            ),
                         )
                     )
-                )
 
-        torch.testing.assert_close(
-            actual,
-            torch.cat(expected),
-            rtol=2e-6,
-            atol=1e-7,
-        )
+                pixel_decoder = MovementKernelDecoder(
+                    2,
+                    output_hw,
+                    filter_bank=["gamma/von_mises=1"],
+                    length_parameterization="log-mean",
+                    continuous_pdf=continuous_pdf,
+                ).eval()
+                expected = []
+                with torch.no_grad():
+                    for mean_pixels in (5.0, 2.5):
+                        set_parameters(
+                            pixel_decoder,
+                            [(0.0, mean_pixels, 5.0, 0.1, 4.0)],
+                        )
+                        expected.append(
+                            pixel_decoder(
+                                DecoderFeatures(
+                                    query_hidden=torch.zeros(1, 2),
+                                    movement_features=movement,
+                                )
+                            )
+                        )
+
+                torch.testing.assert_close(
+                    actual,
+                    torch.cat(expected),
+                    rtol=2e-6,
+                    atol=1e-7,
+                )
 
     def test_orientation_center_and_normalization(self):
         decoder = MovementKernelDecoder(2, (21, 21), ["gamma/von_mises=1"]).eval()

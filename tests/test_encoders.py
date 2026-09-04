@@ -608,6 +608,52 @@ class EncoderIntegrationTest(unittest.TestCase):
         )
         self.assertFalse(torch.equal(shared, before))
 
+    def test_continuous_pdf_checkpoint_config_and_raw_ema_weights_round_trip(self):
+        dataset = SimpleNamespace(output_hw=(9, 9))
+        taxonomy = FakeTaxonomy()
+        args = make_args("movement")
+        args.movement_continuous_pdf = True
+        device = torch.device("cpu")
+        model = build_model(dataset, taxonomy, args, device)
+        optimizer = torch.optim.SGD(model.parameters(), lr=1e-3)
+        ema_state = {key: value.clone() for key, value in model.state_dict().items()}
+        ema_state["decoder.parameter_head.bias"].add_(0.25)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = f"{directory}/continuous.pt"
+            save_checkpoint(
+                path,
+                model,
+                optimizer,
+                taxonomy,
+                vars(args),
+                step=1,
+                train_dataset_size=1,
+                ema_model=ema_state,
+            )
+            _, checkpoint = load_checkpoint(path)
+
+        self.assertTrue(checkpoint["config"]["movement_continuous_pdf"])
+        restored = build_model(
+            dataset, taxonomy, SimpleNamespace(**checkpoint["config"]), device
+        )
+        self.assertTrue(restored.decoder.continuous_pdf)
+        for use_ema in (False, True):
+            with self.subTest(use_ema=use_ema):
+                restore_checkpoint(checkpoint, restored, use_ema=use_ema)
+                expected = checkpoint["ema_model" if use_ema else "model"]
+                torch.testing.assert_close(restored.state_dict(), expected)
+
+        legacy_config = dict(checkpoint["config"])
+        del legacy_config["movement_continuous_pdf"]
+        legacy = build_model(
+            dataset, taxonomy, SimpleNamespace(**legacy_config), device
+        )
+        self.assertFalse(legacy.decoder.continuous_pdf)
+        self.assertEqual(set(legacy.state_dict()), set(model.state_dict()))
+        restore_checkpoint(checkpoint, legacy)
+        torch.testing.assert_close(legacy.state_dict(), checkpoint["model"])
+
     def test_version12_checkpoint_round_trips_both_encodings(self):
         taxonomy = FakeTaxonomy()
         self.assertEqual(CHECKPOINT_VERSION, 12)

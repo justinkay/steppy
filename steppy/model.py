@@ -121,6 +121,7 @@ class Steppy(nn.Module):
         timestep_indices,
         *,
         return_components=False,
+        continuous_pdf_loss=False,
     ) -> dict[str, torch.Tensor]:
         query_hidden = self.backbone(batch)
         features = DecoderFeatures(
@@ -131,7 +132,16 @@ class Steppy(nn.Module):
             log_meters_per_pixel=batch["scale_features"][batch_indices],
         )
         out = {"query_hidden": query_hidden}
-        if return_components:
+        if continuous_pdf_loss:
+            target_log_probs, log_mixture = self.decoder.continuous_target_log_probs(
+                features,
+                batch["target_movement_features"][
+                    batch_indices, timestep_indices
+                ],
+            )
+            out["target_component_log_probs"] = target_log_probs
+            out["log_mixture"] = log_mixture
+        elif return_components:
             target_log_probs, log_mixture = self.decoder(
                 features,
                 component_targets=batch["target_loc_rowmajor"][

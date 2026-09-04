@@ -77,6 +77,9 @@ def build_model(dataset, taxonomy, args, device):
         movement_length_units=args.movement_length_units,
         movement_length_parameterization=args.movement_length_parameterization,
         movement_initial_meters_per_pixel=movement_initial_meters_per_pixel,
+        movement_continuous_pdf=getattr(
+            args, "movement_continuous_pdf", False
+        ),
     )
     transformer = build_transformer_encoder(
         d_model=hidden_dim,
@@ -125,15 +128,26 @@ def forward_batch(
     loss_last_n=0,
     movement_wta_loss=False,
 ):
+    """Use untruncated length/bearing densities for continuous-PDF training.
+
+    Evaluation uses cell probabilities conditioned on the finite grid, so its
+    NLL is not directly comparable to the continuous training NLL.
+    """
     batch = {
         key: value.to(device, non_blocking=True) if torch.is_tensor(value) else value
         for key, value in batch.items()
     }
     B, _ = batch["real_mask"].shape
+    continuous_pdf_loss = (
+        isinstance(model.decoder, MovementKernelDecoder)
+        and model.decoder.continuous_pdf
+        and model.training
+    )
     real_mask = batch["real_mask"].bool()
     loss_mask = real_mask.clone()
     if loss_last_n:
         loss_mask &= real_mask.cumsum(1) > real_mask.sum(1, True) - loss_last_n
+    if loss_last_n or continuous_pdf_loss:
         batch_indices, timestep_indices = loss_mask.nonzero(as_tuple=True)
     target_loc_rowmajor = batch["target_loc_rowmajor"]
     if target_loc_rowmajor.ndim == 1:
@@ -145,12 +159,13 @@ def forward_batch(
         dtype=amp_dtype,
         enabled=use_amp,
     ):
-        if loss_last_n:
+        if loss_last_n or continuous_pdf_loss:
             out = model.forward_selected(
                 batch,
                 batch_indices,
                 timestep_indices,
                 return_components=movement_wta_loss,
+                continuous_pdf_loss=continuous_pdf_loss,
             )
         else:
             out = model(batch, return_components=movement_wta_loss)
@@ -159,13 +174,18 @@ def forward_batch(
         if movement_wta_loss:
             target_log_probs = out["target_component_log_probs"]
             log_mixture = out["log_mixture"]
-            if not loss_last_n:
+            if not (loss_last_n or continuous_pdf_loss):
                 target_log_probs = target_log_probs[loss_mask]
                 log_mixture = log_mixture[loss_mask]
             winners = target_log_probs.argmax(dim=1, keepdim=True)
             out["loss"] = -(
                 target_log_probs.gather(1, winners)
                 + log_mixture.gather(1, winners)
+            ).mean()
+        elif continuous_pdf_loss:
+            out["loss"] = -torch.logsumexp(
+                out["target_component_log_probs"] + out["log_mixture"],
+                dim=1,
             ).mean()
         else:
             loss_fn = F.nll_loss if isinstance(

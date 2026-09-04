@@ -24,6 +24,7 @@ from launch_slurm import (
 from steppy import defaults
 from steppy.compiled_data import CompiledDatasetManifest
 from steppy.data import load_training_dataset
+from steppy.decoder import parse_movement_filter_bank
 from steppy.taxonomy import TaxonomyVocabulary, load_taxonomy_vocabulary
 from steppy.timescales import (
     CONTINUOUS_HORIZON_MAX_HOURS,
@@ -178,6 +179,15 @@ def parse_args(argv=None):
         "--movement-length-parameterization",
         choices=("softplus", "log-mean"),
         default=defaults.MOVEMENT_LENGTH_PARAMETERIZATION,
+    )
+    parser.add_argument(
+        "--movement-continuous-pdf",
+        action=argparse.BooleanOptionalAction,
+        default=defaults.MOVEMENT_CONTINUOUS_PDF,
+        help=(
+            "Train on continuous length/bearing density; "
+            "evaluate on integrated grid probabilities."
+        ),
     )
     parser.add_argument(
         "--movement-wta-loss",
@@ -401,6 +411,9 @@ def main():
         )
 
     args.continuous_unified = bool(getattr(args, "continuous_unified", False))
+    args.movement_continuous_pdf = bool(
+        getattr(args, "movement_continuous_pdf", False)
+    )
     normalize_dataset_paths(args)
     if checkpoint is None:
         require_dataset_paths(args)
@@ -450,6 +463,20 @@ def main():
         raise ValueError("--energy-loss-weight must be non-negative")
     if args.movement_wta_loss and args.decoder != "movement":
         raise ValueError("--movement-wta-loss requires --decoder movement")
+    if args.movement_continuous_pdf:
+        if args.decoder != "movement":
+            raise ValueError("--movement-continuous-pdf requires --decoder movement")
+        if any(
+            group.name != "gamma/von_mises"
+            for group in parse_movement_filter_bank(args.movement_filter_bank)
+        ):
+            raise ValueError(
+                "--movement-continuous-pdf requires gamma/von_mises filters"
+            )
+        if args.energy_loss_weight:
+            raise ValueError(
+                "--movement-continuous-pdf is incompatible with --energy-loss-weight"
+            )
     if args.decoder != "movement" and (
         args.movement_length_units != defaults.MOVEMENT_LENGTH_UNITS
         or args.movement_length_parameterization
@@ -583,7 +610,11 @@ def main():
         train_loader_iters[task] = iter(DataLoader(dataset, **loader_kwargs))
     model_dataset = next(iter(train_datasets.values()))
     model = build_model(model_dataset, taxonomy, args, device)
-    if device.type == "cuda" and args.decoder == "movement":
+    if (
+        device.type == "cuda"
+        and args.decoder == "movement"
+        and not args.movement_continuous_pdf
+    ):
         model.decoder.compile(dynamic=True)
     optimizer = torch.optim.AdamW(
         model.parameters(),

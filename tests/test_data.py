@@ -201,6 +201,7 @@ class IncomingMovementTest(unittest.TestCase):
 
         for key in (
             "target_loc_rowmajor",
+            "target_movement_features",
             "real_mask",
             "time_features",
             "next_location_features",
@@ -399,6 +400,7 @@ class IncomingMovementTest(unittest.TestCase):
         as_interior = dataset[0]
 
         for key in (
+            "target_movement_features",
             "movement_features",
             "next_location_features",
             "time_features",
@@ -418,6 +420,14 @@ class SequenceDatasetGeometryTest(unittest.TestCase):
             item["next_location_features"][0, 0],
             torch.tensor(math.log1p(torch.linalg.vector_norm(item["target_xy_m"]))),
         )
+        target = item["target_movement_features"][0]
+        torch.testing.assert_close(target[0], item["next_location_features"][0, 0])
+        torch.testing.assert_close(
+            target[1:],
+            (
+                item["target_xy_m"] / torch.linalg.vector_norm(item["target_xy_m"])
+            ).float(),
+        )
         torch.testing.assert_close(
             item["scale_features"], torch.tensor([math.log(100.0)])
         )
@@ -434,6 +444,9 @@ class SequenceDatasetGeometryTest(unittest.TestCase):
         )
         self.assertEqual(batch["movement_features"].shape, (1, 1, 5))
         self.assertEqual(batch["next_location_features"].shape, (1, 1, 3))
+        self.assertEqual(
+            batch["target_movement_features"].shape, (1, 1, 3)
+        )
         self.assertTrue(torch.isfinite(batch["movement_features"]).all())
         self.assertTrue(
             torch.isfinite(batch["next_location_features"]).all()

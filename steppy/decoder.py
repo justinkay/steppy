@@ -1,6 +1,7 @@
 import math
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -42,6 +43,47 @@ def _subcell_polar_coordinates(output_hw):
     subcell_east, subcell_north = _subcell_coordinates(output_hw)
     radius = torch.sqrt(subcell_east.square() + subcell_north.square())
     return radius, radius.log(), torch.atan2(subcell_east, subcell_north)
+
+
+def _polar_cell_geometry(output_hw):
+    height, width = output_hw
+    north = (height - 1) / 2 - torch.arange(height, dtype=torch.float64)
+    east = torch.arange(width, dtype=torch.float64) - (width - 1) / 2
+    north, east = torch.meshgrid(north, east, indexing="ij")
+    east_offsets = torch.tensor([-0.5, -0.5, 0.5, 0.5])
+    north_offsets = torch.tensor([-0.5, 0.5, -0.5, 0.5])
+    center_bearing = torch.atan2(east, north)
+    corner_bearing = torch.atan2(
+        east[..., None] + east_offsets,
+        north[..., None] + north_offsets,
+    )
+    corner_bearing = torch.where(
+        (
+            (east[..., None] + east_offsets).square()
+            + (north[..., None] + north_offsets).square()
+        ) > 0,
+        corner_bearing,
+        center_bearing[..., None],
+    )
+    relative_bearing = torch.atan2(
+        torch.sin(corner_bearing - center_bearing[..., None]),
+        torch.cos(corner_bearing - center_bearing[..., None]),
+    )
+    lower = center_bearing + relative_bearing.min(dim=-1).values
+    upper = center_bearing + relative_bearing.max(dim=-1).values
+    center = (east == 0) & (north == 0)
+    lower[center] = -math.pi
+    upper[center] = math.pi
+
+    edges = torch.cat(
+        (
+            lower[..., None],
+            center_bearing[..., None] + relative_bearing,
+            upper[..., None],
+        ),
+        dim=-1,
+    )
+    return east.flatten(), north.flatten(), edges.reshape(-1, 6)
 
 
 @dataclass(frozen=True)
@@ -118,6 +160,7 @@ def build_decoder(
     movement_length_units="pixels",
     movement_length_parameterization="softplus",
     movement_initial_meters_per_pixel=1.0,
+    movement_continuous_pdf=False,
 ):
     if decoder_type == "linear":
         return LinearCellDecoder(
@@ -131,6 +174,7 @@ def build_decoder(
             length_units=movement_length_units,
             length_parameterization=movement_length_parameterization,
             initial_meters_per_pixel=movement_initial_meters_per_pixel,
+            continuous_pdf=movement_continuous_pdf,
         )
     if decoder_type == "categorical_movement":
         return CategoricalMovementDecoder(
@@ -188,6 +232,7 @@ class MovementKernelDecoder(nn.Module):
         length_units="pixels",
         length_parameterization="softplus",
         initial_meters_per_pixel=1.0,
+        continuous_pdf=False,
     ):
         super().__init__()
         self.output_hw = tuple(output_hw)
@@ -195,6 +240,13 @@ class MovementKernelDecoder(nn.Module):
         self.num_filters = sum(group.count for group in self.filter_bank)
         self.length_units = str(length_units)
         self.length_parameterization = str(length_parameterization)
+        self.continuous_pdf = bool(continuous_pdf)
+        if self.continuous_pdf and any(
+            group.name != "gamma/von_mises" for group in self.filter_bank
+        ):
+            raise ValueError(
+                "continuous PDF decoding requires gamma/von_mises filters"
+            )
         if self.length_units not in ("pixels", "meters"):
             raise ValueError(f"Unknown length units: {self.length_units}")
         if self.length_parameterization not in ("softplus", "log-mean"):
@@ -232,6 +284,21 @@ class MovementKernelDecoder(nn.Module):
             subcell_bearing,
             persistent=False,
         )
+        if self.continuous_pdf:
+            east, north, edges = _polar_cell_geometry(self.output_hw)
+            nodes, weights = np.polynomial.legendre.leggauss(16)
+            for name, value in (
+                ("polar_east", east),
+                ("polar_north", north),
+                ("polar_edges", edges),
+                ("polar_nodes", torch.from_numpy(nodes)),
+                ("polar_log_weights", torch.from_numpy(weights).log()),
+            ):
+                self.register_buffer(
+                    name,
+                    value,
+                    persistent=False,
+                )
 
         num_continuous = sum(
             group.count for group in self.filter_bank if group.kind != "stay"
@@ -414,6 +481,259 @@ class MovementKernelDecoder(nn.Module):
             * torch.log1p(squared_distance / degrees_of_freedom)
         )
 
+    def _continuous_parameters(self, features):
+        raw = self.parameter_head(features.query_hidden.float()).reshape(
+            -1, self.num_filters, 5
+        )
+        start_bearing = torch.atan2(
+            features.movement_features[..., 0].float(),
+            features.movement_features[..., 1].float(),
+        )
+        mixture_logits = raw[..., 0]
+        log_mean = self._log_mean(raw[..., 1])
+        shape = F.softplus(raw[..., 2]) + _POSITIVE_EPS
+        direction = start_bearing[:, None] + raw[..., 3]
+        concentration = F.softplus(raw[..., 4])
+        return mixture_logits, log_mean, shape, direction, concentration
+
+    def continuous_target_log_probs(self, features, target_movement_features):
+        """Return component log densities with respect to length and bearing."""
+        query_hidden = features.query_hidden
+        with torch.autocast(
+            device_type=query_hidden.device.type,
+            enabled=False,
+        ):
+            mixture_logits, log_mean, shape, direction, concentration = (
+                self._continuous_parameters(features)
+            )
+            target = target_movement_features.float()
+            log_length = target[..., 0] + torch.log(
+                -torch.expm1(-target[..., 0])
+            )
+            if self.length_units == "pixels":
+                if features.log_meters_per_pixel is None:
+                    raise ValueError(
+                        "pixel-space continuous targets require meters per pixel"
+                    )
+                log_length -= features.log_meters_per_pixel.float().reshape(-1)
+            log_rate = shape.log() - log_mean
+            length_log_prob = (
+                shape * log_rate
+                - torch.lgamma(shape)
+                + (shape - 1) * log_length[:, None]
+                - (log_rate + log_length[:, None]).exp()
+            )
+            target_bearing = torch.atan2(target[..., 1], target[..., 2])
+            delta = target_bearing[:, None] - direction
+            log_i0 = torch.special.i0e(concentration).log() + concentration.abs()
+            turn_log_prob = (
+                concentration * delta.cos()
+                - math.log(2 * math.pi)
+                - log_i0
+            )
+            return length_log_prob + turn_log_prob, F.log_softmax(
+                mixture_logits, dim=1
+            )
+
+    def _continuous_cell_log_mass(
+        self, log_mean, shape, direction, concentration, cells
+    ):
+        """Integrate cells in pixel coordinates, resolving sharp radial/angular peaks."""
+        east = self.polar_east[cells]
+        north = self.polar_north[cells]
+        edges = self.polar_edges[cells]
+        center = torch.atan2(east, north)
+        offsets = log_mean.new_tensor([-8, -4, -1, 0, 1, 4, 8])
+
+        # Seed the peak and its width: comparing quadrature orders alone can
+        # miss a narrow peak when neither order samples it.
+        angular = (
+            direction[:, None]
+            + offsets / concentration.clamp_min(1).sqrt()[:, None]
+        )
+        mean = log_mean.exp()
+        radii = (mean[:, None] * (1 + offsets / shape.sqrt()[:, None])).clamp_min(
+            torch.finfo(mean.dtype).tiny
+        )
+        sides = log_mean.new_tensor([-0.5, 0.5])[None, :, None]
+        east_edges = east[:, None, None] + sides
+        north_edges = north[:, None, None] + sides
+        north_crossings = (
+            radii[:, None].square() - east_edges.square()
+        ).clamp_min(0).sqrt()
+        east_crossings = (
+            radii[:, None].square() - north_edges.square()
+        ).clamp_min(0).sqrt()
+        radial = torch.cat(
+            (
+                torch.atan2(east_edges, north_crossings).flatten(1),
+                torch.atan2(east_edges, -north_crossings).flatten(1),
+                torch.atan2(east_crossings, north_edges).flatten(1),
+                torch.atan2(-east_crossings, north_edges).flatten(1),
+            ),
+            dim=1,
+        )
+        extra = torch.cat((angular, radial), dim=1)
+        extra = (
+            center[:, None]
+            + (extra - center[:, None] + math.pi).remainder(2 * math.pi)
+            - math.pi
+        )
+        extra = extra.clamp(min=edges[:, :1], max=edges[:, -1:])
+        edges = torch.cat((edges, extra), dim=1).sort(dim=1).values
+        rows, panels = (edges[:, 1:] > edges[:, :-1]).nonzero(as_tuple=True)
+        lower = edges[rows, panels]
+        upper = edges[rows, panels + 1]
+        half_width = (upper - lower) / 2
+        bearing = (
+            (upper + lower)[:, None] / 2
+            + half_width[:, None] * self.polar_nodes
+        )
+
+        sine, cosine = bearing.sin(), bearing.cos()
+        east_lower = (east[rows, None] - 0.5) / sine
+        east_upper = (east[rows, None] + 0.5) / sine
+        north_lower = (north[rows, None] - 0.5) / cosine
+        north_upper = (north[rows, None] + 0.5) / cosine
+        inner = torch.maximum(
+            torch.minimum(east_lower, east_upper),
+            torch.minimum(north_lower, north_upper),
+        ).clamp_min(0)
+        outer = torch.minimum(
+            torch.maximum(east_lower, east_upper),
+            torch.maximum(north_lower, north_upper),
+        ).clamp_min(0)
+        gamma_shape = shape[rows, None]
+        rate = (shape.log() - log_mean).exp()[rows, None]
+        inner, outer = rate * inner, rate * outer
+        # Survival-function differences retain upper-tail mass when both CDFs
+        # round to one. Double precision also protects narrow radial intervals.
+        radial_mass = torch.where(
+            inner > gamma_shape,
+            torch.special.gammaincc(gamma_shape, inner)
+            - torch.special.gammaincc(gamma_shape, outer),
+            torch.special.gammainc(gamma_shape, outer)
+            - torch.special.gammainc(gamma_shape, inner),
+        ).clamp_min(0)
+        log_radial = radial_mass.log()
+        # Even survival functions underflow in very concentrated Gamma tails.
+        # Integrate their log density on the boundary layer that carries mass.
+        missing = (radial_mass == 0) & (outer > inner)
+        tail_shape = gamma_shape.expand_as(inner)[missing]
+        low, high = inner[missing], outer[missing]
+        left_tail = high < tail_shape
+        endpoint = torch.where(left_tail, high, low)
+        slope = ((tail_shape - 1) / endpoint - 1).abs()
+        width = torch.minimum(high - low, 32 / slope)
+        radius = endpoint[:, None] + torch.where(left_tail, -1, 1)[:, None] * (
+            width[:, None] * (self.polar_nodes + 1) / 2
+        )
+        log_density = (
+            (tail_shape[:, None] - 1) * radius.log()
+            - radius
+            - torch.lgamma(tail_shape[:, None])
+        )
+        log_radial[missing] = torch.logsumexp(
+            log_density + self.polar_log_weights, dim=1
+        ) + (width / 2).log()
+        delta = bearing - direction[rows, None]
+        log_angular = (
+            -2 * concentration[rows, None] * (delta / 2).sin().square()
+            - math.log(2 * math.pi)
+            - torch.special.i0e(concentration[rows, None]).log()
+        )
+        log_panel_mass = torch.logsumexp(
+            log_radial + log_angular + self.polar_log_weights, dim=1
+        ) + half_width.log()
+        maximum = torch.full_like(log_mean, -torch.inf).scatter_reduce(
+            0, rows, log_panel_mass, reduce="amax", include_self=True
+        )
+        mass = torch.zeros_like(log_mean).scatter_add(
+            0, rows, (log_panel_mass - maximum[rows]).exp()
+        )
+        return maximum + mass.log()
+
+    def _integrated_forward(
+        self,
+        features,
+        *,
+        return_components=False,
+        component_targets=None,
+    ):
+        query_hidden = features.query_hidden
+        with torch.autocast(
+            device_type=query_hidden.device.type,
+            enabled=False,
+        ):
+            mixture_logits, log_mean, shape, direction, concentration = (
+                self._continuous_parameters(features)
+            )
+            log_mean, shape, direction, concentration = (
+                value.double()
+                for value in (log_mean, shape, direction, concentration)
+            )
+            if self.length_units == "meters":
+                if features.log_meters_per_pixel is None:
+                    raise ValueError(
+                        "meter-space movement decoding requires meters per pixel"
+                    )
+                log_mean = log_mean - features.log_meters_per_pixel.double().reshape(
+                    -1, 1
+                )
+
+            num_cells = math.prod(self.output_hw)
+            parameters = tuple(
+                value.flatten()
+                for value in (log_mean, shape, direction, concentration)
+            )
+            log_component_mass = log_mean.new_empty(log_mean.numel() * num_cells)
+            # Bound temporary quadrature tensors independently of evaluation
+            # batch size and the number of mixture components.
+            for start in range(0, log_component_mass.numel(), 32768):
+                indices = torch.arange(
+                    start,
+                    min(start + 32768, log_component_mass.numel()),
+                    device=query_hidden.device,
+                )
+                components = indices // num_cells
+                log_component_mass[start : start + len(indices)] = (
+                    self._continuous_cell_log_mass(
+                        *(value[components] for value in parameters),
+                        indices % num_cells,
+                    )
+                )
+            log_component_mass = log_component_mass.reshape(
+                *log_mean.shape, num_cells
+            )
+            component_normalizer = torch.logsumexp(log_component_mass, dim=2)
+            effective_mixture = F.log_softmax(
+                mixture_logits.double() + component_normalizer,
+                dim=1,
+            )
+            if component_targets is not None:
+                target_log_probs = (
+                    log_component_mass - component_normalizer[..., None]
+                ).gather(
+                    2,
+                    component_targets[:, None, None].expand(-1, self.num_filters, 1),
+                ).squeeze(2)
+                return target_log_probs.float(), effective_mixture.float()
+
+            log_cells = torch.logsumexp(
+                mixture_logits.double()[..., None] + log_component_mass,
+                dim=1,
+            )
+            heatmaps = F.log_softmax(log_cells, dim=1).float().reshape(
+                -1, 1, *self.output_hw
+            )
+            if return_components:
+                return (
+                    heatmaps,
+                    (log_component_mass - component_normalizer[..., None]).float(),
+                    effective_mixture.float(),
+                )
+            return heatmaps
+
     def forward(
         self,
         features: DecoderFeatures,
@@ -421,6 +741,12 @@ class MovementKernelDecoder(nn.Module):
         return_components=False,
         component_targets=None,
     ):
+        if self.continuous_pdf:
+            return self._integrated_forward(
+                features,
+                return_components=return_components,
+                component_targets=component_targets,
+            )
         query_hidden = features.query_hidden
         movement_features = features.movement_features
         with torch.autocast(
