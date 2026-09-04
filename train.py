@@ -235,7 +235,9 @@ def config_dict(args, run_dir):
 def normalize_dataset_paths(args):
     if getattr(args, "train_dataset", None) is not None:
         args.train_dataset = Path(args.train_dataset).resolve()
-    if getattr(args, "evaluation_dataset", None) is not None:
+    if args.no_val:
+        args.evaluation_dataset = None
+    elif getattr(args, "evaluation_dataset", None) is not None:
         args.evaluation_dataset = Path(args.evaluation_dataset).resolve()
 
 
@@ -482,7 +484,7 @@ def main():
     else:
         if train_manifest.manifest_sha256 != args.train_dataset_sha256:
             raise ValueError("train dataset manifest hash changed")
-        if not args.no_val and eval_manifest is not None:
+        if eval_manifest is not None:
             if eval_manifest.manifest_sha256 != args.evaluation_dataset_sha256:
                 raise ValueError("evaluation dataset manifest hash changed")
 

@@ -228,6 +228,9 @@ def _load_columns(path: Path, required):
     if missing:
         raise ValueError(f"csv missing columns {missing}: {path}")
     usecols = list(required)
+    for column in (POINT_ID_COL, SET_COL):
+        if column in columns and column not in usecols:
+            usecols.append(column)
     if OUTLIER_COL in columns and OUTLIER_COL not in usecols:
         usecols.append(OUTLIER_COL)
     trajectories = pd.read_csv(path, usecols=usecols)
@@ -254,12 +257,21 @@ def _load_columns(path: Path, required):
 def _load_training(path: Path):
     required = (TIME_COL, LAT_COL, LON_COL, INDIVIDUAL_COL, TAXON_COL)
     trajectories = _load_columns(path, required)
-    trajectories = trajectories.dropna(subset=required).copy()
-    trajectories[SET_COL] = "train"
-    trajectories = trajectories.sort_values(
-        [INDIVIDUAL_COL, TIME_COL], kind="stable"
-    ).reset_index(drop=True)
-    trajectories[POINT_ID_COL] = np.arange(len(trajectories), dtype=np.int64)
+    if SET_COL in trajectories:
+        trajectories = trajectories.dropna(
+            subset=(*required, POINT_ID_COL, SET_COL)
+        ).copy()
+        trajectories = trajectories.loc[trajectories[SET_COL] == "train"].copy()
+        trajectories = trajectories.sort_values(
+            [INDIVIDUAL_COL, TIME_COL, POINT_ID_COL], kind="stable"
+        ).reset_index(drop=True)
+    else:
+        trajectories = trajectories.dropna(subset=required).copy()
+        trajectories[SET_COL] = "train"
+        trajectories = trajectories.sort_values(
+            [INDIVIDUAL_COL, TIME_COL], kind="stable"
+        ).reset_index(drop=True)
+        trajectories[POINT_ID_COL] = np.arange(len(trajectories), dtype=np.int64)
     return trajectories, trajectories
 
 
@@ -587,6 +599,11 @@ def _training_sources(csv_dir: str | Path) -> dict[str, Path]:
     return sources
 
 
+def _movebench_sources(studies) -> dict[str, Path]:
+    study_ids = resolve_study_selection(studies)
+    return {study_id: Study(study_id).trajectories_path for study_id in study_ids}
+
+
 def _selected_sources(sources: dict[str, Path], selection) -> dict[str, Path]:
     if selection in (None, "", "all"):
         return sources
@@ -609,8 +626,6 @@ def _publish_manifest(
     root: Path,
     *,
     kind: str,
-    dataset_id: str,
-    source_snapshot: str,
     study_ids,
     support_horizons,
 ) -> str:
@@ -638,8 +653,6 @@ def _publish_manifest(
         }
     payload = {
         "version": COMPILED_DATASET_VERSION,
-        "dataset_id": dataset_id,
-        "source_snapshot": source_snapshot,
         "kind": kind,
         "study_order": list(study_ids),
         "studies": studies,
@@ -649,6 +662,7 @@ def _publish_manifest(
             "context_sequence_lengths": (
                 EVALUATION_CONTEXT_LENGTHS if kind == "evaluation" else {}
             ),
+            **({"training_split": "train"} if kind == "training" else {}),
         },
     }
     data = _json_bytes(payload)
@@ -673,8 +687,6 @@ def compile_dataset(
     *,
     kind: str,
     output_root: str | Path,
-    dataset_id: str,
-    source_snapshot: str,
     csv_dir: str | Path | None = None,
     studies="all",
     study: str | None = None,
@@ -682,7 +694,11 @@ def compile_dataset(
     support_horizons=None,
 ) -> str | None:
     if kind == "training":
-        sources = _selected_sources(_training_sources(csv_dir), studies)
+        sources = (
+            _movebench_sources(studies)
+            if csv_dir is None
+            else _selected_sources(_training_sources(csv_dir), studies)
+        )
         horizons = tuple(
             sorted(
                 {
@@ -694,8 +710,7 @@ def compile_dataset(
             )
         )
     elif kind == "evaluation":
-        study_ids = resolve_study_selection(studies)
-        sources = {value: Study(value).trajectories_path for value in study_ids}
+        sources = _movebench_sources(studies)
         horizons = tuple(
             resolve_movement_timescale(value).step_time_s / 3600
             for value in MOVEMENT_TIMESCALES
@@ -721,8 +736,6 @@ def compile_dataset(
     return _publish_manifest(
         Path(output_root),
         kind=kind,
-        dataset_id=dataset_id,
-        source_snapshot=source_snapshot,
         study_ids=sources,
         support_horizons=horizons,
     )
@@ -736,14 +749,12 @@ def _parser() -> argparse.ArgumentParser:
     for kind in ("training", "evaluation"):
         current = subparsers.add_parser(kind)
         current.add_argument("--output", type=Path, required=True)
-        current.add_argument("--dataset-id", required=True)
-        current.add_argument("--source-snapshot", required=True)
         current.add_argument("--studies", default="all")
         action = current.add_mutually_exclusive_group()
         action.add_argument("--study")
         action.add_argument("--finalize", action="store_true")
         if kind == "training":
-            current.add_argument("--csv-dir", type=Path, required=True)
+            current.add_argument("--csv-dir", type=Path)
             current.add_argument("--support-horizons", nargs="+", type=float)
     return parser
 
@@ -753,8 +764,6 @@ def main(argv=None) -> int:
     digest = compile_dataset(
         kind=args.kind,
         output_root=args.output,
-        dataset_id=args.dataset_id,
-        source_snapshot=args.source_snapshot,
         csv_dir=getattr(args, "csv_dir", None),
         studies=args.studies,
         study=args.study,

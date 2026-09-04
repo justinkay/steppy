@@ -11,7 +11,7 @@ import torch
 from movebench.study import NAMED_STUDY_SETS
 
 
-COMPILED_DATASET_VERSION = 1
+COMPILED_DATASET_VERSION = 2
 COMPILED_STUDY_VERSION = 1
 ARRAY_NAMES = (
     "point_ids",
@@ -57,8 +57,6 @@ def _load_array(root: Path, descriptor: dict) -> np.ndarray:
 class CompiledDatasetManifest:
     root: Path
     version: int
-    dataset_id: str
-    source_snapshot: str
     kind: str
     study_order: tuple[str, ...]
     studies: dict
@@ -83,8 +81,6 @@ class CompiledDatasetManifest:
         return cls(
             root=root,
             version=payload["version"],
-            dataset_id=payload["dataset_id"],
-            source_snapshot=payload["source_snapshot"],
             kind=payload["kind"],
             study_order=study_order,
             studies=studies,
