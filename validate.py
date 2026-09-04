@@ -102,13 +102,10 @@ def fixed_validation_subset(dataset, samples):
         (sample["study_id"], sample["point_id_start"]) for sample in samples
     }
     found = {}
-    for index, record in enumerate(dataset.windows):
-        key = (
-            dataset.sources[record.meta_idx].study_id,
-            record.point_id_start,
-        )
+    for index in range(len(dataset)):
+        key = dataset.identity(index)
         if key in requested:
-            found[key] = (index, record)
+            found[key] = (index, dataset.record(index))
             if len(found) == len(requested):
                 break
 
@@ -225,8 +222,7 @@ def main():
         previews = {}
 
         for split in args.validation_splits:
-            context_splits = [args.train_split, split]
-            dataset = load_evaluation_dataset(args, taxonomy, split, context_splits)
+            dataset = load_evaluation_dataset(args, taxonomy, split)
             output_hw = dataset.output_hw
             if model is None:
                 model = build_model(dataset, taxonomy, base_args, device)

@@ -22,11 +22,8 @@ from launch_slurm import (
     submit_script,
 )
 from steppy import defaults
-from steppy.data import (
-    load_training_dataset,
-    resolve_training_csvs,
-    resolve_study_selection,
-)
+from steppy.compiled_data import CompiledDatasetManifest
+from steppy.data import load_training_dataset
 from steppy.taxonomy import TaxonomyVocabulary, load_taxonomy_vocabulary
 from steppy.timescales import (
     CONTINUOUS_HORIZON_MAX_HOURS,
@@ -63,15 +60,13 @@ def parse_task_step(value):
         raise argparse.ArgumentTypeError("expected HORIZON=STEPS") from exc
 
 
-def parse_args():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Train Steppy.")
     parser.add_argument("--model-config", type=Path)
-    parser.add_argument("--train-split", default="train")
     parser.add_argument("--studies", default=defaults.STUDY_SELECTION)
+    parser.add_argument("--train-dataset", type=Path, default=defaults.TRAIN_DATASET)
     parser.add_argument(
-        "--train-csv-dir",
-        type=Path,
-        help="Train on every CSV in this directory instead of MoveBench studies.",
+        "--evaluation-dataset", type=Path, default=defaults.EVALUATION_DATASET
     )
     timescale = parser.add_mutually_exclusive_group()
     timescale.add_argument(
@@ -197,7 +192,6 @@ def parse_args():
     parser.add_argument("--dropout", type=float, default=defaults.DROPOUT)
     parser.add_argument("--grad-clip", type=float, default=defaults.GRAD_CLIP)
     parser.add_argument("--run-dir", type=Path, default=None)
-    parser.add_argument("--dataset-cache-dir", type=Path, default=None)
     parser.add_argument("--resume", type=Path, default=None)
     parser.add_argument("--resume-latest", action="store_true")
     parser.add_argument(
@@ -214,18 +208,18 @@ def parse_args():
     parser.add_argument("--wandb-project", default=defaults.WANDB_PROJECT)
     parser.add_argument("--wandb-visualizations", action="store_true")
     parser.add_argument("--smoke", action="store_true")
-    config_args, _ = parser.parse_known_args()
+    config_args, _ = parser.parse_known_args(argv)
     if config_args.model_config:
         model_defaults = yaml.safe_load(config_args.model_config.read_text())
         parser.set_defaults(
             **{key.lower(): value for key, value in model_defaults.items()}
         )
-    configured_args, _ = parser.parse_known_args()
+    configured_args, _ = parser.parse_known_args(argv)
     if not configured_args.timescales:
         parser.set_defaults(
             **defaults.TIMESCALE_DEFAULTS.get(configured_args.timescale, {})
         )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def config_dict(args, run_dir):
@@ -236,6 +230,20 @@ def config_dict(args, run_dir):
         "run_dir": str(run_dir),
         "geometry": LOCAL_GEOMETRY,
     }
+
+
+def normalize_dataset_paths(args):
+    if getattr(args, "train_dataset", None) is not None:
+        args.train_dataset = Path(args.train_dataset).resolve()
+    if getattr(args, "evaluation_dataset", None) is not None:
+        args.evaluation_dataset = Path(args.evaluation_dataset).resolve()
+
+
+def require_dataset_paths(args):
+    if args.train_dataset is None:
+        raise ValueError("--train-dataset is required")
+    if not args.no_val and args.evaluation_dataset is None:
+        raise ValueError("--evaluation-dataset is required unless --no-val is set")
 
 
 def timer(device):
@@ -362,11 +370,11 @@ def main():
             args.validation_batch_size = cli_args.validation_batch_size
         for key in (
             "taxonomy_csv",
-            "dataset_cache_dir",
             "model_config",
             "slurm_config",
-            "train_csv_dir",
             "validation_slurm_config",
+            "train_dataset",
+            "evaluation_dataset",
         ):
             value = getattr(args, key, None)
             if value is not None:
@@ -386,20 +394,14 @@ def main():
             args.batch_size = 1
             args.max_steps = args.max_steps or 1
             args.val_examples = min(args.val_examples, 2)
-        args.studies = list(resolve_study_selection(args.studies))
         args.run_dir = args.run_dir or defaults.RUNS_DIR / datetime.now().strftime(
             "%Y%m%d_%H%M%S"
         )
 
     args.continuous_unified = bool(getattr(args, "continuous_unified", False))
-    args.train_csv_dir = getattr(args, "train_csv_dir", None)
-    if args.train_csv_dir is not None:
-        args.train_csv_dir = Path(args.train_csv_dir).resolve()
-    trajectory_paths = (
-        resolve_training_csvs(args.train_csv_dir)
-        if args.train_csv_dir is not None
-        else None
-    )
+    normalize_dataset_paths(args)
+    if checkpoint is None:
+        require_dataset_paths(args)
     args.study_sampling_alpha = float(
         getattr(args, "study_sampling_alpha", 1.0)
     )
@@ -460,6 +462,29 @@ def main():
         or args.next_location_encoding != "movement"
     ):
         raise ValueError("--timescales requires the movement-only model")
+    train_manifest = CompiledDatasetManifest.load(args.train_dataset)
+    eval_manifest = (
+        CompiledDatasetManifest.load(args.evaluation_dataset)
+        if args.evaluation_dataset is not None
+        else None
+    )
+    if train_manifest.kind != "training":
+        raise ValueError("--train-dataset must reference a training artifact")
+    if eval_manifest is not None and eval_manifest.kind != "evaluation":
+        raise ValueError(
+            "--evaluation-dataset must reference an evaluation artifact"
+        )
+    if checkpoint is None:
+        args.studies = list(train_manifest.select_studies(args.studies))
+        args.train_dataset_sha256 = train_manifest.manifest_sha256
+        if eval_manifest is not None:
+            args.evaluation_dataset_sha256 = eval_manifest.manifest_sha256
+    else:
+        if train_manifest.manifest_sha256 != args.train_dataset_sha256:
+            raise ValueError("train dataset manifest hash changed")
+        if not args.no_val and eval_manifest is not None:
+            if eval_manifest.manifest_sha256 != args.evaluation_dataset_sha256:
+                raise ValueError("evaluation dataset manifest hash changed")
 
     run_dir = Path(args.run_dir)
     if (
@@ -476,14 +501,6 @@ def main():
     repo_dir = Path(__file__).resolve().parent
     run_dir.mkdir(parents=True, exist_ok=True)
     validation_dir.mkdir(parents=True, exist_ok=True)
-    config = config_dict(args, run_dir)
-    if checkpoint is None:
-        config["wandb_timescale_metrics"] = True
-        config["validation_wandb_id"] = new_run_id() if args.wandb_project else None
-    write_json(run_dir / "config.json", config)
-    wandb_run = init_training_run(
-        args.wandb_entity, args.wandb_project, run_dir.name, config
-    )
     timescales = configured_timescales(args)
     unified = bool(getattr(args, "timescales", None))
     continuous = args.continuous_unified
@@ -498,11 +515,7 @@ def main():
     )
     train_datasets = {}
     if continuous:
-        train_datasets["continuous"] = load_training_dataset(
-            args,
-            taxonomy,
-            trajectory_paths=trajectory_paths,
-        )
+        train_datasets["continuous"] = load_training_dataset(args, taxonomy)
     else:
         for index, timescale in enumerate(timescales):
             current = copy(args)
@@ -515,11 +528,7 @@ def main():
             current.continuous_horizon_min_hours = horizon_hours
             current.continuous_horizon_max_hours = horizon_hours
             current.continuous_support_horizons = (horizon_hours,)
-            train_datasets[timescale] = load_training_dataset(
-                current,
-                taxonomy,
-                trajectory_paths=trajectory_paths,
-            )
+            train_datasets[timescale] = load_training_dataset(current, taxonomy)
     dataset_sizes = {
         task: dataset.num_candidates for task, dataset in train_datasets.items()
     }
@@ -533,6 +542,14 @@ def main():
             f"training dataset size changed: "
             f"{checkpoint['train_dataset_size']} -> {train_dataset_size}"
         )
+    config = config_dict(args, run_dir)
+    if checkpoint is None:
+        config["wandb_timescale_metrics"] = True
+        config["validation_wandb_id"] = new_run_id() if args.wandb_project else None
+    write_json(run_dir / "config.json", config)
+    wandb_run = init_training_run(
+        args.wandb_entity, args.wandb_project, run_dir.name, config
+    )
     global_step = int(checkpoint["step"]) if checkpoint else 0
     if args.max_steps and global_step >= args.max_steps:
         if wandb_run:

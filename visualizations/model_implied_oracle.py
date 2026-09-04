@@ -203,9 +203,7 @@ def score_study(summary_path, study_id, output_root):
                 f"{summary['timescale']} {split} {study_id}"
             )
         try:
-            dataset = load_evaluation_dataset(
-                args, taxonomy, split, [args.train_split, split]
-            )
+            dataset = load_evaluation_dataset(args, taxonomy, split)
         except ValueError as exc:
             if empty_dataset_error(exc, split):
                 raise ValueError(
@@ -214,10 +212,10 @@ def score_study(summary_path, study_id, output_root):
             raise
         indices = [
             index
-            for index, record in enumerate(dataset.windows)
-            if record.point_id_start in common_ids
+            for index in range(len(dataset))
+            if dataset.identity(index)[1] in common_ids
         ]
-        point_ids = [dataset.windows[index].point_id_start for index in indices]
+        point_ids = [dataset.identity(index)[1] for index in indices]
         if set(point_ids) != common_ids or len(point_ids) != len(common_ids):
             raise ValueError(
                 f"dataset cohort mismatch: "

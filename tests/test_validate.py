@@ -203,19 +203,25 @@ class FixedValidationSubsetTest(unittest.TestCase):
     def test_resolves_manifest_order_and_metadata(self):
         records = [
             SimpleNamespace(
-                meta_idx=0,
-                row_idx=index,
                 point_id_start=point_id,
                 point_id_end=point_id + 1,
                 timestamp_ns=point_id * 10,
                 timestamp_end_ns=point_id * 10 + 1,
             )
-            for index, point_id in enumerate((10, 20))
+            for point_id in (10, 20)
         ]
-        dataset = SimpleNamespace(
-            sources=[SimpleNamespace(study_id="study")],
-            windows=records,
-        )
+
+        class Dataset:
+            def __len__(self):
+                return len(records)
+
+            def identity(self, index):
+                return "study", records[index].point_id_start
+
+            def record(self, index):
+                return records[index]
+
+        dataset = Dataset()
         samples = [
             {
                 "study_id": "study",

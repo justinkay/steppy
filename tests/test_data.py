@@ -1,5 +1,6 @@
 import math
 import unittest
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -16,7 +17,6 @@ from movebench.trajectories import (
 )
 
 from steppy.data import (
-    ContinuousStudyData,
     EvaluationSequenceDataset,
     HOUR_NS,
     _continuous_record,
@@ -24,6 +24,63 @@ from steppy.data import (
     collate_step_sequences,
     time_features,
 )
+
+
+def make_sequence_source(count=4, horizon_hours=1.0):
+    horizon_ns = round(horizon_hours * HOUR_NS)
+    source = SimpleNamespace(
+        meta_idx=0,
+        study_id="study",
+        point_ids=np.arange(count, dtype=np.int64),
+        timestamps_ns=np.arange(count, dtype=np.int64) * horizon_ns,
+        latitudes=np.zeros(count, dtype=np.float64),
+        longitudes=np.arange(count, dtype=np.float64) * 0.008,
+        individual_ids=np.asarray(["individual"] * count),
+        taxon_names=np.asarray(["taxon"] * count),
+        target_rows=None,
+        taxon_node_ids=torch.zeros((count, 7), dtype=torch.long),
+        time_features=torch.zeros((count, 4), dtype=torch.float32),
+        burst_ids=np.ones(count, dtype=np.int64),
+        individual_starts=np.zeros(count, dtype=np.int64),
+        burst_starts=np.zeros(count, dtype=np.int64),
+        burst_ends=np.full(count, count, dtype=np.int64),
+        support_horizons=np.asarray([horizon_hours]),
+        support_meters=np.asarray([5_000.0]),
+    )
+
+    def support(horizon_hours):
+        horizon_hours = float(horizon_hours)
+        if horizon_hours in source.support_horizons:
+            index = int(np.flatnonzero(source.support_horizons == horizon_hours)[0])
+            return float(source.support_meters[index])
+        return float(
+            np.exp(
+                np.interp(
+                    np.log(horizon_hours),
+                    np.log(source.support_horizons),
+                    np.log(source.support_meters),
+                )
+            )
+        )
+
+    def time_features_for(rows):
+        return source.time_features[rows]
+
+    def individual_id(row_idx):
+        return str(source.individual_ids[row_idx])
+
+    def taxon_name(row_idx):
+        return str(source.taxon_names[row_idx])
+
+    def taxonomy_nodes(row_idx):
+        return source.taxon_node_ids[row_idx]
+
+    source.support = support
+    source.time_features_for = time_features_for
+    source.individual_id = individual_id
+    source.taxon_name = taxon_name
+    source.taxonomy_nodes = taxonomy_nodes
+    return source
 
 
 class TimeFeaturesTest(unittest.TestCase):
@@ -87,27 +144,8 @@ class TargetGridGeometryTest(unittest.TestCase):
 
 
 def make_sequence_dataset(horizon_hours=1.0):
-    count = 4
+    source = make_sequence_source(horizon_hours=horizon_hours)
     horizon_ns = round(horizon_hours * HOUR_NS)
-    source = ContinuousStudyData(
-        meta_idx=0,
-        study_id="study",
-        point_ids=np.arange(count, dtype=np.int64),
-        timestamps_ns=np.arange(count, dtype=np.int64) * horizon_ns,
-        latitudes=np.zeros(count, dtype=np.float64),
-        longitudes=np.arange(count, dtype=np.float64) * 0.008,
-        individual_ids=np.asarray(["individual"] * count),
-        taxon_names=np.asarray(["taxon"] * count),
-        target_rows=np.asarray([2]),
-        taxon_node_ids=torch.zeros((count, 7), dtype=torch.long),
-        time_features=torch.zeros((count, 4), dtype=torch.float32),
-        burst_ids=np.ones(count, dtype=np.int64),
-        individual_starts=np.zeros(count, dtype=np.int64),
-        burst_starts=np.zeros(count, dtype=np.int64),
-        burst_ends=np.full(count, count, dtype=np.int64),
-        support_horizons=np.asarray([horizon_hours]),
-        support_meters=np.asarray([5_000.0]),
-    )
     record = _continuous_record(source, 2, horizon_ns, 5_000.0)
     dataset = object.__new__(EvaluationSequenceDataset)
     dataset.sequence_len = 1
@@ -115,7 +153,8 @@ def make_sequence_dataset(horizon_hours=1.0):
     dataset.horizon_ns = horizon_ns
     dataset.horizon_hours = horizon_hours
     dataset.sources = [source]
-    dataset.windows = [record]
+    dataset.target_rows = [np.asarray([2], dtype=np.uint32)]
+    dataset.cumulative_target_rows = np.asarray([1], dtype=np.int64)
     return dataset
 
 

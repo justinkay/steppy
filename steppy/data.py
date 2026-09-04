@@ -1,10 +1,6 @@
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
-import hashlib
-import json
 import math
-import os
-from pathlib import Path
 import random
 
 import numpy as np
@@ -13,96 +9,27 @@ import torch
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import Dataset
 
-from movebench import Study
-from movebench.geometry import (
-    LOCAL_GEOMETRY,
-    geodesic_distance_m,
-    local_xy_m_from_lonlat,
-)
-from movebench.study import resolve_study_selection
+from movebench.geometry import geodesic_distance_m, local_xy_m_from_lonlat
 from movebench.trajectories import (
     INDIVIDUAL_COL,
     LAT_COL,
     LON_COL,
     POINT_ID_COL,
-    SET_COL,
     TIME_COL,
     arrival_bearing_rad,
     bearing_rad,
-    fit_interval_gap_cutoffs,
-    fit_interval_step_length_cutoff_m,
-    load_trajectories_csv,
-    prepare_interval_step_starts,
 )
 
-from steppy.defaults import MOVEBENCH_DATA_ROOT
+from steppy.compiled_data import CompiledDataset
 from steppy.timescales import (
     continuous_sequence_length,
     power_law_horizon,
     resolve_movement_timescale,
 )
-from steppy.training import atomic_torch_save
-
-os.environ.setdefault("MOVEBENCH_DATA_ROOT", MOVEBENCH_DATA_ROOT)
-
 
 TAXON_COL = "individual-taxon-canonical-name"
 
-DATASET_CACHE_VERSION = 18
-TRAINING_DATASET_CACHE_VERSION = 2
 HOUR_NS = 3_600_000_000_000
-
-
-def resolve_training_csvs(directory):
-    root = Path(directory).resolve()
-    if not root.is_dir():
-        raise ValueError(f"training csv directory not found: {root}")
-    csvs = sorted(root.glob("*.csv"))
-    if not csvs:
-        raise ValueError(f"no training csvs found in: {root}")
-    return {csv.stem: csv.resolve() for csv in csvs}
-
-
-def _source_study_ids(studies, trajectory_paths):
-    return (
-        list(trajectory_paths)
-        if trajectory_paths is not None
-        else resolve_study_selection(studies)
-    )
-
-
-def _load_trajectories_csv(study_id, *, split, trajectory_paths=None):
-    if trajectory_paths is None:
-        return load_trajectories_csv(Study(study_id).trajectories_path)
-
-    path = trajectory_paths[study_id]
-    required = (TIME_COL, LAT_COL, LON_COL, INDIVIDUAL_COL, TAXON_COL)
-    columns = pd.read_csv(path, nrows=0).columns
-    missing = [column for column in required if column not in columns]
-    if missing:
-        raise ValueError(f"training csv missing columns {missing}: {path}")
-    trajectories = load_trajectories_csv(path)
-    trajectories = trajectories.dropna(subset=required).copy()
-    trajectories[SET_COL] = str(split)
-    trajectories = trajectories.sort_values(
-        [INDIVIDUAL_COL, TIME_COL], kind="stable"
-    ).reset_index(drop=True)
-    trajectories[POINT_ID_COL] = np.arange(
-        len(trajectories), dtype=np.int64
-    )
-    return trajectories
-
-
-def _trajectory_paths_identity(trajectory_paths):
-    return [
-        (
-            study_id,
-            str(path),
-            path.stat().st_size,
-            path.stat().st_mtime_ns,
-        )
-        for study_id, path in sorted(trajectory_paths.items())
-    ]
 
 
 @dataclass(frozen=True)
@@ -344,160 +271,6 @@ def _choose_record(candidates, step_time_ns):
     )
 
 
-@dataclass
-class ContinuousStudyData:
-    meta_idx: int
-    study_id: str
-    point_ids: np.ndarray
-    timestamps_ns: np.ndarray
-    latitudes: np.ndarray
-    longitudes: np.ndarray
-    individual_ids: np.ndarray
-    taxon_names: np.ndarray
-    target_rows: np.ndarray | None
-    taxon_node_ids: torch.Tensor
-    time_features: torch.Tensor
-    burst_ids: np.ndarray
-    individual_starts: np.ndarray
-    burst_starts: np.ndarray
-    burst_ends: np.ndarray
-    support_horizons: np.ndarray
-    support_meters: np.ndarray
-
-    def support(self, horizon_hours):
-        """Interpolate the training-fitted spatial extent in log-log space."""
-        return math.exp(
-            np.interp(
-                math.log(float(horizon_hours)),
-                np.log(self.support_horizons),
-                np.log(self.support_meters),
-            )
-        )
-
-
-def _group_bounds(changes):
-    starts = np.flatnonzero(changes)
-    ends = np.r_[starts[1:], len(changes)]
-    lengths = ends - starts
-    return np.repeat(starts, lengths), np.repeat(ends, lengths)
-
-
-def _load_continuous_study(
-    study_id,
-    *,
-    meta_idx,
-    split,
-    taxonomy,
-    support_horizons,
-    context_splits=None,
-    trajectory_paths=None,
-):
-    step_spec = resolve_movement_timescale("1h")
-    trajectories = _load_trajectories_csv(
-        study_id,
-        split=split,
-        trajectory_paths=trajectory_paths,
-    )
-    fit_trajectories = trajectories.loc[trajectories[SET_COL] == "train"]
-    gap_cutoffs = fit_interval_gap_cutoffs(
-        fit_trajectories,
-        gap_q=step_spec.gap_q,
-    )
-
-    fitted_horizons = []
-    support_meters = []
-    for horizon in support_horizons:
-        try:
-            support = fit_interval_step_length_cutoff_m(
-                fit_trajectories,
-                step_time_s=round(float(horizon) * 3600),
-                gap_q=step_spec.gap_q,
-                gap_cutoffs=gap_cutoffs,
-                step_q=step_spec.step_q,
-                max_step_q=step_spec.max_step_q,
-                step_multiplier=step_spec.step_multiplier,
-            )
-        except ValueError as exc:
-            if "No valid interval step lengths computed" not in str(exc):
-                raise
-            continue
-        fitted_horizons.append(float(horizon))
-        support_meters.append(float(support))
-    if not support_meters:
-        return None
-
-    enumerate_targets = context_splits is not None
-    context_splits = tuple(
-        dict.fromkeys(str(value) for value in (context_splits or [split]))
-    )
-    if str(split) not in context_splits:
-        context_splits += (str(split),)
-    prepared = prepare_interval_step_starts(
-        trajectories.loc[trajectories[SET_COL].isin(context_splits)].copy(),
-        step_time_s=3600,
-        gap_q=step_spec.gap_q,
-        gap_cutoffs=gap_cutoffs,
-    )
-    if len(prepared) == 0:
-        return None
-    prepared = prepared.sort_values(
-        [INDIVIDUAL_COL, TIME_COL, POINT_ID_COL]
-    ).reset_index(drop=True)
-    target_rows = (
-        np.flatnonzero(prepared[SET_COL].astype(str).to_numpy() == str(split))
-        if enumerate_targets
-        else None
-    )
-
-    taxon_names = (
-        prepared[TAXON_COL].astype(str).str.strip().to_numpy(copy=True)
-    )
-    missing_taxa = sorted(set(taxon_names) - set(taxonomy.by_input))
-    if missing_taxa:
-        raise KeyError(
-            f"taxonomy vocabulary missing taxa for {study_id}: {missing_taxa}"
-        )
-    taxon_node_ids = torch.stack(
-        [taxonomy.encode(name)[0] for name in taxon_names]
-    )
-    individual_ids = prepared[INDIVIDUAL_COL].astype(str).to_numpy(copy=True)
-    burst_ids = prepared["burst_id"].to_numpy(dtype=np.int64, copy=True)
-    individual_changes = np.r_[
-        True, individual_ids[1:] != individual_ids[:-1]
-    ]
-    burst_changes = individual_changes | np.r_[
-        True, burst_ids[1:] != burst_ids[:-1]
-    ]
-    individual_starts, _ = _group_bounds(individual_changes)
-    burst_starts, burst_ends = _group_bounds(burst_changes)
-
-    return ContinuousStudyData(
-        meta_idx=meta_idx,
-        study_id=study_id,
-        point_ids=prepared[POINT_ID_COL].to_numpy(dtype=np.int64, copy=True),
-        timestamps_ns=(
-            prepared[TIME_COL]
-            .to_numpy(dtype="datetime64[ns]", copy=False)
-            .astype(np.int64, copy=True)
-        ),
-        latitudes=prepared[LAT_COL].to_numpy(dtype=np.float64, copy=True),
-        longitudes=prepared[LON_COL].to_numpy(dtype=np.float64, copy=True),
-        individual_ids=individual_ids,
-        taxon_names=taxon_names,
-        target_rows=target_rows,
-        taxon_node_ids=taxon_node_ids,
-        time_features=time_features(
-            prepared[TIME_COL], prepared[LON_COL]
-        ),
-        burst_ids=burst_ids,
-        individual_starts=individual_starts,
-        burst_starts=burst_starts,
-        burst_ends=burst_ends,
-        support_horizons=np.asarray(fitted_horizons, dtype=np.float64),
-        support_meters=np.asarray(support_meters, dtype=np.float64),
-    )
-
-
 def _nearest_index(times, start, end, target, predicate=None):
     if start >= end:
         return -1
@@ -591,7 +364,7 @@ def _continuous_record(source, start, horizon_ns, support_m):
         point_id_end=int(source.point_ids[end]),
         timestamp_ns=int(source.timestamps_ns[start]),
         timestamp_end_ns=int(source.timestamps_ns[end]),
-        burst_id=int(source.burst_ids[start]),
+        burst_id=int(source.burst_starts[start]),
     )
 
 
@@ -707,7 +480,7 @@ def _continuous_item(
                 arrival_bearing_rad, source, past, start
             )
             incoming_valid = (
-                source.burst_ids[past] == source.burst_ids[start]
+                source.burst_starts[past] == source.burst_starts[start]
                 and 2
                 * abs(incoming_duration_ns - horizon_ns)
                 <= horizon_ns
@@ -742,17 +515,17 @@ def _continuous_item(
         step_duration_features[timestep, 0] = math.log(
             (record.timestamp_end_ns - record.timestamp_ns) / horizon_ns
         )
-        individual_id.append(str(source.individual_ids[start]))
-        taxon_name.append(str(source.taxon_names[start]))
+        individual_id.append(source.individual_id(start))
+        taxon_name.append(source.taxon_name(start))
 
     first = window[0].row_idx
     return {
         "target_loc_rowmajor": target_loc_rowmajor,
         "target_xy_m": target_xy_m,
         "real_mask": torch.ones(n, dtype=torch.bool),
-        "time_features": source.time_features[
+        "time_features": source.time_features_for(
             [record.row_idx for record in window]
-        ],
+        ),
         "next_location_features": next_location_features,
         "movement_features": movement_features,
         "step_duration_features": step_duration_features,
@@ -765,7 +538,7 @@ def _continuous_item(
         "point_id_start": torch.tensor(
             window[-1].point_id_start, dtype=torch.long
         ),
-        "taxon_node_ids": source.taxon_node_ids[first],
+        "taxon_node_ids": source.taxonomy_nodes(first),
         "study_id": source.study_id,
         "individual_id": individual_id,
         "taxon_name": taxon_name,
@@ -778,69 +551,59 @@ class EvaluationSequenceDataset(Dataset):
     def __init__(
         self,
         *,
-        studies,
-        timescale_key,
-        split,
         sequence_len,
-        taxonomy,
-        context_splits=None,
+        timescale_key,
+        sources,
+        target_rows,
         allow_empty=False,
-        trajectory_paths=None,
     ):
         self.sequence_len = int(sequence_len)
         self.step_spec = resolve_movement_timescale(timescale_key)
         self.output_hw = self.step_spec.output_hw
         self.horizon_ns = self.step_spec.step_time_s * 1_000_000_000
         self.horizon_hours = self.horizon_ns / HOUR_NS
-        self.sources = []
-        self.windows = []
-        self.skipped = []
-        self.pixel_sizes_m = []
-        context_splits = context_splits or [split]
-
-        for study_id in _source_study_ids(studies, trajectory_paths):
-            source = _load_continuous_study(
-                study_id,
-                meta_idx=len(self.sources),
-                split=split,
-                context_splits=context_splits,
-                taxonomy=taxonomy,
-                support_horizons=(self.horizon_hours,),
-                trajectory_paths=trajectory_paths,
-            )
-            if source is None:
-                self.skipped.append(study_id)
-                continue
-            support_m = source.support(self.horizon_hours)
-            windows = [
-                record
-                for row_idx in source.target_rows
-                if (
-                    record := _continuous_record(
-                        source, row_idx, self.horizon_ns, support_m
-                    )
-                )
-                is not None
-            ]
-            if not windows:
-                self.skipped.append(study_id)
-                continue
-            self.sources.append(source)
-            self.windows.extend(windows)
-            self.pixel_sizes_m.append(
-                2.0 * support_m / (self.output_hw[1] - 1.0)
-            )
-
-        if not self.windows and not allow_empty:
-            raise ValueError(
-                f"No {split!r} sequence windows found for studies={studies!r}"
-            )
+        self.sources = list(sources)
+        self.target_rows = list(target_rows)
+        self.study_ids = [source.study_id for source in self.sources]
+        self.cumulative_target_rows = np.cumsum(
+            [len(rows) for rows in self.target_rows], dtype=np.int64
+        )
+        self.pixel_sizes_m = [
+            2.0 * source.support(self.horizon_hours) / (self.output_hw[1] - 1.0)
+            for source in self.sources
+        ]
+        if not self.sources and not allow_empty:
+            raise ValueError("No sequence windows found")
 
     def __len__(self):
-        return len(self.windows)
+        return int(self.cumulative_target_rows[-1]) if self.target_rows else 0
+
+    def _source_and_row(self, index):
+        index = int(index)
+        source_idx = bisect_right(self.cumulative_target_rows, index)
+        offset = (
+            0
+            if source_idx == 0
+            else int(self.cumulative_target_rows[source_idx - 1])
+        )
+        row_idx = int(self.target_rows[source_idx][index - offset])
+        return source_idx, row_idx
+
+    def record(self, index):
+        source_idx, row_idx = self._source_and_row(index)
+        source = self.sources[source_idx]
+        support_m = source.support(self.horizon_hours)
+        record = _continuous_record(source, row_idx, self.horizon_ns, support_m)
+        assert record is not None
+        return record
+
+    def identity(self, index):
+        source_idx, row_idx = self._source_and_row(index)
+        source = self.sources[source_idx]
+        return source.study_id, int(source.point_ids[row_idx])
 
     def __getitem__(self, index):
-        record = self.windows[int(index)]
+        record = self.record(index)
         source = self.sources[record.meta_idx]
         support_m = source.support(self.horizon_hours)
         window = []
@@ -865,10 +628,7 @@ class LazyBatchDataset(Dataset):
     def __init__(
         self,
         *,
-        studies,
-        split,
-        taxonomy,
-        support_horizons,
+        sources,
         batch_size,
         sequence_len,
         horizon_min_hours,
@@ -878,37 +638,28 @@ class LazyBatchDataset(Dataset):
         max_steps,
         seed,
         fixed_horizon_hours=None,
-        trajectory_paths=None,
     ):
         self.output_hw = resolve_movement_timescale("1h").output_hw
-        self.sources = []
+        self.sources = list(sources)
         self.skipped = []
-        for study_id in _source_study_ids(studies, trajectory_paths):
-            source = _load_continuous_study(
-                study_id,
-                meta_idx=len(self.sources),
-                split=split,
-                taxonomy=taxonomy,
-                support_horizons=support_horizons,
-                trajectory_paths=trajectory_paths,
-            )
-            if source is None:
-                self.skipped.append(study_id)
-            else:
-                self.sources.append(source)
         if not self.sources:
-            raise ValueError(
-                f"No sequence sources found for studies={studies!r}"
-            )
+            raise ValueError("No sequence sources found")
         self.study_ids = [source.study_id for source in self.sources]
         self.cumulative_candidates = np.cumsum(
             [len(source.point_ids) for source in self.sources]
         )
         self.num_candidates = int(self.cumulative_candidates[-1])
+        fixed_support = (
+            None if fixed_horizon_hours is None else float(fixed_horizon_hours)
+        )
         self.pixel_sizes_m = [
             2.0 * support / (self.output_hw[1] - 1.0)
             for source in self.sources
-            for support in source.support_meters
+            for support in (
+                source.support_meters
+                if fixed_support is None
+                else (source.support(fixed_support),)
+            )
         ]
         self.configure(
             batch_size=batch_size,
@@ -919,7 +670,7 @@ class LazyBatchDataset(Dataset):
             study_sampling_alpha=study_sampling_alpha,
             max_steps=max_steps,
             seed=seed,
-            fixed_horizon_hours=fixed_horizon_hours,
+            fixed_horizon_hours=fixed_support,
         )
 
     def configure(
@@ -976,33 +727,17 @@ class LazyBatchDataset(Dataset):
         items = []
         selected = set()
         while len(items) < self.batch_size:
-            if self.study_sampling_alpha == 1.0:
-                candidate = rng.randrange(self.num_candidates)
-                source_index = bisect_right(
-                    self.cumulative_candidates, candidate
-                )
-                offset = (
-                    0
-                    if source_index == 0
-                    else int(self.cumulative_candidates[source_index - 1])
-                )
-                row_idx = candidate - offset
-            else:
-                source_index = bisect_right(
-                    self.cumulative_study_weights,
-                    rng.random() * self.cumulative_study_weights[-1],
-                )
-                row_idx = rng.randrange(
-                    int(self.study_candidate_counts[source_index])
-                )
+            source_index = bisect_right(
+                self.cumulative_study_weights,
+                rng.random() * self.cumulative_study_weights[-1],
+            )
+            row_idx = rng.randrange(int(self.study_candidate_counts[source_index]))
             key = (source_index, row_idx)
             if key in selected:
                 continue
             source = self.sources[source_index]
             support_m = source.support(horizon_hours)
-            record = _continuous_record(
-                source, row_idx, horizon_ns, support_m
-            )
+            record = _continuous_record(source, row_idx, horizon_ns, support_m)
             if record is None:
                 continue
             selected.add(key)
@@ -1030,111 +765,95 @@ class LazyBatchDataset(Dataset):
         return batch
 
 
-def load_training_dataset(args, taxonomy, *, trajectory_paths=None):
-    support_horizons = [
-        float(horizon) for horizon in args.continuous_support_horizons
-    ]
-    runtime = {
-        "batch_size": args.batch_size,
-        "sequence_len": args.sequence_len,
-        "horizon_min_hours": args.continuous_horizon_min_hours,
-        "horizon_max_hours": args.continuous_horizon_max_hours,
-        "horizon_power": args.continuous_horizon_power,
-        "study_sampling_alpha": args.study_sampling_alpha,
-        "max_steps": args.max_steps,
-        "seed": args.seed,
-        "fixed_horizon_hours": getattr(args, "fixed_horizon_hours", None),
-    }
-    cache_path = None
-    if args.dataset_cache_dir is not None:
-        payload = {
-            "version": TRAINING_DATASET_CACHE_VERSION,
-            "studies": _source_study_ids(args.studies, trajectory_paths),
-            "split": args.train_split,
-            "support_horizons": support_horizons,
-            "output_hw": list(resolve_movement_timescale("1h").output_hw),
-            "geometry": LOCAL_GEOMETRY,
-            "taxonomy_sha256": taxonomy.csv_sha256,
-        }
-        if trajectory_paths is not None:
-            payload["trajectory_paths"] = _trajectory_paths_identity(
-                trajectory_paths
-            )
-        digest = hashlib.sha256(
-            json.dumps(payload, sort_keys=True).encode()
-        ).hexdigest()
-        cache_path = Path(args.dataset_cache_dir) / f"training-{digest}.pt"
-        if cache_path.exists():
-            print(f"loading training dataset cache: {cache_path}")
-            dataset = torch.load(cache_path, weights_only=False)
-            dataset.configure(**runtime)
-            return dataset
-
-    dataset = LazyBatchDataset(
-        studies=args.studies,
-        split=args.train_split,
-        taxonomy=taxonomy,
-        support_horizons=support_horizons,
-        trajectory_paths=trajectory_paths,
-        **runtime,
+def load_training_dataset(args, taxonomy):
+    compiled = CompiledDataset(args.train_dataset, taxonomy)
+    if compiled.manifest.kind != "training":
+        raise ValueError("--train-dataset must reference a training artifact")
+    expected = getattr(args, "train_dataset_sha256", None)
+    if expected is not None and compiled.manifest.manifest_sha256 != expected:
+        raise ValueError("train_dataset manifest hash changed")
+    sources = []
+    fixed_horizon_hours = getattr(args, "fixed_horizon_hours", None)
+    if fixed_horizon_hours is not None:
+        fixed_horizon_hours = float(fixed_horizon_hours)
+    compiled_horizons = tuple(
+        float(value)
+        for value in compiled.manifest.compiler_config["support_horizons"]
     )
-    if cache_path is not None:
-        atomic_torch_save(cache_path, dataset)
-        print(f"saved training dataset cache: {cache_path}")
-    return dataset
-
-
-def load_evaluation_dataset(
-    args,
-    taxonomy,
-    split,
-    context_splits,
-    *,
-    allow_empty=False,
-    trajectory_paths=None,
-):
-    context_splits = list(context_splits)
-    step_spec = resolve_movement_timescale(args.timescale)
-    cache_path = None
-    if args.dataset_cache_dir is not None:
-        payload = {
-            "version": DATASET_CACHE_VERSION,
-            "allow_empty": allow_empty,
-            "studies": _source_study_ids(args.studies, trajectory_paths),
-            "timescale": args.timescale,
-            "split": split,
-            "context_splits": context_splits,
-            "sequence_len": args.sequence_len,
-            "output_hw": list(step_spec.output_hw),
-            "geometry": LOCAL_GEOMETRY,
-            "taxonomy_sha256": taxonomy.csv_sha256,
-        }
-        if trajectory_paths is not None:
-            payload["trajectory_paths"] = _trajectory_paths_identity(
-                trajectory_paths
-            )
-        digest = hashlib.sha256(
-            json.dumps(payload, sort_keys=True).encode()
-        ).hexdigest()
-        cache_path = Path(args.dataset_cache_dir) / f"{digest}.pt"
-        if cache_path.exists():
-            print(f"loading dataset cache: {cache_path}")
-            return torch.load(cache_path, weights_only=False)
-
-    dataset = EvaluationSequenceDataset(
-        studies=args.studies,
-        timescale_key=args.timescale,
-        split=split,
-        context_splits=context_splits,
+    requested_horizons = tuple(
+        sorted(
+            {
+                float(value)
+                for value in getattr(
+                    args, "continuous_support_horizons", compiled_horizons
+                )
+            }
+        )
+    )
+    if fixed_horizon_hours is not None:
+        if fixed_horizon_hours not in compiled_horizons:
+            raise ValueError("training dataset was not compiled for the fixed horizon")
+    elif requested_horizons != compiled_horizons:
+        raise ValueError("training dataset support horizons do not match the run")
+    for study_id in compiled.manifest.select_studies(args.studies):
+        source = compiled.study(study_id, meta_idx=len(sources))
+        if not len(source.support_horizons) or (
+            fixed_horizon_hours is not None
+            and not source.has_support(fixed_horizon_hours)
+        ):
+            continue
+        sources.append(source)
+    if not sources:
+        raise ValueError(f"No sequence sources found for studies={args.studies!r}")
+    return LazyBatchDataset(
+        sources=sources,
+        batch_size=args.batch_size,
         sequence_len=args.sequence_len,
-        taxonomy=taxonomy,
-        allow_empty=allow_empty,
-        trajectory_paths=trajectory_paths,
+        horizon_min_hours=args.continuous_horizon_min_hours,
+        horizon_max_hours=args.continuous_horizon_max_hours,
+        horizon_power=args.continuous_horizon_power,
+        study_sampling_alpha=args.study_sampling_alpha,
+        max_steps=args.max_steps,
+        seed=args.seed,
+        fixed_horizon_hours=fixed_horizon_hours,
     )
-    if cache_path is not None:
-        atomic_torch_save(cache_path, dataset)
-        print(f"saved dataset cache: {cache_path}")
-    return dataset
+
+
+def load_evaluation_dataset(args, taxonomy, split, allow_empty=False):
+    compiled = CompiledDataset(args.evaluation_dataset, taxonomy)
+    if compiled.manifest.kind != "evaluation":
+        raise ValueError("--evaluation-dataset must reference an evaluation artifact")
+    expected = getattr(args, "evaluation_dataset_sha256", None)
+    if expected is not None and compiled.manifest.manifest_sha256 != expected:
+        raise ValueError("evaluation_dataset manifest hash changed")
+    context_length = compiled.manifest.compiler_config[
+        "context_sequence_lengths"
+    ][args.timescale]
+    if args.sequence_len > context_length:
+        raise ValueError(
+            f"evaluation dataset supports at most {context_length} "
+            f"{args.timescale} context steps"
+        )
+    sources = []
+    target_rows = []
+    for study_id in compiled.manifest.select_studies(args.studies):
+        source = compiled.study(study_id, meta_idx=len(sources))
+        rows = source.evaluation_rows(split, args.timescale)
+        if rows is None or len(rows) == 0:
+            continue
+        sources.append(source)
+        target_rows.append(rows)
+    if not sources and not allow_empty:
+        raise ValueError(
+            f"No {split!r} sequence windows found for studies={args.studies!r}"
+        )
+    return EvaluationSequenceDataset(
+        sequence_len=args.sequence_len,
+        timescale_key=args.timescale,
+        sources=sources,
+        target_rows=target_rows,
+        allow_empty=allow_empty,
+    )
 
 
 def collate_step_sequences(items):

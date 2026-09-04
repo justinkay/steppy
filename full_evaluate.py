@@ -258,9 +258,7 @@ def score_model_study(run_dir, step=None, study_id=None, timescale=None):
         if model_status_valid(statuses[split], manifest, outputs[split]):
             continue
         try:
-            dataset = load_evaluation_dataset(
-                args, taxonomy, split, [args.train_split, split]
-            )
+            dataset = load_evaluation_dataset(args, taxonomy, split)
         except ValueError as exc:
             if not empty_dataset_error(exc, split):
                 raise

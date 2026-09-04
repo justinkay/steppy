@@ -4,9 +4,11 @@ from pathlib import Path
 from steppy.timescales import MOVEMENT_TIMESCALES
 
 
-MOVEBENCH_DATA_ROOT = os.environ.get(
-    "MOVEBENCH_DATA_ROOT", "/archive/vision/beery/movebench/"
+MOVEBENCH_DATA_ROOT = Path(
+    os.environ.get("MOVEBENCH_DATA_ROOT", "/archive/vision/beery/movebench/")
 )
+TRAIN_DATASET = MOVEBENCH_DATA_ROOT / "compiled/training"
+EVALUATION_DATASET = MOVEBENCH_DATA_ROOT / "compiled/evaluation"
 RUNS_DIR = Path("runs")
 WANDB_ENTITY = "justinkay"
 WANDB_PROJECT = "steppy3"
