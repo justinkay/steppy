@@ -268,16 +268,20 @@ def main():
             study_energy_sums = defaultdict(float)
             study_counts = Counter()
             split_previews = []
-            with torch.no_grad():
+            with torch.inference_mode():
                 for batch in loader:
                     eval_batch = batch
                     eval_out = forward_batch(
-                        model, batch, device, use_amp=True, loss_last_n=1
+                        model,
+                        batch,
+                        device,
+                        use_amp=True,
+                        loss_last_n=1,
                     )
                     n = int(eval_batch["real_mask"].shape[0])
                     total_loss += float(eval_out["loss"].detach().cpu()) * n
-                    logits = eval_out["next_step_logits"][eval_out["loss_mask"]]
-                    targets = eval_batch["target_loc_rowmajor"].to(device)[
+                    logits = eval_out["loss_logits"]
+                    targets = eval_out["target_loc_rowmajor"][
                         eval_out["loss_mask"]
                     ]
                     example_losses = -torch.log_softmax(

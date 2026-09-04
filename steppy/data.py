@@ -1,4 +1,5 @@
 from bisect import bisect_left, bisect_right
+from collections import OrderedDict
 from dataclasses import dataclass
 import math
 import random
@@ -449,23 +450,66 @@ def _continuous_item(
     taxon_name = []
     target_xy_m = None
 
-    for timestep, record in enumerate(window):
-        start = record.row_idx
-        end = _future_index(source, start, horizon_ns)
-        target_x_m, target_y_m = local_xy_m_from_lonlat(
-            source.longitudes[[start]],
-            source.latitudes[[start]],
-            source.longitudes[[end]],
-            source.latitudes[[end]],
+    starts = np.fromiter(
+        (record.row_idx for record in window), dtype=np.int64, count=n
+    )
+    ends = np.fromiter(
+        (_future_index(source, int(start), horizon_ns) for start in starts),
+        dtype=np.int64,
+        count=n,
+    )
+    target_x_m, target_y_m = local_xy_m_from_lonlat(
+        source.longitudes[starts],
+        source.latitudes[starts],
+        source.longitudes[ends],
+        source.latitudes[ends],
+    )
+    distances_m = geodesic_distance_m(
+        source.latitudes[starts],
+        source.longitudes[starts],
+        source.latitudes[ends],
+        source.longitudes[ends],
+    )
+    outgoing_bearings = bearing_rad(
+        source.latitudes[starts],
+        source.longitudes[starts],
+        source.latitudes[ends],
+        source.longitudes[ends],
+    )
+    pasts = np.fromiter(
+        (_past_index(source, int(start), horizon_ns) for start in starts),
+        dtype=np.int64,
+        count=n,
+    )
+    previous_lengths_m = np.zeros(n, dtype=np.float64)
+    incoming_bearings = np.zeros(n, dtype=np.float64)
+    has_past = pasts >= 0
+    if has_past.any():
+        past_rows = pasts[has_past]
+        start_rows = starts[has_past]
+        previous_lengths_m[has_past] = geodesic_distance_m(
+            source.latitudes[past_rows],
+            source.longitudes[past_rows],
+            source.latitudes[start_rows],
+            source.longitudes[start_rows],
         )
-        x_m = float(target_x_m[0])
-        y_m = float(target_y_m[0])
+        incoming_bearings[has_past] = arrival_bearing_rad(
+            source.latitudes[past_rows],
+            source.longitudes[past_rows],
+            source.latitudes[start_rows],
+            source.longitudes[start_rows],
+        )
+
+    for timestep, record in enumerate(window):
+        start = int(starts[timestep])
+        x_m = float(target_x_m[timestep])
+        y_m = float(target_y_m[timestep])
         row = math.floor(output_hw[0] / 2.0 - y_m / pixel_size_m)
         col = math.floor(output_hw[1] / 2.0 + x_m / pixel_size_m)
         target_loc_rowmajor[timestep] = row * output_hw[1] + col
         target_xy_m = torch.tensor([x_m, y_m], dtype=torch.float64)
 
-        past = _past_index(source, start, horizon_ns)
+        past = int(pasts[timestep])
         incoming_valid = False
         incoming_bearing = 0.0
         if past >= 0:
@@ -475,10 +519,8 @@ def _continuous_item(
             movement_features[timestep, 4] = math.log(
                 incoming_duration_ns / horizon_ns
             )
-            previous_length_m = _distance_m(source, past, start)
-            incoming_bearing = _scalar_bearing(
-                arrival_bearing_rad, source, past, start
-            )
+            previous_length_m = float(previous_lengths_m[timestep])
+            incoming_bearing = float(incoming_bearings[timestep])
             incoming_valid = (
                 source.burst_starts[past] == source.burst_starts[start]
                 and 2
@@ -498,10 +540,8 @@ def _continuous_item(
                     ]
                 )
 
-        distance_m = _distance_m(source, start, end)
-        outgoing_bearing = _scalar_bearing(
-            bearing_rad, source, start, end
-        )
+        distance_m = float(distances_m[timestep])
+        outgoing_bearing = float(outgoing_bearings[timestep])
         turn_angle = (
             outgoing_bearing - incoming_bearing + math.pi
         ) % (2.0 * math.pi) - math.pi
@@ -563,6 +603,7 @@ class EvaluationSequenceDataset(Dataset):
         self.horizon_ns = self.step_spec.step_time_s * 1_000_000_000
         self.horizon_hours = self.horizon_ns / HOUR_NS
         self.sources = list(sources)
+        self._record_cache = OrderedDict()
         self.target_rows = list(target_rows)
         self.study_ids = [source.study_id for source in self.sources]
         self.cumulative_target_rows = np.cumsum(
@@ -606,20 +647,55 @@ class EvaluationSequenceDataset(Dataset):
         record = self.record(index)
         source = self.sources[record.meta_idx]
         support_m = source.support(self.horizon_hours)
-        window = []
-        while record is not None and len(window) < self.sequence_len:
-            window.append(record)
-            record = _continuous_predecessor(
-                source, record, self.horizon_ns, support_m
-            )
-        window.reverse()
-        return _continuous_item(
-            source,
-            window,
-            horizon_ns=self.horizon_ns,
-            support_m=support_m,
-            output_hw=self.output_hw,
-        )
+        items = []
+        while record is not None and len(items) < self.sequence_len:
+            key = record.meta_idx, record.row_idx
+            cached = self._record_cache.get(key)
+            if cached is None:
+                predecessor = _continuous_predecessor(
+                    source, record, self.horizon_ns, support_m
+                )
+                item = _continuous_item(
+                    source,
+                    [record],
+                    horizon_ns=self.horizon_ns,
+                    support_m=support_m,
+                    output_hw=self.output_hw,
+                )
+                cached = predecessor, item
+                self._record_cache[key] = cached
+                if len(self._record_cache) > 1024:
+                    self._record_cache.popitem(last=False)
+            else:
+                self._record_cache.move_to_end(key)
+            predecessor, item = cached
+            items.append(item)
+            record = predecessor
+        items.reverse()
+        return {
+            "target_loc_rowmajor": torch.cat(
+                [item["target_loc_rowmajor"] for item in items]
+            ),
+            "target_xy_m": items[-1]["target_xy_m"].clone(),
+            "real_mask": torch.cat([item["real_mask"] for item in items]),
+            "time_features": torch.cat([item["time_features"] for item in items]),
+            "next_location_features": torch.cat(
+                [item["next_location_features"] for item in items]
+            ),
+            "movement_features": torch.cat(
+                [item["movement_features"] for item in items]
+            ),
+            "step_duration_features": torch.cat(
+                [item["step_duration_features"] for item in items]
+            ),
+            "scale_features": items[-1]["scale_features"].clone(),
+            "horizon_features": items[-1]["horizon_features"].clone(),
+            "point_id_start": items[-1]["point_id_start"].clone(),
+            "taxon_node_ids": items[0]["taxon_node_ids"],
+            "study_id": source.study_id,
+            "individual_id": [item["individual_id"][0] for item in items],
+            "taxon_name": [item["taxon_name"][0] for item in items],
+        }
 
 
 class LazyBatchDataset(Dataset):

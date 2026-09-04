@@ -421,7 +421,32 @@ class EncoderIntegrationTest(unittest.TestCase):
         ).mean()
         torch.testing.assert_close(out["loss"], expected)
 
-        out["loss"].backward()
+        selected = forward_batch(
+            model,
+            batch,
+            torch.device("cpu"),
+            loss_last_n=1,
+            movement_wta_loss=True,
+        )
+        selected_mask = loss_mask.clone()
+        selected_mask &= selected_mask.cumsum(1) > (
+            selected_mask.sum(1, True) - 1
+        )
+        target_log_probs = out["target_component_log_probs"][selected_mask]
+        log_mixture = out["log_mixture"][selected_mask]
+        winners = target_log_probs.argmax(dim=1, keepdim=True)
+        expected = -(
+            target_log_probs.gather(1, winners)
+            + log_mixture.gather(1, winners)
+        ).mean()
+        torch.testing.assert_close(
+            selected["target_component_log_probs"], target_log_probs
+        )
+        torch.testing.assert_close(selected["log_mixture"], log_mixture)
+        torch.testing.assert_close(selected["loss"], expected)
+        torch.testing.assert_close(selected["loss_mask"], selected_mask)
+
+        selected["loss"].backward()
         gradient = model.decoder.parameter_head.weight.grad
         self.assertTrue(torch.isfinite(gradient).all())
         self.assertGreater(float(gradient.abs().sum()), 0)

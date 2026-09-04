@@ -41,7 +41,7 @@ class StepSequenceLayout:
             + self.query_offset
         )
 
-    @lru_cache(maxsize=4)
+    @lru_cache(maxsize=256)
     def attention_mask(
         self, num_timesteps: int, device: torch.device
     ) -> torch.Tensor:

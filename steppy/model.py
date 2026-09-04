@@ -113,3 +113,35 @@ class Steppy(nn.Module):
             out["next_step_logits"] = next_step_heatmaps.flatten(2)
             out["next_step_heatmaps"] = next_step_heatmaps
         return out
+
+    def forward_selected(
+        self,
+        batch,
+        batch_indices,
+        timestep_indices,
+        *,
+        return_components=False,
+    ) -> dict[str, torch.Tensor]:
+        query_hidden = self.backbone(batch)
+        features = DecoderFeatures(
+            query_hidden=query_hidden[batch_indices, timestep_indices],
+            movement_features=batch["movement_features"][
+                batch_indices, timestep_indices
+            ],
+            log_meters_per_pixel=batch["scale_features"][batch_indices],
+        )
+        out = {"query_hidden": query_hidden}
+        if return_components:
+            target_log_probs, log_mixture = self.decoder(
+                features,
+                component_targets=batch["target_loc_rowmajor"][
+                    batch_indices, timestep_indices
+                ],
+            )
+            out["target_component_log_probs"] = target_log_probs
+            out["log_mixture"] = log_mixture
+        else:
+            heatmaps = self.decoder(features).squeeze(1)
+            out["next_step_logits"] = heatmaps.flatten(1)
+            out["next_step_heatmaps"] = heatmaps
+        return out

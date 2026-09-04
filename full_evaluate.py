@@ -286,7 +286,8 @@ def score_model_study(run_dir, step=None, study_id=None, timescale=None):
 
         output_hw = dataset.output_hw
         loader_kwargs = {
-            "batch_size": args.batch_size,
+            "batch_size": getattr(args, "validation_batch_size", None)
+            or args.batch_size,
             "shuffle": False,
             "num_workers": args.num_workers,
             "collate_fn": collate_step_sequences,
@@ -299,14 +300,21 @@ def score_model_study(run_dir, step=None, study_id=None, timescale=None):
         point_ids = []
         total = 0.0
         count = 0
-        with atomic_csv(outputs[split], SCORE_FIELDS) as writer, torch.no_grad():
+        with (
+            atomic_csv(outputs[split], SCORE_FIELDS) as writer,
+            torch.inference_mode(),
+        ):
             for batch in loader:
                 eval_batch = batch
                 eval_out = forward_batch(
-                    model, batch, device, use_amp=True, loss_last_n=1
+                    model,
+                    batch,
+                    device,
+                    use_amp=True,
+                    loss_last_n=1,
                 )
                 n = int(eval_batch["real_mask"].shape[0])
-                logits = eval_out["next_step_logits"][eval_out["loss_mask"]]
+                logits = eval_out["loss_logits"]
                 probs = torch.softmax(logits.double(), dim=-1).reshape(
                     n, *output_hw
                 )

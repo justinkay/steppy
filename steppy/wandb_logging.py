@@ -60,8 +60,18 @@ def collect_validation_previews(previews, batch, out, decoder):
     )
     log_mixture = log_mixture.detach().float().cpu().numpy()
 
+    loss_logits = out.get("loss_logits")
+    endpoint_rows = (
+        None
+        if loss_logits is None
+        else (out["loss_mask"].sum(1).cumsum(0) - 1).tolist()
+    )
     for preview_index, (index, timestep) in enumerate(selected):
-        logits = out["next_step_logits"][index, timestep]
+        logits = (
+            loss_logits[endpoint_rows[index]]
+            if loss_logits is not None
+            else out["next_step_logits"][index, timestep]
+        )
         previews.append(
             {
                 "log_probs": logits.detach()

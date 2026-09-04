@@ -1,3 +1,4 @@
+from collections import OrderedDict
 import math
 import unittest
 from types import SimpleNamespace
@@ -19,11 +20,14 @@ from movebench.trajectories import (
 from steppy.data import (
     EvaluationSequenceDataset,
     HOUR_NS,
+    _continuous_item,
+    _continuous_predecessor,
     _continuous_record,
     _incoming_movement_metadata,
     collate_step_sequences,
     time_features,
 )
+from steppy.sequence import StepSequenceLayout
 
 
 def make_sequence_source(count=4, horizon_hours=1.0):
@@ -101,6 +105,16 @@ class TimeFeaturesTest(unittest.TestCase):
         torch.testing.assert_close(features[0], expected)
 
 
+class AttentionMaskCacheTest(unittest.TestCase):
+    def test_retains_all_production_sequence_lengths(self):
+        layout = StepSequenceLayout(prefix_len=3)
+        device = torch.device("cpu")
+        masks = [layout.attention_mask(length, device) for length in range(5, 197)]
+
+        for length, mask in zip(range(5, 197), masks):
+            self.assertIs(layout.attention_mask(length, device), mask)
+
+
 class TargetGridGeometryTest(unittest.TestCase):
     def test_final_grid_centers_map_to_row_major_indices(self):
         pixel_size_m = 10.0
@@ -153,12 +167,85 @@ def make_sequence_dataset(horizon_hours=1.0):
     dataset.horizon_ns = horizon_ns
     dataset.horizon_hours = horizon_hours
     dataset.sources = [source]
+    dataset._record_cache = OrderedDict()
     dataset.target_rows = [np.asarray([2], dtype=np.uint32)]
     dataset.cumulative_target_rows = np.asarray([1], dtype=np.int64)
     return dataset
 
 
 class IncomingMovementTest(unittest.TestCase):
+    def test_batched_geometry_is_bitwise_equivalent_to_one_step_calls(self):
+        source = make_sequence_source()
+        support_m = 5_000.0
+        records = [
+            _continuous_record(source, row, HOUR_NS, support_m)
+            for row in (1, 2)
+        ]
+        batched = _continuous_item(
+            source,
+            records,
+            horizon_ns=HOUR_NS,
+            support_m=support_m,
+            output_hw=(101, 101),
+        )
+        singles = [
+            _continuous_item(
+                source,
+                [record],
+                horizon_ns=HOUR_NS,
+                support_m=support_m,
+                output_hw=(101, 101),
+            )
+            for record in records
+        ]
+
+        for key in (
+            "target_loc_rowmajor",
+            "real_mask",
+            "time_features",
+            "next_location_features",
+            "movement_features",
+            "step_duration_features",
+        ):
+            expected = torch.cat([item[key] for item in singles])
+            self.assertTrue(torch.equal(batched[key], expected), key)
+        self.assertTrue(
+            torch.equal(batched["target_xy_m"], singles[-1]["target_xy_m"])
+        )
+
+    def test_evaluation_cache_is_bitwise_equivalent(self):
+        dataset = make_sequence_dataset()
+        dataset.sequence_len = 2
+        record = dataset.record(0)
+        source = dataset.sources[record.meta_idx]
+        support_m = source.support(dataset.horizon_hours)
+        window = []
+        while record is not None and len(window) < dataset.sequence_len:
+            window.append(record)
+            record = _continuous_predecessor(
+                source, record, dataset.horizon_ns, support_m
+            )
+        window.reverse()
+        expected = _continuous_item(
+            source,
+            window,
+            horizon_ns=dataset.horizon_ns,
+            support_m=support_m,
+            output_hw=dataset.output_hw,
+        )
+
+        actual = dataset[0]
+        cached = dataset[0]
+
+        self.assertEqual(expected.keys(), actual.keys())
+        for key, value in expected.items():
+            if torch.is_tensor(value):
+                self.assertTrue(torch.equal(actual[key], value), key)
+                self.assertTrue(torch.equal(cached[key], value), key)
+            else:
+                self.assertEqual(actual[key], value)
+                self.assertEqual(cached[key], value)
+
     def test_direct_backward_geometry_timing_and_validity(self):
         base = pd.Timestamp("2020-01-01")
         rows = [

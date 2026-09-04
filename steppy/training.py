@@ -97,7 +97,11 @@ def endpoint_grid_energy_loss(out, batch, output_hw):
     if (timesteps < 0).any():
         raise ValueError("energy loss requires one supervised endpoint per window")
     rows = torch.arange(len(timesteps), device=mask.device)
-    logits = out["next_step_logits"][rows, timesteps]
+    if "loss_logits" in out:
+        endpoint_rows = mask.sum(1).cumsum(0) - 1
+        logits = out["loss_logits"][endpoint_rows]
+    else:
+        logits = out["next_step_logits"][rows, timesteps]
     probs = torch.softmax(logits.double(), dim=-1).reshape(
         len(rows), *output_hw
     )
@@ -130,6 +134,7 @@ def forward_batch(
     loss_mask = real_mask.clone()
     if loss_last_n:
         loss_mask &= real_mask.cumsum(1) > real_mask.sum(1, True) - loss_last_n
+        batch_indices, timestep_indices = loss_mask.nonzero(as_tuple=True)
     target_loc_rowmajor = batch["target_loc_rowmajor"]
     if target_loc_rowmajor.ndim == 1:
         target_loc_rowmajor = target_loc_rowmajor[None, :].expand(B, -1)
@@ -140,24 +145,45 @@ def forward_batch(
         dtype=amp_dtype,
         enabled=use_amp,
     ):
-        out = model(batch, return_components=movement_wta_loss)
+        if loss_last_n:
+            out = model.forward_selected(
+                batch,
+                batch_indices,
+                timestep_indices,
+                return_components=movement_wta_loss,
+            )
+        else:
+            out = model(batch, return_components=movement_wta_loss)
         out["target_loc_rowmajor"] = target_loc_rowmajor
         out["loss_mask"] = loss_mask
         if movement_wta_loss:
-            target_log_probs = out["target_component_log_probs"][loss_mask]
+            target_log_probs = out["target_component_log_probs"]
+            log_mixture = out["log_mixture"]
+            if not loss_last_n:
+                target_log_probs = target_log_probs[loss_mask]
+                log_mixture = log_mixture[loss_mask]
             winners = target_log_probs.argmax(dim=1, keepdim=True)
             out["loss"] = -(
                 target_log_probs.gather(1, winners)
-                + out["log_mixture"][loss_mask].gather(1, winners)
+                + log_mixture.gather(1, winners)
             ).mean()
         else:
             loss_fn = F.nll_loss if isinstance(
                 model.decoder, MovementKernelDecoder
             ) else F.cross_entropy
-            out["loss"] = loss_fn(
-                out["next_step_logits"][loss_mask],
-                target_loc_rowmajor[loss_mask],
+            loss_logits = (
+                out["next_step_logits"]
+                if loss_last_n
+                else out["next_step_logits"][loss_mask]
             )
+            loss_targets = (
+                target_loc_rowmajor[batch_indices, timestep_indices]
+                if loss_last_n
+                else target_loc_rowmajor[loss_mask]
+            )
+            if loss_last_n:
+                out["loss_logits"] = loss_logits
+            out["loss"] = loss_fn(loss_logits, loss_targets)
     return out
 
 

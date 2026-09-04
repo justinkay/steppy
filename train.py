@@ -612,29 +612,31 @@ def main():
     )
 
     model.train()
-    data_start = timer(device) if args.timing_every else None
     while True:
+        next_step = global_step + 1
+        log_step = next_step == 1 or next_step % args.log_every == 0
+        timing_step = bool(
+            args.timing_every
+            and (next_step == 1 or next_step % args.timing_every == 0)
+        )
+        data_start = timer(device) if timing_step else None
         current_lr = scheduled_learning_rate(args, global_step)
         for group in optimizer.param_groups:
             group["lr"] = current_lr
         tasks = (task_schedule[global_step],) if task_schedule else train_datasets
         batches = {task: next(train_loader_iters[task]) for task in tasks}
         timings = {}
-        if args.timing_every:
+        if timing_step:
             t0 = timer(device)
             timings.update(
                 {"data_s": t0 - data_start, "forward_s": 0.0, "backward_s": 0.0}
             )
-        batch_timesteps = {
-            timescale: int(batch["real_mask"].sum(dim=1).max().item())
-            for timescale, batch in batches.items()
-        }
         train_losses = {}
         train_energy_losses = {}
         loss_timesteps = {}
         optimizer.zero_grad(set_to_none=True)
         for timescale, batch in batches.items():
-            if args.timing_every:
+            if timing_step:
                 forward_start = timer(device)
             out = forward_batch(
                 model,
@@ -644,7 +646,7 @@ def main():
                 loss_last_n=args.loss_last_n,
                 movement_wta_loss=args.movement_wta_loss,
             )
-            if args.timing_every:
+            if timing_step:
                 forward_end = timer(device)
                 timings["forward_s"] += forward_end - forward_start
             objective = out["loss"]
@@ -655,20 +657,18 @@ def main():
                     model_dataset.output_hw,
                 )
                 objective = objective + args.energy_loss_weight * energy_loss
-                train_energy_losses[timescale] = float(
-                    energy_loss.detach().cpu()
-                )
+                train_energy_losses[timescale] = energy_loss.detach()
             (objective / len(batches)).backward()
-            if args.timing_every:
+            if timing_step:
                 backward_end = timer(device)
                 timings["backward_s"] += backward_end - forward_end
-            train_losses[timescale] = float(out["loss"].detach().cpu())
-            loss_timesteps[timescale] = int(out["loss_mask"].sum().item())
+            train_losses[timescale] = out["loss"].detach()
+            loss_timesteps[timescale] = out["loss_mask"].sum()
 
         if args.grad_clip:
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
         optimizer.step()
-        if args.timing_every:
+        if timing_step:
             t4 = timer(device)
             timings["optim_s"] = t4 - backward_end
             timings["step_s"] = t4 - t0
@@ -679,12 +679,22 @@ def main():
                 ema_state = initialize_ema_state(model)
             elif ema_state is not None:
                 update_ema_state(ema_state, model, args.ema_alpha)
-        train_loss = sum(train_losses.values()) / len(train_losses)
-        log_step = global_step == 1 or global_step % args.log_every == 0
-        timing_step = args.timing_every and (
-            global_step == 1 or global_step % args.timing_every == 0
-        )
         if log_step or timing_step:
+            train_losses = {
+                key: float(value.cpu()) for key, value in train_losses.items()
+            }
+            train_energy_losses = {
+                key: float(value.cpu())
+                for key, value in train_energy_losses.items()
+            }
+            batch_timesteps = {
+                timescale: int(batch["real_mask"].sum(dim=1).max().item())
+                for timescale, batch in batches.items()
+            }
+            loss_timesteps = {
+                key: int(value.item()) for key, value in loss_timesteps.items()
+            }
+            train_loss = sum(train_losses.values()) / len(train_losses)
             row = {
                 "split": "train",
                 "step": global_step,
@@ -730,8 +740,6 @@ def main():
                     )
             append_jsonl(metrics_path, row)
             print(row)
-        if args.timing_every:
-            data_start = timer(device)
 
         if wandb_run and (log_step or timing_step):
             if continuous:
