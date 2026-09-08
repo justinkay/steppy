@@ -13,6 +13,10 @@ RUNS_DIR = Path("runs")
 WANDB_ENTITY = "justinkay"
 WANDB_PROJECT = "steppy3"
 VALIDATION_MANIFEST = "fixed_validation_v5.json"
+MODEL_CONFIG = (
+    Path(__file__).resolve().parents[1]
+    / "configs/models/movement-only-continuous-unified.yaml"
+)
 
 STUDY_SELECTION = "all"
 TIMESCALES = tuple(MOVEMENT_TIMESCALES)
@@ -39,14 +43,15 @@ NUM_CATEGORICAL_FILTERS = 2
 MOVEMENT_FILTER_BANK = ("gamma/von_mises=16",)
 MOVEMENT_WTA_LOSS = False
 MOVEMENT_CONTINUOUS_PDF = False
-MOVEMENT_LENGTH_UNITS = "pixels"
-MOVEMENT_LENGTH_PARAMETERIZATION = "softplus"
+MOVEMENT_LENGTH_UNITS = "meters"
+MOVEMENT_LENGTH_PARAMETERIZATION = "log-mean"
 N_LAYERS = 4
 N_HEADS = 12
 MLP_RATIO = 4
 DROPOUT = 0.1
 LR = 2.5e-5
 WEIGHT_DECAY = 0.01
+EMA_ALPHA = 0.999
 LOG_EVERY = 50
 TIMING_EVERY = 50
 VAL_EVERY = 1250

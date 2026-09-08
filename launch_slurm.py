@@ -27,7 +27,7 @@ def parse_args():
         type=Path,
         default=Path("configs/slurm/shared-val.yaml"),
     )
-    parser.add_argument("--job-name", default="steppy2")
+    parser.add_argument("--job-name")
     parser.add_argument("--run-root", type=Path, default=Path("runs/slurm"))
     parser.add_argument(
         "--timescales",
@@ -38,11 +38,22 @@ def parse_args():
     models = parser.add_mutually_exclusive_group()
     models.add_argument("--unified", action="store_true")
     models.add_argument("--weighted-unified", action="store_true")
-    models.add_argument("--continuous-unified", action="store_true")
+    models.add_argument(
+        "--continuous-unified",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Train one model over continuous horizons (default).",
+    )
     parser.add_argument("--fresh", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("train_args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if args.continuous_unified is None:
+        args.continuous_unified = not (args.unified or args.weighted_unified)
+    if args.job_name is None:
+        args.job_name = (
+            "steppy2-meters-logmean" if args.continuous_unified else "steppy2"
+        )
     if args.train_args[:1] == ["--"]:
         args.train_args = args.train_args[1:]
     return args
@@ -174,7 +185,7 @@ def main():
                     raise SystemExit(f"run dir exists but has no checkpoint: {run_dir}")
         train_args.append("--resume-latest")
         model_config = (
-            "movement-only-continuous-unified.yaml"
+            defaults.MODEL_CONFIG.name
             if continuous
             else "movement-only-unified-weighted.yaml"
             if weighted

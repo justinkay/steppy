@@ -63,16 +63,18 @@ def parse_task_step(value):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Train Steppy.")
-    parser.add_argument("--model-config", type=Path)
+    parser.add_argument(
+        "--model-config",
+        type=Path,
+        help="Defaults to the continuous model preset when no horizon is specified.",
+    )
     parser.add_argument("--studies", default=defaults.STUDY_SELECTION)
     parser.add_argument("--train-dataset", type=Path, default=defaults.TRAIN_DATASET)
     parser.add_argument(
         "--evaluation-dataset", type=Path, default=defaults.EVALUATION_DATASET
     )
     timescale = parser.add_mutually_exclusive_group()
-    timescale.add_argument(
-        "--timescale", type=parse_movement_timescale, default=defaults.TIMESCALE
-    )
+    timescale.add_argument("--timescale", type=parse_movement_timescale)
     timescale.add_argument(
         "--timescales", nargs="+", type=parse_movement_timescale, default=None
     )
@@ -146,7 +148,7 @@ def parse_args(argv=None):
     parser.add_argument("--warmup-steps", type=int, default=0)
     parser.add_argument("--lr-decay-start", type=int, default=0)
     parser.add_argument("--min-lr-ratio", type=float, default=0.05)
-    parser.add_argument("--ema-alpha", type=float, default=0.0)
+    parser.add_argument("--ema-alpha", type=float, default=defaults.EMA_ALPHA)
     parser.add_argument("--ema-start-step", type=int, default=0)
     parser.add_argument("--weight-decay", type=float, default=defaults.WEIGHT_DECAY)
     parser.add_argument(
@@ -219,15 +221,24 @@ def parse_args(argv=None):
     parser.add_argument("--wandb-visualizations", action="store_true")
     parser.add_argument("--smoke", action="store_true")
     config_args, _ = parser.parse_known_args(argv)
+    if not (
+        config_args.model_config or config_args.timescale or config_args.timescales
+    ):
+        config_args.model_config = defaults.MODEL_CONFIG
+        parser.set_defaults(model_config=config_args.model_config)
     if config_args.model_config:
         model_defaults = yaml.safe_load(config_args.model_config.read_text())
         parser.set_defaults(
             **{key.lower(): value for key, value in model_defaults.items()}
         )
     configured_args, _ = parser.parse_known_args(argv)
+    if configured_args.smoke:
+        parser.set_defaults(max_steps=1)
     if not configured_args.timescales:
+        selected_timescale = configured_args.timescale or defaults.TIMESCALE
         parser.set_defaults(
-            **defaults.TIMESCALE_DEFAULTS.get(configured_args.timescale, {})
+            timescale=selected_timescale,
+            **defaults.TIMESCALE_DEFAULTS.get(selected_timescale, {}),
         )
     return parser.parse_args(argv)
 
@@ -477,7 +488,7 @@ def main():
             raise ValueError(
                 "--movement-continuous-pdf is incompatible with --energy-loss-weight"
             )
-    if args.decoder != "movement" and (
+    if checkpoint is None and args.decoder != "movement" and (
         args.movement_length_units != defaults.MOVEMENT_LENGTH_UNITS
         or args.movement_length_parameterization
         != defaults.MOVEMENT_LENGTH_PARAMETERIZATION

@@ -369,7 +369,8 @@ def _continuous_record(source, start, horizon_ns, support_m):
     )
 
 
-def _records_ending_at(source, end, horizon_ns, support_m):
+def _best_record_ending_at(source, end, horizon_ns, support_m):
+    """Return the best valid predecessor ending at this row."""
     end_time = int(source.timestamps_ns[end])
     burst_start = int(source.burst_starts[end])
     times = source.timestamps_ns[burst_start:end]
@@ -384,26 +385,51 @@ def _records_ending_at(source, end, horizon_ns, support_m):
 
     first = bisect_left(rows, end, key=future_index)
     last = bisect_right(rows, end, key=future_index)
-    records = []
-    for row_idx in rows[first:last]:
-        record = _continuous_record(
-            source, row_idx, horizon_ns, support_m
-        )
-        if (
-            record is not None
-            and record.point_id_end == int(source.point_ids[end])
-            and record.timestamp_end_ns == end_time
+    start, stop = start + first, start + last
+    target = end_time - horizon_ns
+    times = source.timestamps_ns
+    right = start + int(
+        np.searchsorted(times[start:stop], target, side="left")
+    )
+    left_stop = right
+
+    # Prefer closest duration, then later start, then smaller point ID.
+    # Compiled rows are sorted by timestamp and point ID.
+    while left_stop > start or right < stop:
+        if right < stop and (
+            left_stop == start
+            or int(times[right]) - target
+            <= target - int(times[left_stop - 1])
         ):
-            records.append(record)
-    return records
+            candidates = range(right, right + 1)
+            right += 1
+        else:
+            # Visit equal timestamps in ascending point-ID order.
+            left = start + int(
+                np.searchsorted(
+                    times[start:left_stop],
+                    times[left_stop - 1],
+                    side="left",
+                )
+            )
+            candidates = range(left, left_stop)
+            left_stop = left
+
+        for row_idx in candidates:
+            record = _continuous_record(
+                source, row_idx, horizon_ns, support_m
+            )
+            if record is not None:
+                return record
+    return None
 
 
 def _continuous_predecessor(source, record, horizon_ns, support_m):
-    exact = _records_ending_at(
+    exact = _best_record_ending_at(
         source, record.row_idx, horizon_ns, support_m
     )
-    if exact:
-        return _choose_record(exact, horizon_ns)
+    if exact is not None:
+        return exact
 
     individual_start = int(source.individual_starts[record.row_idx])
     individual_times = source.timestamps_ns[
@@ -422,9 +448,11 @@ def _continuous_predecessor(source, record, horizon_ns, support_m):
             candidates = {
                 candidate
                 for end in range(left, right)
-                for candidate in _records_ending_at(
-                    source, end, horizon_ns, support_m
-                )
+                if (
+                    candidate := _best_record_ending_at(
+                        source, end, horizon_ns, support_m
+                    )
+                ) is not None
             }
             if candidates:
                 return _choose_record(candidates, horizon_ns)
