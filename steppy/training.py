@@ -20,6 +20,7 @@ from steppy.model import (
     build_transformer_encoder,
 )
 from steppy.sequence import StepSequenceBuilder, StepSequenceLayout
+from steppy.taxonomy import TAXONOMY_RANKS
 
 
 CHECKPOINT_VERSION = 12
@@ -42,8 +43,10 @@ def build_model(dataset, taxonomy, args, device):
     height, width = dataset.output_hw
     hidden_dim = MODEL_DIM
     horizon_conditioning = bool(getattr(args, "timescales", None))
+    taxon_rank_tokens = getattr(args, "taxon_rank_tokens", False)
+    taxon_tokens = len(TAXONOMY_RANKS) if taxon_rank_tokens else 1
     layout = StepSequenceLayout(
-        prefix_len=3 if horizon_conditioning else 2,
+        prefix_len=taxon_tokens + 1 + int(horizon_conditioning),
     )
     sequence_builder = StepSequenceBuilder(
         d_model=hidden_dim,
@@ -53,6 +56,7 @@ def build_model(dataset, taxonomy, args, device):
         num_taxonomy_nodes=taxonomy.num_nodes,
         next_location_encoding=args.next_location_encoding,
         horizon_conditioning=horizon_conditioning,
+        taxon_rank_tokens=taxon_rank_tokens,
     )
 
     classifier_weight = (
@@ -87,6 +91,7 @@ def build_model(dataset, taxonomy, args, device):
         n_layers=args.n_layers,
         mlp_ratio=args.mlp_ratio,
         dropout=args.dropout,
+        spatial_position_encoding=getattr(args, "spatial_position_encoding", "none"),
     )
     backbone = TrajectoryBackbone(sequence_builder, transformer)
 

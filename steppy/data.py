@@ -467,6 +467,7 @@ def _continuous_item(
     horizon_ns,
     support_m,
     output_hw,
+    spatial_positions=False,
 ):
     n = len(window)
     pixel_size_m = 2.0 * support_m / (output_hw[1] - 1.0)
@@ -595,7 +596,7 @@ def _continuous_item(
         taxon_name.append(source.taxon_name(start))
 
     first = window[0].row_idx
-    return {
+    item = {
         "target_loc_rowmajor": target_loc_rowmajor,
         "target_movement_features": target_movement_features,
         "target_xy_m": target_xy_m,
@@ -620,6 +621,12 @@ def _continuous_item(
         "individual_id": individual_id,
         "taxon_name": taxon_name,
     }
+    if spatial_positions:
+        rows = np.stack((starts, ends), axis=-1)
+        item["step_lonlat"] = np.stack(
+            (source.longitudes[rows], source.latitudes[rows]), axis=-1
+        )
+    return item
 
 
 class EvaluationSequenceDataset(Dataset):
@@ -633,7 +640,9 @@ class EvaluationSequenceDataset(Dataset):
         sources,
         target_rows,
         allow_empty=False,
+        spatial_positions=False,
     ):
+        self.spatial_positions = spatial_positions
         self.sequence_len = int(sequence_len)
         self.step_spec = resolve_movement_timescale(timescale_key)
         self.output_hw = self.step_spec.output_hw
@@ -698,6 +707,7 @@ class EvaluationSequenceDataset(Dataset):
                     horizon_ns=self.horizon_ns,
                     support_m=support_m,
                     output_hw=self.output_hw,
+                    spatial_positions=self.spatial_positions,
                 )
                 cached = predecessor, item
                 self._record_cache[key] = cached
@@ -709,7 +719,7 @@ class EvaluationSequenceDataset(Dataset):
             items.append(item)
             record = predecessor
         items.reverse()
-        return {
+        item = {
             "target_loc_rowmajor": torch.cat(
                 [item["target_loc_rowmajor"] for item in items]
             ),
@@ -736,6 +746,11 @@ class EvaluationSequenceDataset(Dataset):
             "individual_id": [item["individual_id"][0] for item in items],
             "taxon_name": [item["taxon_name"][0] for item in items],
         }
+        if self.spatial_positions:
+            item["step_lonlat"] = np.concatenate(
+                [entry["step_lonlat"] for entry in items]
+            )
+        return item
 
 
 class LazyBatchDataset(Dataset):
@@ -754,6 +769,7 @@ class LazyBatchDataset(Dataset):
         max_steps,
         seed,
         fixed_horizon_hours=None,
+        spatial_positions=False,
     ):
         self.output_hw = resolve_movement_timescale("1h").output_hw
         self.sources = list(sources)
@@ -787,6 +803,7 @@ class LazyBatchDataset(Dataset):
             max_steps=max_steps,
             seed=seed,
             fixed_horizon_hours=fixed_support,
+            spatial_positions=spatial_positions,
         )
 
     def configure(
@@ -801,7 +818,9 @@ class LazyBatchDataset(Dataset):
         max_steps,
         seed,
         fixed_horizon_hours=None,
+        spatial_positions=False,
     ):
+        self.spatial_positions = spatial_positions
         self.batch_size = int(batch_size)
         self.sequence_len = int(sequence_len)
         self.horizon_min_hours = float(horizon_min_hours)
@@ -872,6 +891,7 @@ class LazyBatchDataset(Dataset):
                     horizon_ns=horizon_ns,
                     support_m=support_m,
                     output_hw=self.output_hw,
+                    spatial_positions=self.spatial_positions,
                 )
             )
 
@@ -932,6 +952,7 @@ def load_training_dataset(args, taxonomy):
         max_steps=args.max_steps,
         seed=args.seed,
         fixed_horizon_hours=fixed_horizon_hours,
+        spatial_positions=getattr(args, "spatial_position_encoding", "none") != "none",
     )
 
 
@@ -969,6 +990,7 @@ def load_evaluation_dataset(args, taxonomy, split, allow_empty=False):
         sources=sources,
         target_rows=target_rows,
         allow_empty=allow_empty,
+        spatial_positions=getattr(args, "spatial_position_encoding", "none") != "none",
     )
 
 
@@ -986,6 +1008,17 @@ def collate_step_sequences(items):
         key: pad_sequence([item[key] for item in items], batch_first=True)
         for key in time_keys
     }
+    if "step_lonlat" in items[0]:
+        positions = []
+        for item in items:
+            lonlat = item["step_lonlat"]
+            # A common WGS84 AEQD frame anchored at the first known starting point.
+            # Construct after assembling the window, including across sampling gaps.
+            east, north = local_xy_m_from_lonlat(
+                *lonlat[0, 0], lonlat[..., 0], lonlat[..., 1]
+            )
+            positions.append(torch.from_numpy(np.stack((east, north), axis=-1)))
+        batch["step_positions_m"] = pad_sequence(positions, batch_first=True)
     max_len = batch["real_mask"].shape[1]
     batch["taxon_node_ids"] = torch.stack([item["taxon_node_ids"] for item in items])
     batch["target_xy_m"] = torch.stack([item["target_xy_m"] for item in items])

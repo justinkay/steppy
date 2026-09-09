@@ -118,6 +118,11 @@ def parse_args(argv=None):
         "--validation-manifest", default=defaults.VALIDATION_MANIFEST
     )
     parser.add_argument("--taxonomy-csv", type=Path, default=defaults.TAXONOMY_CSV)
+    parser.add_argument(
+        "--taxon-rank-tokens",
+        action="store_true",
+        help="Use one taxonomy prefix token per rank instead of averaging ranks.",
+    )
     parser.add_argument("--sequence-len", type=int, default=defaults.SEQUENCE_LEN)
     parser.add_argument("--batch-size", type=int, default=defaults.BATCH_SIZE)
     parser.add_argument("--study-sampling-alpha", type=float, default=1.0)
@@ -200,6 +205,12 @@ def parse_args(argv=None):
     parser.add_argument("--loss-last-n", type=int, default=0)
     parser.add_argument("--n-layers", type=int, default=defaults.N_LAYERS)
     parser.add_argument("--n-heads", type=int, default=defaults.N_HEADS)
+    parser.add_argument(
+        "--spatial-position-encoding",
+        choices=("none", "bias", "rope"),
+        default="none",
+        help="Encode relative spatial positions in attention, using grid-pixel units.",
+    )
     parser.add_argument("--mlp-ratio", type=float, default=defaults.MLP_RATIO)
     parser.add_argument("--dropout", type=float, default=defaults.DROPOUT)
     parser.add_argument("--grad-clip", type=float, default=defaults.GRAD_CLIP)

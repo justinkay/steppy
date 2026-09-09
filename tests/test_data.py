@@ -162,6 +162,7 @@ def make_sequence_dataset(horizon_hours=1.0):
     horizon_ns = round(horizon_hours * HOUR_NS)
     record = _continuous_record(source, 2, horizon_ns, 5_000.0)
     dataset = object.__new__(EvaluationSequenceDataset)
+    dataset.spatial_positions = False
     dataset.sequence_len = 1
     dataset.output_hw = (101, 101)
     dataset.horizon_ns = horizon_ns

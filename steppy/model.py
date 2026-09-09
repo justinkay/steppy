@@ -1,5 +1,6 @@
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from einops import rearrange
 
 from steppy.decoder import DecoderFeatures
@@ -15,6 +16,7 @@ def build_transformer_encoder(
     n_layers,
     mlp_ratio,
     dropout=0.1,
+    spatial_position_encoding="none",
 ):
     encoder_layer = nn.TransformerEncoderLayer(
         d_model=d_model,
@@ -25,11 +27,86 @@ def build_transformer_encoder(
         batch_first=True,
         norm_first=True,
     )
-    return nn.TransformerEncoder(
-        encoder_layer,
-        num_layers=n_layers,
-        norm=nn.LayerNorm(d_model),
+    kwargs = dict(num_layers=n_layers, norm=nn.LayerNorm(d_model))
+    if spatial_position_encoding == "none":
+        return nn.TransformerEncoder(encoder_layer, **kwargs)
+    return SpatialTransformerEncoder(
+        encoder_layer, encoding=spatial_position_encoding, **kwargs
     )
+
+
+def apply_spatial_rope(x, cos, sin):
+    even, odd = x[..., ::2], x[..., 1::2]
+    return torch.stack(
+        (even * cos - odd * sin, even * sin + odd * cos), dim=-1
+    ).flatten(-2)
+
+
+class SpatialTransformerEncoder(nn.TransformerEncoder):
+    """Continuous relative bias or axial 2D RoPE, alongside temporal embeddings."""
+
+    def __init__(self, encoder_layer, *, encoding, **kwargs):
+        super().__init__(encoder_layer, **kwargs)
+        self.encoding = encoding
+        self.n_heads = encoder_layer.self_attn.num_heads
+        head_dim = encoder_layer.self_attn.head_dim
+        if encoding == "bias":
+            self.spatial_bias = nn.Sequential(
+                nn.Linear(2, 32), nn.GELU(), nn.Linear(32, self.n_heads)
+            )
+            nn.init.zeros_(self.spatial_bias[-1].weight)
+            nn.init.zeros_(self.spatial_bias[-1].bias)
+        else:
+            if head_dim % 4:
+                raise ValueError("2D RoPE requires head dimension divisible by 4")
+            self.register_buffer(
+                "spatial_frequencies",
+                10000.0 ** (-torch.arange(0, head_dim, 4).float() / head_dim),
+                persistent=False,
+            )
+
+    def forward(self, src, *, mask, positions, prefix_len):
+        # Positions use the prediction grid's pixels in a common geographic frame.
+        if self.encoding == "bias":
+            relative = positions[:, None, :, :] - positions[:, :, None, :]
+            relative = relative.sign() * relative.abs().log1p()
+            bias = self.spatial_bias(relative).permute(0, 3, 1, 2)
+            bias = F.pad(bias, (prefix_len, 0, prefix_len, 0))
+            bias = bias.masked_fill(mask, float("-inf")).flatten(0, 1)
+        else:
+            # Global prefix tokens remain unrotated. The frame origin is causal.
+            positions = F.pad(positions, (0, 0, prefix_len, 0))
+            angles = (positions[..., None] * self.spatial_frequencies).flatten(-2)
+            cos, sin = angles.cos()[:, None], angles.sin()[:, None]
+            allowed = ~mask  # SDPA uses True for allowed attention.
+
+        batch_size, length, width = src.shape
+        hidden = src
+        for layer in self.layers:
+            x = layer.norm1(hidden)
+            if self.encoding == "bias":
+                # EncoderLayer's fused inference path treats float biases as masks.
+                attended = layer.self_attn(
+                    x, x, x, attn_mask=bias, need_weights=False
+                )[0]
+            else:
+                qkv = F.linear(
+                    x, layer.self_attn.in_proj_weight, layer.self_attn.in_proj_bias
+                )
+                q, k, v = qkv.reshape(
+                    batch_size, length, 3, self.n_heads, -1
+                ).permute(2, 0, 3, 1, 4).unbind(0)
+                q = apply_spatial_rope(q, cos.to(q.dtype), sin.to(q.dtype))
+                k = apply_spatial_rope(k, cos.to(k.dtype), sin.to(k.dtype))
+                attended = F.scaled_dot_product_attention(
+                    q, k, v, attn_mask=allowed,
+                    dropout_p=layer.self_attn.dropout if self.training else 0.0,
+                )
+                attended = attended.transpose(1, 2).reshape(batch_size, length, width)
+                attended = layer.self_attn.out_proj(attended)
+            hidden = hidden + layer.dropout1(attended)
+            hidden = hidden + layer._ff_block(layer.norm2(hidden))
+        return self.norm(hidden)
 
 
 def _sequence_inputs(batch):
@@ -59,11 +136,17 @@ class TrajectoryBackbone(nn.Module):
             **_sequence_inputs(batch),
         )
         num_timesteps = self.layout.num_timesteps(sequence.shape[1])
-        hidden = self.transformer(
-            sequence,
-            mask=self.layout.attention_mask(num_timesteps, sequence.device),
-            is_causal=False,
-        )
+        mask = self.layout.attention_mask(num_timesteps, sequence.device)
+        if isinstance(self.transformer, SpatialTransformerEncoder):
+            start, end = batch["step_positions_m"].float().unbind(dim=2)
+            positions = torch.stack((start, start, start, end), dim=2).flatten(1, 2)
+            positions = positions / batch["scale_features"].exp()[:, None, :]
+            hidden = self.transformer(
+                sequence, mask=mask, positions=positions,
+                prefix_len=self.layout.PREFIX_LEN,
+            )
+        else:
+            hidden = self.transformer(sequence, mask=mask, is_causal=False)
         return hidden[
             :,
             self.layout.step_query_positions(num_timesteps, hidden.device),

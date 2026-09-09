@@ -73,8 +73,11 @@ class StepSequenceLayout:
 
 
 class HierarchicalTaxonEmbedding(nn.Module):
-    def __init__(self, num_taxonomy_nodes, d_taxon, d_model, num_ranks=7):
+    def __init__(
+        self, num_taxonomy_nodes, d_taxon, d_model, num_ranks=7, rank_tokens=False
+    ):
         super().__init__()
+        self.rank_tokens = rank_tokens
         self.node_embed = nn.Embedding(num_taxonomy_nodes, d_taxon, padding_idx=0)
         self.rank_embed = nn.Embedding(num_ranks, d_taxon)
         self.depth_embed = nn.Embedding(num_ranks + 1, d_taxon)
@@ -93,6 +96,10 @@ class HierarchicalTaxonEmbedding(nn.Module):
         rank_vecs = self.node_embed(node_ids) + self.rank_embed(rank_ids)
         masked_rank_vecs = rank_vecs * known_mask.unsqueeze(-1).to(rank_vecs.dtype)
         known_count = known_mask.sum(dim=-1).clamp_min(1)
+        if self.rank_tokens:
+            return self.proj(
+                rank_vecs + self.depth_embed(known_count)[:, None, :]
+            )
         taxon_vec = masked_rank_vecs.sum(dim=-2) / known_count.unsqueeze(-1)
         taxon_vec = taxon_vec + self.depth_embed(known_count)
         return self.proj(taxon_vec)
@@ -118,6 +125,7 @@ class StepSequenceBuilder(nn.Module):
         num_taxonomy_nodes,
         next_location_encoding,
         horizon_conditioning=False,
+        taxon_rank_tokens=False,
     ):
         super().__init__()
         mask_h, mask_w = mask_hw
@@ -135,6 +143,7 @@ class StepSequenceBuilder(nn.Module):
             num_taxonomy_nodes,
             d_taxon=128,
             d_model=d_model,
+            rank_tokens=taxon_rank_tokens,
         )
         self.scale_proj = nn.Linear(1, d_model)
         if self.horizon_conditioning:
@@ -169,10 +178,12 @@ class StepSequenceBuilder(nn.Module):
         time_ids = torch.arange(T, device=device)
         token_time = self.position_embed(time_ids)[None, :, None, :]
 
-        taxon_embeds = (
-            self.taxon_embedder(taxon_node_ids)
-            + self.type_embed(torch.full((B,), self.TAXON, device=device))
-        )[:, None, :]
+        taxon_embeds = self.taxon_embedder(taxon_node_ids)
+        if not self.taxon_embedder.rank_tokens:
+            taxon_embeds = taxon_embeds[:, None, :]
+        taxon_embeds = taxon_embeds + self.type_embed(
+            torch.full((B, 1), self.TAXON, device=device)
+        )
         scale_embeds = (
             self.scale_proj(scale_features.float())
             + self.type_embed(torch.full((B,), self.SCALE, device=device))

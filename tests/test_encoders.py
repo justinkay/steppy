@@ -17,7 +17,11 @@ from steppy.model import (
     TrajectoryBackbone,
     build_transformer_encoder,
 )
-from steppy.sequence import StepSequenceBuilder, StepSequenceLayout
+from steppy.sequence import (
+    HierarchicalTaxonEmbedding,
+    StepSequenceBuilder,
+    StepSequenceLayout,
+)
 from steppy.training import (
     CHECKPOINT_VERSION,
     build_model,
@@ -96,15 +100,23 @@ def make_batch(output_hw, *, batch_size=1, timesteps=2):
 
 
 def make_sequence_builder(
-    d_model=32, timesteps=3, next_location_encoding="movement"
+    d_model=32,
+    timesteps=3,
+    next_location_encoding="movement",
+    taxon_rank_tokens=False,
+    horizon_conditioning=False,
 ):
     return StepSequenceBuilder(
         d_model=d_model,
-        layout=StepSequenceLayout(),
+        layout=StepSequenceLayout(
+            prefix_len=(7 if taxon_rank_tokens else 1) + 1 + int(horizon_conditioning)
+        ),
         mask_hw=(17, 17),
         max_timesteps=timesteps,
         num_taxonomy_nodes=8,
         next_location_encoding=next_location_encoding,
+        taxon_rank_tokens=taxon_rank_tokens,
+        horizon_conditioning=horizon_conditioning,
     ).eval()
 
 
@@ -156,10 +168,12 @@ class EncoderIntegrationTest(unittest.TestCase):
         for table in ("loc_token", "loc_row", "loc_col"):
             self.assertIn(f"{table}_embed.weight", state)
 
-    def _assert_trajectory_causality(self, encoding):
+    def _assert_trajectory_causality(self, encoding, taxon_rank_tokens):
         torch.manual_seed(0)
         builder = make_sequence_builder(
-            next_location_encoding=encoding
+            next_location_encoding=encoding,
+            taxon_rank_tokens=taxon_rank_tokens,
+            horizon_conditioning=True,
         )
         backbone = TrajectoryBackbone(
             builder,
@@ -237,41 +251,131 @@ class EncoderIntegrationTest(unittest.TestCase):
 
     def test_trajectory_causality(self):
         for encoding in ("movement", "categorical"):
-            with self.subTest(encoding=encoding):
-                self._assert_trajectory_causality(encoding)
+            for rank_tokens in (False, True):
+                with self.subTest(encoding=encoding, rank_tokens=rank_tokens):
+                    self._assert_trajectory_causality(encoding, rank_tokens)
 
     def test_unified_horizon_token_conditions_queries_and_trains(self):
-        dataset = SimpleNamespace(output_hw=(9, 9))
-        args = make_args("movement", sequence_len=4)
-        args.timescales = ["1h", "12h", "1d", "7d"]
-        args.sequence_lens = {"1h": 4, "12h": 3, "1d": 2, "7d": 1}
-        model = build_model(dataset, FakeTaxonomy(), args, torch.device("cpu"))
-        model.eval()
-        batch = make_batch(
-            (9, 9), batch_size=2, timesteps=3
-        )
+        for rank_tokens in (False, True):
+            with self.subTest(rank_tokens=rank_tokens):
+                dataset = SimpleNamespace(output_hw=(9, 9))
+                args = make_args("movement", sequence_len=4)
+                args.taxon_rank_tokens = rank_tokens
+                args.timescales = ["1h", "12h", "1d", "7d"]
+                args.sequence_lens = {"1h": 4, "12h": 3, "1d": 2, "7d": 1}
+                model = build_model(
+                    dataset, FakeTaxonomy(), args, torch.device("cpu")
+                )
+                model.eval()
+                batch = make_batch(
+                    (9, 9), batch_size=2, timesteps=3
+                )
 
-        self.assertEqual(model.layout.PREFIX_LEN, 3)
-        self.assertEqual(model.layout.sequence_length(3), 15)
+                prefix_len = 9 if rank_tokens else 3
+                self.assertEqual(model.layout.PREFIX_LEN, prefix_len)
+                self.assertEqual(model.layout.sequence_length(3), prefix_len + 12)
+                torch.testing.assert_close(
+                    model.layout.step_query_positions(3, torch.device("cpu")),
+                    torch.tensor([2, 6, 10]) + prefix_len,
+                )
+                builder = model.backbone.sequence_builder
+                self.assertEqual(builder.type_embed.num_embeddings, 8)
+                self.assertTrue(builder.horizon_conditioning)
+                mask = model.layout.attention_mask(3, torch.device("cpu"))
+                self.assertFalse(mask[:prefix_len, :prefix_len].any())
+                self.assertTrue(mask[:prefix_len, prefix_len:].all())
+                batch["taxon_node_ids"] = torch.tensor(
+                    [[1, 2, 3, 4, 5, 6, 7], [1, 2, 3, 4, 5, 0, 0]]
+                )
+
+                with torch.no_grad():
+                    one_hour = model(batch)["query_hidden"].clone()
+                    batch["horizon_features"].fill_(math.log(168.0))
+                    seven_day = model(batch)["query_hidden"]
+                self.assertGreater(float((one_hour - seven_day).abs().max()), 0)
+
+                out = forward_batch(model, batch, torch.device("cpu"))
+                out["loss"].backward()
+                gradient = builder.horizon_proj.weight.grad
+                self.assertTrue(torch.isfinite(gradient).all())
+                self.assertGreater(float(gradient.abs().sum()), 0)
+                for table in (
+                    builder.taxon_embedder.node_embed,
+                    builder.taxon_embedder.rank_embed,
+                ):
+                    self.assertTrue(torch.isfinite(table.weight.grad).all())
+                    gradients = table.weight.grad
+                    if table.padding_idx == 0:
+                        self.assertEqual(float(gradients[0].abs().sum()), 0)
+                        gradients = gradients[1:]
+                    self.assertTrue((gradients.abs().sum(dim=-1) > 0).all())
+
+    def test_rank_tokens_preserve_separate_rank_information_and_parameters(self):
+        torch.manual_seed(0)
+        averaged = HierarchicalTaxonEmbedding(9, 16, 32)
+        torch.manual_seed(0)
+        ranked = HierarchicalTaxonEmbedding(9, 16, 32, rank_tokens=True)
         torch.testing.assert_close(
-            model.layout.step_query_positions(3, torch.device("cpu")),
-            torch.tensor([5, 9, 13]),
+            averaged.state_dict(), ranked.state_dict(), rtol=0, atol=0
         )
-        builder = model.backbone.sequence_builder
-        self.assertEqual(builder.type_embed.num_embeddings, 8)
-        self.assertTrue(builder.horizon_conditioning)
+        node_ids = torch.arange(1, 8)[None, :]
+        original = ranked(node_ids)
+        self.assertEqual(original.shape, (1, 7, 32))
+        for rank in range(7):
+            changed_ids = node_ids.clone()
+            changed_ids[0, rank] = 8
+            changed = ranked(changed_ids)
+            changed_tokens = (original != changed).any(dim=-1)
+            self.assertEqual(changed_tokens.nonzero().tolist(), [[0, rank]])
+        unknown = ranked(torch.zeros_like(node_ids))
+        self.assertTrue(torch.isfinite(unknown).all())
+        self.assertEqual(torch.unique(unknown[0], dim=0).shape[0], 7)
 
-        with torch.no_grad():
-            one_hour = model(batch)["query_hidden"].clone()
-            batch["horizon_features"].fill_(math.log(168.0))
-            seven_day = model(batch)["query_hidden"]
-        self.assertGreater(float((one_hour - seven_day).abs().max()), 0)
-
-        out = forward_batch(model, batch, torch.device("cpu"))
-        out["loss"].backward()
-        gradient = builder.horizon_proj.weight.grad
-        self.assertTrue(torch.isfinite(gradient).all())
-        self.assertGreater(float(gradient.abs().sum()), 0)
+    def test_rank_token_checkpoint_restores_layout_and_predictions(self):
+        dataset = SimpleNamespace(output_hw=(9, 9))
+        taxonomy = FakeTaxonomy()
+        args = make_args("movement")
+        args.timescales = ["1h", "12h", "1d", "7d"]
+        args.taxon_rank_tokens = True
+        device = torch.device("cpu")
+        model = build_model(dataset, taxonomy, args, device).eval()
+        optimizer = torch.optim.SGD(model.parameters(), lr=1e-3)
+        batch = make_batch((9, 9))
+        batch["taxon_node_ids"] = torch.arange(1, 8)[None, :]
+        ema_state = {key: value.clone() for key, value in model.state_dict().items()}
+        ema_state[
+            "backbone.sequence_builder.taxon_embedder.node_embed.weight"
+        ].add_(0.25)
+        with tempfile.TemporaryDirectory() as directory:
+            path = f"{directory}/rank_tokens.pt"
+            save_checkpoint(
+                path,
+                model,
+                optimizer,
+                taxonomy,
+                vars(args),
+                step=1,
+                train_dataset_size=1,
+                ema_model=ema_state,
+            )
+            _, checkpoint = load_checkpoint(path)
+            self.assertTrue(checkpoint["config"]["taxon_rank_tokens"])
+            restored = build_model(
+                dataset, taxonomy, SimpleNamespace(**checkpoint["config"]), device
+            ).eval()
+            self.assertEqual(restored.layout.PREFIX_LEN, 9)
+            for use_ema in (False, True):
+                with self.subTest(use_ema=use_ema), torch.no_grad():
+                    restore_checkpoint(checkpoint, restored, use_ema=use_ema)
+                    model.load_state_dict(
+                        ema_state if use_ema else checkpoint["model"]
+                    )
+                    torch.testing.assert_close(
+                        restored(batch)["next_step_logits"],
+                        model(batch)["next_step_logits"],
+                        rtol=0,
+                        atol=0,
+                    )
 
     def test_movement_forward_batch_trains_every_timestep(self):
         dataset = SimpleNamespace(
