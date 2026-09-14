@@ -12,6 +12,7 @@ matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt
 from matplotlib.ticker import FixedLocator, FuncFormatter
+from matplotlib.transforms import ScaledTranslation
 import numpy as np
 import pandas as pd
 import seaborn as sns
@@ -642,8 +643,25 @@ def write_outputs(
                 ha="left",
                 va="top",
             )
+            scores = subset.pivot(
+                index="timescale",
+                columns="method",
+                values="normalized_energy_score_mean",
+            )[PLOT_METHODS]
+            next_best = scores.drop(columns=OURS_T10).min(axis=1).clip(upper=1.0)
+            relative_change = (scores[OURS_T10] / next_best - 1).mean()
+            ax.text(
+                0.97,
+                0.05,
+                f"{relative_change:+.0%}",
+                transform=ax.transAxes,
+                ha="right",
+                va="bottom",
+                color=METHOD_COLORS[OURS_T10],
+                fontweight="bold" if panel == AVERAGE_PANEL else "normal",
+            )
             if column_index == 0:
-                ax.set_ylabel(f"Norm ES ↓\n{SPLIT_LABELS[split_key]}")
+                ax.set_ylabel(SPLIT_LABELS[split_key])
 
     handles, labels = axes[0, 0].get_legend_handles_labels()
     fig.legend(
@@ -651,15 +669,30 @@ def write_outputs(
         labels,
         loc="upper center",
         ncol=6,
+        fontsize=20,
         frameon=False,
         bbox_to_anchor=(0.5, 0.835),
     )
     fig.suptitle(
-        r"$\bf{Method~comparison:}$ Energy score (↓) on MoveBench", y=0.875
+        r"$\bf{Main~forecasting~results:}$ Normalized energy score (↓) on MoveBench", y=0.875
     )
 
     # fig.text(0.5, 0.01, _method_label(OURS_T10), horizontalalignment="center")
-    fig.tight_layout(rect=(0, 0.04, 1, 0.84))
+    fig.tight_layout(rect=(0, 0.04, 1, 0.85), w_pad=0, h_pad=0.2)
+    column_gap = axes[0, 1].get_position().x0 - axes[0, 0].get_position().x1
+    row_gap = column_gap * fig.get_figwidth() / fig.get_figheight()
+    panel_height = (
+        fig.subplotpars.top - fig.subplotpars.bottom
+        - (len(SPLIT_ORDER) - 1) * row_gap
+    ) / len(SPLIT_ORDER)
+    fig.subplots_adjust(hspace=row_gap / panel_height)
+    for ax in axes[-1]:
+        labels = ax.get_xticklabels()
+        for label, offset in ((labels[0], 3), (labels[-1], -3)):
+            label.set_transform(
+                label.get_transform()
+                + ScaledTranslation(offset / 72, 0, fig.dpi_scale_trans)
+            )
     fig.canvas.draw()
 
     for average_ax in axes[:, -1]:
@@ -671,9 +704,9 @@ def write_outputs(
         for ax in axes[:, -1]
     ]
     pad = 0.01
-    background_left = max(0.0, min(box.x0 for box in average_bboxes) - pad)
+    background_left = axes[0, -1].get_position().x0 - column_gap / 2
     background_bottom = max(0.0, min(box.y0 for box in average_bboxes) - pad)
-    background_right = min(1.0, max(box.x1 for box in average_bboxes) + pad)
+    background_right = axes[0, -1].get_position().x1 + column_gap / 2
     background_top = min(1.0, max(box.y1 for box in average_bboxes) + pad)
     average_background_ax = fig.add_axes(
         [
