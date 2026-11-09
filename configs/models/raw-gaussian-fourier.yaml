@@ -1,0 +1,51 @@
+schema_version: 1
+data:
+  train_dataset: ../steppy2-sandbox/data/compiled/movebench-all-train-20min-20260908
+  evaluation_dataset: ../steppy2-sandbox/data/compiled/movebench-evaluation-20260913-all-studies
+  validation_manifest: ../steppy2-sandbox/manifests/fixed_validation_v5.json
+  taxonomy_csv: taxonomy_mappings.csv
+  context_length: 512
+  horizon_min_hours: 0.3333333333333333
+  horizon_max_hours: 168.0
+  horizon_power: 1.25
+  study_sampling_alpha: 0.6
+  target_time_tolerance_factor: 2.0
+model:
+  d_model: 768
+  n_layers: 4
+  n_heads: 12
+  mlp_ratio: 4
+  dropout: 0.1
+  rope_temporal_dim: 16
+  rope_spatial_base: 10000.0
+  rope_temporal_base: 10000.0
+  decoder_hidden_dim: 128
+  fourier_num_frequencies: 256
+  fourier_sigma: 4.0
+  fourier_seed: 1
+training:
+  seed: 1
+  batch_size: 8
+  num_workers: 16
+  pin_memory: true
+  persistent_workers: true
+  prefetch_factor: 2
+  learning_rate: 0.000025
+  weight_decay: 0.01
+  ema_decay: 0.999
+  max_steps: 1000000
+  validation_interval: 20000
+  validation_mode: inline
+  validation_slurm_profile: configs/slurm/beery-a100-val.yaml
+  validation_batch_size: 8
+  log_interval: 50
+  timing_interval: 50
+evaluation:
+  horizons: [1h, 12h, 1d, 7d]
+  splits: [test_temporal, test_individual]
+  full_normalizers: artifacts/full_evaluation_normalizers.json
+logging:
+  wandb_entity: justinkay
+  training_project: steppy3
+  validation_project: steppy3-validation
+  full_evaluation_project: steppy3-results

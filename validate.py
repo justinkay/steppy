@@ -1,410 +1,204 @@
-from __future__ import annotations
+"""Score the frozen v5 cohort with the same validator in both execution modes."""
 
 import argparse
-import fcntl
-import hashlib
 import json
-import math
-from collections import Counter, defaultdict
 from pathlib import Path
 
 import torch
-from movebench.geometry import LOCAL_GEOMETRY
-from torch.utils.data import DataLoader, Subset
 
-from steppy import defaults
-from steppy.data import (
-    collate_step_sequences,
-    load_evaluation_dataset,
+from steppy.artifacts import CHECKPOINT_FORMAT, ROOT, sha256, write_json
+from steppy.compiled_data import CompiledDataset
+from steppy.data import EvaluationCases
+from steppy.evaluation import (
+    load_evaluation_model,
+    load_validation_manifest,
+    score_dataset,
+    study_macro,
 )
-from steppy.metrics import grid_energy_scores
-from steppy.taxonomy import TaxonomyVocabulary
-from steppy.training import (
-    build_model,
-    configured_timescales,
-    forward_batch,
-    load_checkpoint,
-    replace_hardlink,
-    restore_checkpoint,
-    timescale_args,
-    write_json,
+from steppy.validation import (
+    commit_result,
+    dispatch_validation,
+    scheduled_steps,
+    select_best,
+    successful_results,
 )
-from steppy.wandb_logging import (
-    collect_validation_previews,
-    log_validation_result,
-)
-
-VALIDATION_MANIFEST = (
-    Path(__file__).resolve().parent
-    / "manifests"
-    / defaults.VALIDATION_MANIFEST
-)
+from steppy.training import load_resume
+from steppy.wandb_logging import log_evaluation, start_logging
 
 
-def parse_args():
-    parser = argparse.ArgumentParser(description="Validate a Steppy checkpoint.")
-    parser.add_argument("--checkpoint", type=Path, required=True)
-    return parser.parse_args()
-
-
-def load_validation_manifest(num_samples, path=VALIDATION_MANIFEST):
-    payload = path.read_bytes()
-    manifest = json.loads(payload)
-    if (
-        manifest.get("version") not in (5, 6)
-        or manifest.get("geometry") != LOCAL_GEOMETRY
-    ):
-        raise ValueError("unsupported validation manifest geometry")
-    manifest_samples = manifest["num_samples_per_split"]
-    if manifest_samples != num_samples:
+def validate(
+    checkpoint,
+    *,
+    device,
+    output=None,
+    sample_limit=None,
+    num_workers=None,
+    data_paths=None,
+):
+    if sample_limit is None and device.type != "cuda":
         raise ValueError(
-            f"validation manifest has {manifest_samples} samples per split, "
-            f"but checkpoint requests {num_samples}"
+            "complete fixed validation requires CUDA bfloat16; use --sample-limit for CPU diagnostics"
         )
-    for timescale, splits in manifest["timescales"].items():
-        for split, section in splits.items():
-            identities = [
-                (sample["study_id"], sample["point_id_start"])
-                for sample in section["samples"]
-            ]
-            sample_counts = Counter(study_id for study_id, _ in identities)
-            studies = section["studies"]
-            encoded = json.dumps(identities, separators=(",", ":")).encode()
-            digest = hashlib.sha256(encoded).hexdigest()
-            valid_studies = (
-                len(studies) == section["eligible_study_count"]
-                and set(sample_counts) == set(studies)
-                and sum(
-                    study["eligible_count"] for study in studies.values()
-                )
-                == section["eligible_count"]
-                and all(
-                    study["sample_count"] == sample_counts[study_id]
-                    and math.isfinite(study["baseline_nomove_mean_energy_m"])
-                    and study["baseline_nomove_mean_energy_m"] > 0
-                    for study_id, study in studies.items()
-                )
-            )
-            if (
-                len(identities) != manifest_samples
-                or len(set(identities)) != manifest_samples
-                or digest != section["selection_sha256"]
-                or not valid_studies
-            ):
-                raise ValueError(
-                    f"validation manifest selection is invalid: {timescale} {split}"
-                )
-    return manifest, hashlib.sha256(payload).hexdigest()
-
-
-def fixed_validation_subset(dataset, samples):
-    requested = {
-        (sample["study_id"], sample["point_id_start"]) for sample in samples
-    }
-    found = {}
-    for index in range(len(dataset)):
-        key = dataset.identity(index)
-        if key in requested:
-            found[key] = (index, dataset.record(index))
-            if len(found) == len(requested):
-                break
-
-    indices = []
-    for sample in samples:
-        key = (sample["study_id"], sample["point_id_start"])
-        if key not in found:
-            raise ValueError(f"validation sample is missing from dataset: {key}")
-        index, record = found[key]
-        expected = (
-            sample["point_id_end"],
-            sample["timestamp_ns"],
-            sample["timestamp_end_ns"],
-        )
-        actual = (
-            record.point_id_end,
-            record.timestamp_ns,
-            record.timestamp_end_ns,
-        )
-        if actual != expected:
-            raise ValueError(f"validation sample metadata changed: {key}")
-        indices.append(index)
-    return Subset(dataset, indices)
-
-
-def study_macro_metrics(loss_sums, energy_sums, counts, studies):
-    study_ids = sorted(counts)
-    mean_losses = [loss_sums[study_id] / counts[study_id] for study_id in study_ids]
-    mean_energies = [
-        energy_sums[study_id] / counts[study_id] for study_id in study_ids
-    ]
-    return (
-        sum(mean_losses) / len(mean_losses),
-        sum(
-            energy
-            / studies[study_id]["baseline_nomove_mean_energy_m"]
-            for study_id, energy in zip(study_ids, mean_energies)
-        )
-        / len(study_ids),
+    checkpoint = Path(checkpoint).resolve()
+    model, taxonomy, metadata = load_evaluation_model(
+        checkpoint, device, data_paths=data_paths
     )
-
-
-def update_best(validation_dir, checkpoints_dir):
-    with (validation_dir / "best.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        results = [
-            json.loads(path.read_text())
-            for path in validation_dir.glob("step_*.json")
-        ]
-        ema_results = [
-            result for result in results if result.get("model_weights") == "ema"
-        ]
-        candidates = ema_results or results
-        best = min(
-            candidates,
-            key=lambda result: (
-                result.get(
-                    "mean_normalized_study_macro_energy",
-                    result["mean_loss"],
-                ),
-                result["step"],
-            ),
+    config = metadata["config"]
+    digest = sha256(checkpoint)
+    native = metadata["format"] == CHECKPOINT_FORMAT
+    run_dir = checkpoint.parent.parent if native else checkpoint.parent
+    if native and sample_limit is None:
+        completed = run_dir / "validation" / f"step_{metadata['step']}.json"
+        if completed.exists():
+            result = json.loads(completed.read_text())
+            if result["checkpoint_sha256"] != digest:
+                raise ValueError(
+                    "completed validation belongs to different checkpoint bytes"
+                )
+            return result
+    manifest = load_validation_manifest(config["data"]["validation_manifest"])
+    compiled = CompiledDataset(config["data"]["evaluation_dataset"], taxonomy)
+    groups = {}
+    for horizon in config["evaluation"]["horizons"]:
+        groups[horizon] = {}
+        for split in config["evaluation"]["splits"]:
+            section = manifest["timescales"][horizon][split]
+            samples = (
+                section["samples"]
+                if sample_limit is None
+                else section["samples"][:sample_limit]
+            )
+            dataset = EvaluationCases(
+                compiled,
+                horizon,
+                split,
+                config["data"]["context_length"],
+                samples=samples,
+            )
+            rows = list(
+                score_dataset(model, dataset, config, device, num_workers=num_workers)
+            )
+            expected = [(s["study_id"], s["point_id_start"]) for s in samples]
+            if [(r["study_id"], r["point_id_start"]) for r in rows] != expected:
+                raise ValueError("validation coverage changed")
+            groups[horizon][split] = study_macro(rows, section["studies"])
+            print(
+                horizon,
+                split,
+                groups[horizon][split]["normalized_study_macro_energy"],
+                flush=True,
+            )
+    score = (
+        sum(
+            sum(
+                groups[h][s]["normalized_study_macro_energy"]
+                for s in config["evaluation"]["splits"]
+            )
+            / 2
+            for h in config["evaluation"]["horizons"]
         )
-        best_checkpoint = checkpoints_dir / f"step_{best['step']}.pt"
-        replace_hardlink(best_checkpoint, checkpoints_dir / "best.pt")
-        last_checkpoint = checkpoints_dir / "last.pt"
-        for result in results:
-            checkpoint = checkpoints_dir / f"step_{result['step']}.pt"
-            if not checkpoint.exists() or checkpoint == best_checkpoint:
-                continue
-            if last_checkpoint.exists() and checkpoint.samefile(last_checkpoint):
-                continue
-            checkpoint.unlink()
-    return best
+        / 4
+    )
+    result = {
+        "step": metadata["step"],
+        "model_weights": "ema",
+        "complete": sample_limit is None,
+        "checkpoint_sha256": digest,
+        "validation_manifest_sha256": sha256(config["data"]["validation_manifest"]),
+        "evaluation_dataset_sha256": compiled.manifest.manifest_sha256,
+        "geometry": manifest["geometry"],
+        "target_time_tolerance_factor": 2.0,
+        "precision": (
+            "cuda-bfloat16-autocast" if device.type == "cuda" else "cpu-float32"
+        ),
+        "groups": groups,
+        "mean_normalized_study_macro_energy": score,
+        "provenance_kind": "native-run" if native else "reference-import",
+        "sample_limit_per_group": sample_limit,
+    }
+    if native and sample_limit is None:
+        commit_result(run_dir, checkpoint, result, config)
+    else:
+        output = output or checkpoint.with_suffix(
+            ".diagnostic.json" if sample_limit else ".validation.json"
+        )
+        write_json(output, result)
+    if output is not None and native and sample_limit is None:
+        write_json(output, result)
+    logging_id = (
+        metadata["logging_ids"]["validation"] if native else "reference-" + digest[:12]
+    ) + f'-s{metadata["step"]}'
+    if sample_limit:
+        logging_id += f"-sample{sample_limit}"
+    run = start_logging(
+        config,
+        "validation",
+        logging_id,
+        run_dir,
+        extra={
+            "evaluation_provenance": metadata["provenance"],
+            "complete": sample_limit is None,
+        },
+    )
+    log_evaluation(run, result)
+    run.finish()
+    return result
+
 
 def main():
-    cli_args = parse_args()
-    checkpoint_path, checkpoint = load_checkpoint(cli_args.checkpoint)
-    if not torch.cuda.is_available():
-        raise RuntimeError("validation requires CUDA")
-
-    run_dir = checkpoint_path.parent.parent
-    checkpoints_dir = run_dir / "checkpoints"
-    validation_dir = run_dir / "validation"
-    validation_dir.mkdir(parents=True, exist_ok=True)
-    config = dict(checkpoint["config"])
-    config["run_dir"] = str(run_dir)
-    base_args = argparse.Namespace(**config)
-    manifest = None
-    manifest_sha256 = None
-    if not base_args.smoke:
-        manifest_path = VALIDATION_MANIFEST.parent / config["validation_manifest"]
-        manifest, manifest_sha256 = load_validation_manifest(
-            base_args.val_examples, manifest_path
-        )
-    step = int(checkpoint["step"])
-    model_weights = "ema" if "ema_model" in checkpoint else "raw"
-    taxonomy = TaxonomyVocabulary.from_dict(checkpoint["taxonomy"])
-    timescales = configured_timescales(base_args)
-    unified = bool(getattr(base_args, "timescales", None))
-    device = torch.device("cuda")
-    model = None
-    timescale_results = {}
-    all_previews = {}
-
-    for timescale in timescales:
-        args = timescale_args(base_args, timescale)
-        losses = {}
-        study_macro_losses = {}
-        energy_scores_m = {}
-        normalized_study_macro_energy_scores = {}
-        baseline_energy_scores_m = {}
-        num_examples = {}
-        previews = {}
-
-        for split in args.validation_splits:
-            dataset = load_evaluation_dataset(args, taxonomy, split)
-            output_hw = dataset.output_hw
-            if model is None:
-                model = build_model(dataset, taxonomy, base_args, device)
-                restore_checkpoint(checkpoint, model, use_ema=True)
-                del checkpoint
-                model.eval()
-            if manifest is not None:
-                manifest_section = manifest["timescales"][timescale][split]
-                samples = manifest_section["samples"]
-                dataset = fixed_validation_subset(dataset, samples)
-                baseline_energy_scores_m[split] = {
-                    baseline: sum(
-                        sample["energy_score_m"][baseline] for sample in samples
-                    )
-                    / len(samples)
-                    for baseline in manifest["baselines"]
-                    if all(
-                        baseline in sample["energy_score_m"] for sample in samples
-                    )
-                }
-            elif args.val_examples:
-                generator = torch.Generator().manual_seed(0)
-                count = min(args.val_examples, len(dataset))
-                indices = torch.randperm(len(dataset), generator=generator)[:count]
-                dataset = Subset(dataset, indices.tolist())
-            num_examples[split] = len(dataset)
-            loader_kwargs = {
-                "batch_size": getattr(args, "validation_batch_size", None)
-                or args.batch_size,
-                "shuffle": False,
-                "num_workers": args.num_workers,
-                "collate_fn": collate_step_sequences,
-                "pin_memory": args.pin_memory,
-            }
-            if args.num_workers:
-                loader_kwargs["prefetch_factor"] = args.prefetch_factor
-                loader_kwargs["persistent_workers"] = False
-            loader = DataLoader(dataset, **loader_kwargs)
-            total_loss = 0.0
-            total_energy = 0.0
-            total_examples = 0
-            study_loss_sums = defaultdict(float)
-            study_energy_sums = defaultdict(float)
-            study_counts = Counter()
-            split_previews = []
-            with torch.inference_mode():
-                for batch in loader:
-                    eval_batch = batch
-                    eval_out = forward_batch(
-                        model,
-                        batch,
-                        device,
-                        use_amp=True,
-                        loss_last_n=1,
-                    )
-                    n = int(eval_batch["real_mask"].shape[0])
-                    total_loss += float(eval_out["loss"].detach().cpu()) * n
-                    logits = eval_out["loss_logits"]
-                    targets = eval_out["target_loc_rowmajor"][
-                        eval_out["loss_mask"]
-                    ]
-                    example_losses = -torch.log_softmax(
-                        logits.double(), dim=-1
-                    ).gather(1, targets[:, None]).squeeze(1)
-                    for study_id, loss in zip(
-                        eval_batch["study_id"], example_losses.tolist()
-                    ):
-                        study_loss_sums[study_id] += loss
-                        study_counts[study_id] += 1
-                    if manifest is not None:
-                        probs = torch.softmax(logits.double(), dim=-1).reshape(
-                            n, *output_hw
-                        )
-                        example_energies = grid_energy_scores(
-                            probs,
-                            eval_batch["target_xy_m"].to(device),
-                            eval_batch["scale_features"]
-                            .exp()
-                            .squeeze(-1)
-                            .to(device),
-                        )
-                        total_energy += float(example_energies.sum().cpu())
-                        for study_id, energy in zip(
-                            eval_batch["study_id"], example_energies.tolist()
-                        ):
-                            study_energy_sums[study_id] += energy
-                    total_examples += n
-                    if (
-                        config.get("wandb_visualizations")
-                        and config.get("wandb_project")
-                        and args.decoder == "movement"
-                    ):
-                        collect_validation_previews(
-                            split_previews,
-                            eval_batch,
-                            eval_out,
-                            model.decoder,
-                        )
-            losses[split] = total_loss / max(total_examples, 1)
-            if manifest is not None:
-                (
-                    study_macro_losses[split],
-                    normalized_study_macro_energy_scores[split],
-                ) = study_macro_metrics(
-                    study_loss_sums,
-                    study_energy_sums,
-                    study_counts,
-                    manifest_section["studies"],
-                )
-                energy_scores_m[split] = total_energy / total_examples
-            previews[split] = split_previews
-            del loader, dataset
-
-        timescale_result = {
-            "losses": losses,
-            "mean_loss": sum(losses.values()) / len(losses),
-            "num_examples": num_examples,
-        }
-        if manifest is not None:
-            timescale_result.update(
-                {
-                    "study_macro_losses": study_macro_losses,
-                    "mean_study_macro_loss": sum(study_macro_losses.values())
-                    / len(study_macro_losses),
-                    "energy_scores_m": energy_scores_m,
-                    "mean_energy_score_m": sum(energy_scores_m.values())
-                    / len(energy_scores_m),
-                    "normalized_study_macro_energy_scores": (
-                        normalized_study_macro_energy_scores
+    parser = argparse.ArgumentParser(description=__doc__)
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--checkpoint", type=Path)
+    inputs.add_argument("--retry-run", type=Path)
+    parser.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
+    parser.add_argument("--output", type=Path)
+    parser.add_argument(
+        "--sample-limit", type=int, help="Diagnostic only; cannot select best"
+    )
+    parser.add_argument("--num-workers", type=int)
+    parser.add_argument("--validation-mode", choices=["inline", "async_slurm"])
+    for name in ("evaluation-dataset", "validation-manifest", "taxonomy-csv"):
+        parser.add_argument("--" + name)
+    args = parser.parse_args()
+    if args.sample_limit is not None and args.sample_limit <= 0:
+        parser.error("--sample-limit must be positive")
+    if args.num_workers is not None and args.num_workers < 0:
+        parser.error("--num-workers must be nonnegative")
+    if args.retry_run:
+        checkpoint, _ = load_resume(args.retry_run / "checkpoints/last.pt")
+        config = checkpoint["config"]
+        if args.validation_mode:
+            config["training"]["validation_mode"] = args.validation_mode
+        done = {r["step"] for r in successful_results(args.retry_run, config)}
+        for step in scheduled_steps(config):
+            if step <= checkpoint["step"] and step not in done:
+                print(
+                    step,
+                    dispatch_validation(
+                        args.retry_run,
+                        args.retry_run / f"checkpoints/step_{step}.pt",
+                        config,
                     ),
-                    "mean_normalized_study_macro_energy": sum(
-                        normalized_study_macro_energy_scores.values()
-                    )
-                    / len(normalized_study_macro_energy_scores),
-                    "baseline_energy_scores_m": baseline_energy_scores_m,
-                }
-            )
-        timescale_results[timescale] = timescale_result
-        all_previews[timescale] = previews
-
-    if unified:
-        result = {
-            "step": step,
-            "geometry": LOCAL_GEOMETRY,
-            "timescales": timescale_results,
-            "mean_loss": sum(
-                section["mean_loss"] for section in timescale_results.values()
-            )
-            / len(timescale_results),
-        }
-        if manifest is not None:
-            result.update(
-                {
-                    "mean_study_macro_loss": sum(
-                        section["mean_study_macro_loss"]
-                        for section in timescale_results.values()
-                    )
-                    / len(timescale_results),
-                    "mean_normalized_study_macro_energy": sum(
-                        section["mean_normalized_study_macro_energy"]
-                        for section in timescale_results.values()
-                    )
-                    / len(timescale_results),
-                }
-            )
-        previews = all_previews
+                )
+        select_best(
+            args.retry_run,
+            config,
+            final=checkpoint["step"] == config["training"]["max_steps"]
+            and config["training"]["validation_mode"] == "inline",
+        )
     else:
-        timescale = timescales[0]
-        result = {
-            "step": step,
-            "geometry": LOCAL_GEOMETRY,
-            **timescale_results[timescale],
-        }
-        previews = all_previews[timescale]
-    if manifest is not None:
-        result["validation_manifest_sha256"] = manifest_sha256
-    result["model_weights"] = model_weights
-
-    write_json(validation_dir / f"step_{step}.json", result)
-    update_best(validation_dir, checkpoints_dir)
-    log_validation_result(config, result, validation_dir / "wandb.lock", previews)
-    print(result)
+        validate(
+            args.checkpoint,
+            device=torch.device(args.device),
+            output=args.output,
+            sample_limit=args.sample_limit,
+            num_workers=args.num_workers,
+            data_paths={
+                key: str(Path(getattr(args, key)).resolve())
+                for key in ("evaluation_dataset", "validation_manifest", "taxonomy_csv")
+                if getattr(args, key)
+            },
+        )
 
 
 if __name__ == "__main__":

@@ -1,0 +1,85 @@
+{
+  "active_parameter_tensors_updated": 69,
+  "batch_size": 8,
+  "completed_updates": 2,
+  "context_length": 512,
+  "measurements": [
+    {
+      "completed_updates": 1,
+      "horizon_hours": 10.003971540451667,
+      "loss": 9.540901184082031,
+      "max_memory_bytes": 1436845056,
+      "shape": [
+        8,
+        512,
+        4
+      ],
+      "valid_queries": 2979
+    },
+    {
+      "completed_updates": 2,
+      "horizon_hours": 9.323152074745,
+      "loss": 8.902255058288574,
+      "max_memory_bytes": 1687081984,
+      "shape": [
+        8,
+        512,
+        4
+      ],
+      "valid_queries": 3035
+    }
+  ],
+  "passed": true,
+  "precision": "cuda-bfloat16-autocast",
+  "provenance": {
+    "backend": {
+      "cudnn_allow_tf32": true,
+      "deterministic_algorithms": false,
+      "flash_sdp": true,
+      "math_sdp": true,
+      "matmul_allow_tf32": false,
+      "mem_efficient_sdp": true
+    },
+    "device": "cuda",
+    "gpu": "NVIDIA L40S",
+    "initialization": "pytorch-defaults-cleaned-modules",
+    "kind": "gpu-smoke",
+    "source_files": {
+      "full_evaluate.py": "1d1c6a51bc948f065778bae0f0d232d1a3078abb9100de967f8ff7a7a5fc845a",
+      "steppy/__init__.py": "2982efec2cf48dc171e9e17f30ca8fc1157b0a2dab21ccd4201f0912be636fcd",
+      "steppy/artifacts.py": "7b9ae223e2642b5088bd2379b4d381c917c9d5a6f8c3a38203eaaa737200edb5",
+      "steppy/compile_dataset.py": "83519cdbe5572f3ceff619939a25040b3c5f694b718628167614469f4fa8aa95",
+      "steppy/compiled_data.py": "ab4810f5f11e3add6c99d79f8772d29ae7ed78f9b7b74772d3b52eb4f7817c0f",
+      "steppy/config.py": "3737563b6315de03739b29b04cd1b9e7a634e3686398c76d0d5f368b7cf2d051",
+      "steppy/data.py": "76069aaf61febac625cd2efbaa57843f8bca12f32a8a841743223baee0edf99c",
+      "steppy/decoder.py": "8f0f36da99c437703c619eae7b5cc32a907af5318d46ed6b8a58112a5fe76efd",
+      "steppy/defaults.py": "1dc1b7467de3ea03e11174df7699fa32c99978f5a6fc4e20857a1b0e85d1a9e5",
+      "steppy/evaluation.py": "3769c5f4ad0acf9ac6deb35e63d30294cab860a19caf7f12679f99014fb93975",
+      "steppy/metrics.py": "f3c415f6ef5d63d8484850dc29e563573669f90cb93be6a79b9a71cc1fd3e682",
+      "steppy/model.py": "8b99d360866b0d7d11b5a942b177cdd010d42c881fae241c4afcb19c85a9e1f8",
+      "steppy/movebench_results.py": "19e9a736721a344e7b5e11d2cd6d1d8a66cacb58350e580fbc198da20f3a1a48",
+      "steppy/sequence.py": "fc055e75ea891ee826db80fec50868d7da3469e2cabbb701afb1b6a396d78788",
+      "steppy/slurm.py": "96b6ea40db86e78101cf6edd5c252cc735cdc1cf7027eba5f160187b63d570e7",
+      "steppy/taxonomy.py": "e7cbe1e71d588bde3c73d3c6da923eb153150de8ab747898b986d3e7f6dc6ab4",
+      "steppy/timescales.py": "0ce4bcb35b442d022e8f30e5d2721f9269647c9ed54b9a6779d838852d72d945",
+      "steppy/training.py": "bae1ae0ee94d0624b0438644b312797ad648f36b7ed809765b0e180fe58b04bd",
+      "steppy/validation.py": "f502024b5939d918fbcb5d6f7a3779f64fdca03eac091dfd0977c5260fefdee7",
+      "steppy/wandb_logging.py": "b3bcfaea6d7fc2c548290aac348cca55106779f2e420494f00e0dafff1477fcc",
+      "train.py": "7f33c893371f21f3445b71146e12e6f316bd4c68cc637dfe6e6fbe2c426d5fbb",
+      "validate.py": "f01ddafaa63e9788d2d4fd74e42550908474712ee6743f20f156f03b6b9c75d8"
+    },
+    "source_revision": "462077c7338d852657f1de5ed5d49bf3f220f4ec",
+    "versions": {
+      "PyYAML": "6.0.3",
+      "numpy": "2.4.4",
+      "pandas": "2.3.3",
+      "pyproj": "3.7.2",
+      "torch": "2.10.0+cu128",
+      "wandb": "0.27.0"
+    }
+  },
+  "resume_max_abs": 0.0,
+  "seconds": 6.9975050231441855,
+  "total_optimizer_executions": 3,
+  "validation_cases": 8
+}

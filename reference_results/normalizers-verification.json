@@ -1,0 +1,55 @@
+{
+  "count": 5780416,
+  "groups": {
+    "12h": {
+      "test_individual": {
+        "count": 561279,
+        "score": 0.604552354672901,
+        "studies": 124
+      },
+      "test_temporal": {
+        "count": 1030730,
+        "score": 0.576408272696282,
+        "studies": 133
+      }
+    },
+    "1d": {
+      "test_individual": {
+        "count": 559406,
+        "score": 0.6922561242632518,
+        "studies": 126
+      },
+      "test_temporal": {
+        "count": 1022217,
+        "score": 0.6709965083977336,
+        "studies": 136
+      }
+    },
+    "1h": {
+      "test_individual": {
+        "count": 412776,
+        "score": 0.6901042450143222,
+        "studies": 109
+      },
+      "test_temporal": {
+        "count": 750841,
+        "score": 0.6643999618162767,
+        "studies": 115
+      }
+    },
+    "7d": {
+      "test_individual": {
+        "count": 518421,
+        "score": 0.6902720657526512,
+        "studies": 122
+      },
+      "test_temporal": {
+        "count": 924746,
+        "score": 0.6626199878039629,
+        "studies": 132
+      }
+    }
+  },
+  "path": "/data/vision/beery/scratch/justin/steppy2/artifacts/full_evaluation_normalizers.json",
+  "sha256": "1797f5d575beaa9bde6078cfe8ac0a833d8089d869a94d762a64217443aed3d4"
+}

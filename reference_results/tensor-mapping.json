@@ -1,0 +1,527 @@
+{
+  "parameter_count": 28677376,
+  "source_checkpoint_sha256": "745d8b664daecd9ad525d9a9d8a8552e1101695fbbf380dda46a5426b1059b66",
+  "step": 180000,
+  "tensor_mapping": {
+    "decoder.coordinate_encoder.0.bias": {
+      "operation": "copy",
+      "shape": [
+        128
+      ],
+      "source": "decoder.coordinate_encoder.0.bias"
+    },
+    "decoder.coordinate_encoder.0.weight": {
+      "operation": "copy",
+      "shape": [
+        128,
+        512
+      ],
+      "source": "decoder.coordinate_encoder.0.weight"
+    },
+    "decoder.coordinate_encoder.2.weight": {
+      "operation": "copy",
+      "shape": [
+        128,
+        128
+      ],
+      "source": "decoder.coordinate_encoder.2.weight"
+    },
+    "decoder.fourier_frequencies": {
+      "operation": "copy",
+      "shape": [
+        256,
+        2
+      ],
+      "source": "decoder.fourier_frequencies"
+    },
+    "decoder.query.bias": {
+      "operation": "copy",
+      "shape": [
+        128
+      ],
+      "source": "decoder.query.bias"
+    },
+    "decoder.query.weight": {
+      "operation": "copy",
+      "shape": [
+        128,
+        768
+      ],
+      "source": "decoder.query.weight"
+    },
+    "observations.horizon_proj.bias": {
+      "operation": "copy",
+      "shape": [
+        768
+      ],
+      "source": "backbone.sequence_builder.horizon_proj.bias"
+    },
+    "observations.horizon_proj.weight": {
+      "operation": "copy",
+      "shape": [
+        768,
+        1
+      ],
+      "source": "backbone.sequence_builder.horizon_proj.weight"
+    },
+    "observations.observation_proj.bias": {
+      "operation": "copy",
+      "shape": [
+        768
+      ],
+      "source": "backbone.sequence_builder.observation_proj.bias"
+    },
+    "observations.observation_proj.weight": {
+      "operation": "columns 3:7",
+      "shape": [
+        768,
+        4
+      ],
+      "source": "backbone.sequence_builder.observation_proj.weight"
+    },
+    "observations.scale_proj.bias": {
+      "operation": "copy",
+      "shape": [
+        768
+      ],
+      "source": "backbone.sequence_builder.scale_proj.bias"
+    },
+    "observations.scale_proj.weight": {
+      "operation": "copy",
+      "shape": [
+        768,
+        1
+      ],
+      "source": "backbone.sequence_builder.scale_proj.weight"
+    },
+    "observations.taxon_embedder.depth_embed.weight": {
+      "operation": "copy",
+      "shape": [
+        8,
+        128
+      ],
+      "source": "backbone.sequence_builder.taxon_embedder.depth_embed.weight"
+    },
+    "observations.taxon_embedder.node_embed.weight": {
+      "operation": "copy",
+      "shape": [
+        261,
+        128
+      ],
+      "source": "backbone.sequence_builder.taxon_embedder.node_embed.weight"
+    },
+    "observations.taxon_embedder.proj.0.bias": {
+      "operation": "copy",
+      "shape": [
+        128
+      ],
+      "source": "backbone.sequence_builder.taxon_embedder.proj.0.bias"
+    },
+    "observations.taxon_embedder.proj.0.weight": {
+      "operation": "copy",
+      "shape": [
+        128
+      ],
+      "source": "backbone.sequence_builder.taxon_embedder.proj.0.weight"
+    },
+    "observations.taxon_embedder.proj.1.bias": {
+      "operation": "copy",
+      "shape": [
+        768
+      ],
+      "source": "backbone.sequence_builder.taxon_embedder.proj.1.bias"
+    },
+    "observations.taxon_embedder.proj.1.weight": {
+      "operation": "copy",
+      "shape": [
+        768,
+        128
+      ],
+      "source": "backbone.sequence_builder.taxon_embedder.proj.1.weight"
+    },
+    "observations.taxon_embedder.rank_embed.weight": {
+      "operation": "copy",
+      "shape": [
+        7,
+        128
+      ],
+      "source": "backbone.sequence_builder.taxon_embedder.rank_embed.weight"
+    },
+    "observations.type_embed.weight": {
+      "operation": "rows [0, 1, 7]",
+      "shape": [
+        3,
+        768
+      ],
+      "source": "backbone.sequence_builder.type_embed.weight"
+    },
+    "transformer.layers.0.linear1.bias": {
+      "operation": "copy",
+      "shape": [
+        3072
+      ],
+      "source": "backbone.transformer.layers.0.linear1.bias"
+    },
+    "transformer.layers.0.linear1.weight": {
+      "operation": "copy",
+      "shape": [
+        3072,
+        768
+      ],
+      "source": "backbone.transformer.layers.0.linear1.weight"
+    },
+    "transformer.layers.0.linear2.bias": {
+      "operation": "copy",
+      "shape": [
+        768
+      ],
+      "source": "backbone.transformer.layers.0.linear2.bias"
+    },
+    "transformer.layers.0.linear2.weight": {
+      "operation": "copy",
+      "shape": [
+        768,
+        3072
+      ],
+      "source": "backbone.transformer.layers.0.linear2.weight"
+    },
+    "transformer.layers.0.norm1.bias": {
+      "operation": "copy",
+      "shape": [
+        768
+      ],
+      "source": "backbone.transformer.layers.0.norm1.bias"
+    },
+    "transformer.layers.0.norm1.weight": {
+      "operation": "copy",
+      "shape": [
+        768
+      ],
+      "source": "backbone.transformer.layers.0.norm1.weight"
+    },
+    "transformer.layers.0.norm2.bias": {
+      "operation": "copy",
+      "shape": [
+        768
+      ],
+      "source": "backbone.transformer.layers.0.norm2.bias"
+    },
+    "transformer.layers.0.norm2.weight": {
+      "operation": "copy",
+      "shape": [
+        768
+      ],
+      "source": "backbone.transformer.layers.0.norm2.weight"
+    },
+    "transformer.layers.0.self_attn.in_proj_bias": {
+      "operation": "copy",
+      "shape": [
+        2304
+      ],
+      "source": "backbone.transformer.layers.0.self_attn.in_proj_bias"
+    },
+    "transformer.layers.0.self_attn.in_proj_weight": {
+      "operation": "copy",
+      "shape": [
+        2304,
+        768
+      ],
+      "source": "backbone.transformer.layers.0.self_attn.in_proj_weight"
+    },
+    "transformer.layers.0.self_attn.out_proj.bias": {
+      "operation": "copy",
+      "shape": [
+        768
+      ],
+      "source": "backbone.transformer.layers.0.self_attn.out_proj.bias"
+    },
+    "transformer.layers.0.self_attn.out_proj.weight": {
+      "operation": "copy",
+      "shape": [
+        768,
+        768
+      ],
+      "source": "backbone.transformer.layers.0.self_attn.out_proj.weight"
+    },
+    "transformer.layers.1.linear1.bias": {
+      "operation": "copy",
+      "shape": [
+        3072
+      ],
+      "source": "backbone.transformer.layers.1.linear1.bias"
+    },
+    "transformer.layers.1.linear1.weight": {
+      "operation": "copy",
+      "shape": [
+        3072,
+        768
+      ],
+      "source": "backbone.transformer.layers.1.linear1.weight"
+    },
+    "transformer.layers.1.linear2.bias": {
+      "operation": "copy",
+      "shape": [
+        768
+      ],
+      "source": "backbone.transformer.layers.1.linear2.bias"
+    },
+    "transformer.layers.1.linear2.weight": {
+      "operation": "copy",
+      "shape": [
+        768,
+        3072
+      ],
+      "source": "backbone.transformer.layers.1.linear2.weight"
+    },
+    "transformer.layers.1.norm1.bias": {
+      "operation": "copy",
+      "shape": [
+        768
+      ],
+      "source": "backbone.transformer.layers.1.norm1.bias"
+    },
+    "transformer.layers.1.norm1.weight": {
+      "operation": "copy",
+      "shape": [
+        768
+      ],
+      "source": "backbone.transformer.layers.1.norm1.weight"
+    },
+    "transformer.layers.1.norm2.bias": {
+      "operation": "copy",
+      "shape": [
+        768
+      ],
+      "source": "backbone.transformer.layers.1.norm2.bias"
+    },
+    "transformer.layers.1.norm2.weight": {
+      "operation": "copy",
+      "shape": [
+        768
+      ],
+      "source": "backbone.transformer.layers.1.norm2.weight"
+    },
+    "transformer.layers.1.self_attn.in_proj_bias": {
+      "operation": "copy",
+      "shape": [
+        2304
+      ],
+      "source": "backbone.transformer.layers.1.self_attn.in_proj_bias"
+    },
+    "transformer.layers.1.self_attn.in_proj_weight": {
+      "operation": "copy",
+      "shape": [
+        2304,
+        768
+      ],
+      "source": "backbone.transformer.layers.1.self_attn.in_proj_weight"
+    },
+    "transformer.layers.1.self_attn.out_proj.bias": {
+      "operation": "copy",
+      "shape": [
+        768
+      ],
+      "source": "backbone.transformer.layers.1.self_attn.out_proj.bias"
+    },
+    "transformer.layers.1.self_attn.out_proj.weight": {
+      "operation": "copy",
+      "shape": [
+        768,
+        768
+      ],
+      "source": "backbone.transformer.layers.1.self_attn.out_proj.weight"
+    },
+    "transformer.layers.2.linear1.bias": {
+      "operation": "copy",
+      "shape": [
+        3072
+      ],
+      "source": "backbone.transformer.layers.2.linear1.bias"
+    },
+    "transformer.layers.2.linear1.weight": {
+      "operation": "copy",
+      "shape": [
+        3072,
+        768
+      ],
+      "source": "backbone.transformer.layers.2.linear1.weight"
+    },
+    "transformer.layers.2.linear2.bias": {
+      "operation": "copy",
+      "shape": [
+        768
+      ],
+      "source": "backbone.transformer.layers.2.linear2.bias"
+    },
+    "transformer.layers.2.linear2.weight": {
+      "operation": "copy",
+      "shape": [
+        768,
+        3072
+      ],
+      "source": "backbone.transformer.layers.2.linear2.weight"
+    },
+    "transformer.layers.2.norm1.bias": {
+      "operation": "copy",
+      "shape": [
+        768
+      ],
+      "source": "backbone.transformer.layers.2.norm1.bias"
+    },
+    "transformer.layers.2.norm1.weight": {
+      "operation": "copy",
+      "shape": [
+        768
+      ],
+      "source": "backbone.transformer.layers.2.norm1.weight"
+    },
+    "transformer.layers.2.norm2.bias": {
+      "operation": "copy",
+      "shape": [
+        768
+      ],
+      "source": "backbone.transformer.layers.2.norm2.bias"
+    },
+    "transformer.layers.2.norm2.weight": {
+      "operation": "copy",
+      "shape": [
+        768
+      ],
+      "source": "backbone.transformer.layers.2.norm2.weight"
+    },
+    "transformer.layers.2.self_attn.in_proj_bias": {
+      "operation": "copy",
+      "shape": [
+        2304
+      ],
+      "source": "backbone.transformer.layers.2.self_attn.in_proj_bias"
+    },
+    "transformer.layers.2.self_attn.in_proj_weight": {
+      "operation": "copy",
+      "shape": [
+        2304,
+        768
+      ],
+      "source": "backbone.transformer.layers.2.self_attn.in_proj_weight"
+    },
+    "transformer.layers.2.self_attn.out_proj.bias": {
+      "operation": "copy",
+      "shape": [
+        768
+      ],
+      "source": "backbone.transformer.layers.2.self_attn.out_proj.bias"
+    },
+    "transformer.layers.2.self_attn.out_proj.weight": {
+      "operation": "copy",
+      "shape": [
+        768,
+        768
+      ],
+      "source": "backbone.transformer.layers.2.self_attn.out_proj.weight"
+    },
+    "transformer.layers.3.linear1.bias": {
+      "operation": "copy",
+      "shape": [
+        3072
+      ],
+      "source": "backbone.transformer.layers.3.linear1.bias"
+    },
+    "transformer.layers.3.linear1.weight": {
+      "operation": "copy",
+      "shape": [
+        3072,
+        768
+      ],
+      "source": "backbone.transformer.layers.3.linear1.weight"
+    },
+    "transformer.layers.3.linear2.bias": {
+      "operation": "copy",
+      "shape": [
+        768
+      ],
+      "source": "backbone.transformer.layers.3.linear2.bias"
+    },
+    "transformer.layers.3.linear2.weight": {
+      "operation": "copy",
+      "shape": [
+        768,
+        3072
+      ],
+      "source": "backbone.transformer.layers.3.linear2.weight"
+    },
+    "transformer.layers.3.norm1.bias": {
+      "operation": "copy",
+      "shape": [
+        768
+      ],
+      "source": "backbone.transformer.layers.3.norm1.bias"
+    },
+    "transformer.layers.3.norm1.weight": {
+      "operation": "copy",
+      "shape": [
+        768
+      ],
+      "source": "backbone.transformer.layers.3.norm1.weight"
+    },
+    "transformer.layers.3.norm2.bias": {
+      "operation": "copy",
+      "shape": [
+        768
+      ],
+      "source": "backbone.transformer.layers.3.norm2.bias"
+    },
+    "transformer.layers.3.norm2.weight": {
+      "operation": "copy",
+      "shape": [
+        768
+      ],
+      "source": "backbone.transformer.layers.3.norm2.weight"
+    },
+    "transformer.layers.3.self_attn.in_proj_bias": {
+      "operation": "copy",
+      "shape": [
+        2304
+      ],
+      "source": "backbone.transformer.layers.3.self_attn.in_proj_bias"
+    },
+    "transformer.layers.3.self_attn.in_proj_weight": {
+      "operation": "copy",
+      "shape": [
+        2304,
+        768
+      ],
+      "source": "backbone.transformer.layers.3.self_attn.in_proj_weight"
+    },
+    "transformer.layers.3.self_attn.out_proj.bias": {
+      "operation": "copy",
+      "shape": [
+        768
+      ],
+      "source": "backbone.transformer.layers.3.self_attn.out_proj.bias"
+    },
+    "transformer.layers.3.self_attn.out_proj.weight": {
+      "operation": "copy",
+      "shape": [
+        768,
+        768
+      ],
+      "source": "backbone.transformer.layers.3.self_attn.out_proj.weight"
+    },
+    "transformer.norm.bias": {
+      "operation": "copy",
+      "shape": [
+        768
+      ],
+      "source": "backbone.transformer.norm.bias"
+    },
+    "transformer.norm.weight": {
+      "operation": "copy",
+      "shape": [
+        768
+      ],
+      "source": "backbone.transformer.norm.weight"
+    }
+  },
+  "weights": "/data/vision/beery/scratch/justin/steppy2/artifacts/reference-ema.pt",
+  "weights_sha256": "0321e1bcf50d4ba9cf4791e5a1778509776756406e94b2a06256ec0e66b30847"
+}

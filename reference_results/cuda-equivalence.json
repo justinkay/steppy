@@ -1,0 +1,303 @@
+{
+  "device": "cuda",
+  "evaluations": [
+    {
+      "count": 3,
+      "energy": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "horizon": "1h",
+      "lengths": [
+        24,
+        512,
+        173
+      ],
+      "logits": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "nll": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "normalized_study_macro_energy": 3.1363513578350157,
+      "probabilities": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "shared_evaluator_energy": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "split": "test_temporal"
+    },
+    {
+      "count": 3,
+      "energy": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "horizon": "1h",
+      "lengths": [
+        2,
+        512,
+        512
+      ],
+      "logits": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "nll": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "normalized_study_macro_energy": 0.4663022193910808,
+      "probabilities": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "shared_evaluator_energy": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "split": "test_individual"
+    },
+    {
+      "count": 3,
+      "energy": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "horizon": "12h",
+      "lengths": [
+        41,
+        512,
+        269
+      ],
+      "logits": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "nll": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "normalized_study_macro_energy": 0.6135510978999119,
+      "probabilities": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "shared_evaluator_energy": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "split": "test_temporal"
+    },
+    {
+      "count": 3,
+      "energy": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "horizon": "12h",
+      "lengths": [
+        2,
+        512,
+        299
+      ],
+      "logits": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "nll": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "normalized_study_macro_energy": 0.28545073308140534,
+      "probabilities": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "shared_evaluator_energy": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "split": "test_individual"
+    },
+    {
+      "count": 3,
+      "energy": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "horizon": "1d",
+      "lengths": [
+        40,
+        512,
+        512
+      ],
+      "logits": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "nll": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "normalized_study_macro_energy": 0.6760289558332678,
+      "probabilities": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "shared_evaluator_energy": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "split": "test_temporal"
+    },
+    {
+      "count": 3,
+      "energy": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "horizon": "1d",
+      "lengths": [
+        2,
+        512,
+        109
+      ],
+      "logits": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "nll": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "normalized_study_macro_energy": 0.5259371649092787,
+      "probabilities": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "shared_evaluator_energy": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "split": "test_individual"
+    },
+    {
+      "count": 3,
+      "energy": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "horizon": "7d",
+      "lengths": [
+        67,
+        512,
+        419
+      ],
+      "logits": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "nll": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "normalized_study_macro_energy": 0.2828318975628779,
+      "probabilities": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "shared_evaluator_energy": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "split": "test_temporal"
+    },
+    {
+      "count": 3,
+      "energy": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "horizon": "7d",
+      "lengths": [
+        2,
+        512,
+        41
+      ],
+      "logits": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "nll": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "normalized_study_macro_energy": 0.2879340320559807,
+      "probabilities": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "shared_evaluator_energy": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "split": "test_individual"
+    }
+  ],
+  "exact_training_sample_indices": [],
+  "fixture_sha256": "47a233cb8caa21e54078a611f19fda76f503665ff2dbe18a5d9b482008e044bb",
+  "gpu": "NVIDIA L40S",
+  "tolerances": {
+    "energy_atol": 1e-08,
+    "energy_rtol": 1e-08,
+    "logits_atol": 0.0,
+    "logits_rtol": 0.0
+  },
+  "weights_sha256": "0321e1bcf50d4ba9cf4791e5a1778509776756406e94b2a06256ec0e66b30847"
+}

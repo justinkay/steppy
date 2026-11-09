@@ -8,7 +8,6 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from movebench.study import NAMED_STUDY_SETS
 
 
 COMPILED_DATASET_VERSION = 2
@@ -28,17 +27,6 @@ ARRAY_NAMES = (
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
-
-
-def _selection_tokens(selection) -> tuple[str, ...]:
-    if selection is None:
-        return ()
-    values = (selection,) if isinstance(selection, str) else selection
-    return tuple(
-        token
-        for value in values
-        for token in str(value).replace(",", " ").split()
-    )
 
 
 def _load_array(root: Path, descriptor: dict) -> np.ndarray:
@@ -88,24 +76,6 @@ class CompiledDatasetManifest:
             manifest_sha256=_sha256(data),
         )
 
-    def select_studies(self, selection) -> tuple[str, ...]:
-        tokens = _selection_tokens(selection)
-        if not tokens or "all" in {token.lower() for token in tokens}:
-            return self.study_order
-        available = set(self.study_order)
-        selected = set()
-        for token in tokens:
-            named = NAMED_STUDY_SETS.get(token.lower())
-            if named is not None:
-                selected.update(available.intersection(named))
-            elif token in available:
-                selected.add(token)
-            else:
-                raise ValueError(f"study not in compiled dataset: {token}")
-        return tuple(
-            study_id for study_id in self.study_order if study_id in selected
-        )
-
     def study_manifest_path(self, study_id: str) -> Path:
         return self.root / self.studies[study_id]["manifest"]
 
@@ -141,17 +111,13 @@ class CompiledStudy:
         study.source_identity = payload["source_identity"]
         for name in ARRAY_NAMES:
             setattr(study, name, _load_array(root, payload["arrays"][name]))
-        if any(
-            len(getattr(study, name)) != study.row_count for name in ARRAY_NAMES
-        ):
+        if any(len(getattr(study, name)) != study.row_count for name in ARRAY_NAMES):
             raise ValueError(f"row count mismatch: {manifest_path}")
 
         study.support_horizons = np.asarray(
             payload["support_horizons"], dtype=np.float64
         )
-        study.support_meters = np.asarray(
-            payload["support_meters"], dtype=np.float64
-        )
+        study.support_meters = np.asarray(payload["support_meters"], dtype=np.float64)
         study.taxon_dictionary = tuple(payload["taxon_dictionary"])
         study.individual_boundary_starts = np.asarray(
             payload["individual_boundary_starts"], dtype=np.int64
@@ -186,9 +152,10 @@ class CompiledStudy:
         )
 
     def individual_id(self, row_idx: int) -> str:
-        index = np.searchsorted(
-            self.individual_boundary_starts, int(row_idx), side="right"
-        ) - 1
+        index = (
+            np.searchsorted(self.individual_boundary_starts, int(row_idx), side="right")
+            - 1
+        )
         return self.individual_names[int(index)]
 
     def taxon_name(self, row_idx: int) -> str:

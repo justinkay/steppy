@@ -1,560 +1,535 @@
-from __future__ import annotations
+"""Pin the selected EMA, score study shards, and reject incomplete benchmark results."""
 
 import argparse
 import csv
 import gzip
-import hashlib
 import io
 import json
 import math
 import os
-from contextlib import contextmanager
 from pathlib import Path
 
 import torch
-from movebench.geometry import LOCAL_GEOMETRY
-from torch.utils.data import DataLoader
 
-from steppy import defaults
-from steppy.data import (
-    collate_step_sequences,
-    load_evaluation_dataset,
-)
-from steppy.metrics import grid_energy_scores
-from steppy.movebench_results import (
-    BASELINES,
-    RESULTS_ROOT,
-    SPLITS,
-    read_baseline_study_scores,
-    resolve_baseline_runs,
-    sha256,
-)
-from steppy.taxonomy import TaxonomyVocabulary
-from steppy.timescales import resolve_movement_timescale
-from steppy.training import (
+from steppy.artifacts import (
+    WEIGHTS_FORMAT,
     atomic_file,
-    build_model,
-    forward_batch,
-    load_checkpoint,
-    restore_checkpoint,
-    timescale_args,
+    identity_hash,
+    reference_manifest,
+    replace_link,
+    save_torch,
+    sha256,
     write_json,
 )
-from steppy.wandb_logging import log_full_evaluation_result
+from steppy.compiled_data import CompiledDataset, CompiledDatasetManifest
+from steppy.config import load_config
+from steppy.data import EvaluationCases
+from steppy.evaluation import load_evaluation_model, score_dataset, study_macro
+from steppy.taxonomy import TaxonomyVocabulary
+from steppy.training import load_resume
+from steppy.validation import select_best
+from steppy.wandb_logging import log_evaluation, start_logging
+
+MANIFEST_FORMAT = "steppy.full-evaluation.v1"
 
 
-VERSION = 3
-REPO_DIR = Path(__file__).resolve().parent
-DATA_ROOT = Path("/archive/vision/beery/movebench")
-os.environ.setdefault("MOVEBENCH_DATA_ROOT", str(DATA_ROOT))
-MODEL_METHOD = "steppy"
-SCORE_FIELDS = ("study_id", "point_id_start", "energy_score_m")
-METRIC = {
-    "name": "energy_score",
-    "geometry": LOCAL_GEOMETRY,
-    "precision": "float64",
-}
+def validate_normalizers(normalizers, dataset_sha, geometry, study_order):
+    if (
+        normalizers["format"] != "steppy.full-normalizers.v1"
+        or normalizers["evaluation_dataset_sha256"] != dataset_sha
+        or normalizers["geometry"] != geometry
+        or normalizers["target_time_tolerance_factor"] != 2.0
+    ):
+        raise ValueError("normalizer cohort or geometry mismatch")
+    reference = reference_manifest()
+    if set(normalizers["groups"]) != set(reference["groups"]):
+        raise ValueError("normalizer horizons changed")
+    for horizon, splits in normalizers["groups"].items():
+        if set(splits) != set(reference["groups"][horizon]):
+            raise ValueError("normalizer splits changed")
+        for split, studies in splits.items():
+            if set(studies) != set(study_order):
+                raise ValueError("normalizer studies changed")
+            for record in studies.values():
+                if type(record["count"]) is not int or record["count"] < 0:
+                    raise ValueError("invalid normalizer count")
+                if record["count"] and (
+                    not math.isfinite(record["baseline_nomove_mean_energy_m"])
+                    or record["baseline_nomove_mean_energy_m"] <= 0
+                ):
+                    raise ValueError("nonpositive normalizer")
+            expected = reference["groups"][horizon][split]
+            if (
+                sum(r["count"] for r in studies.values()) != expected["count"]
+                or sum(bool(r["count"]) for r in studies.values())
+                != expected["studies"]
+            ):
+                raise ValueError("normalizer reference coverage changed")
 
 
-def parse_args():
-    parser = argparse.ArgumentParser(
-        description="Score and aggregate full Steppy test-set energy metrics."
-    )
-    commands = parser.add_subparsers(dest="command", required=True)
-
-    model = commands.add_parser("model-study")
-    model.add_argument("--run-dir", type=Path, required=True)
-    model.add_argument("--step", type=int)
-    model.add_argument("--timescale", choices=defaults.TIMESCALES)
-    model.add_argument("--study-id")
-
-    model_aggregate = commands.add_parser("model-aggregate")
-    model_aggregate.add_argument("--run-dir", type=Path, required=True)
-    model_aggregate.add_argument("--step", type=int, required=True)
-    model_aggregate.add_argument("--timescale", choices=defaults.TIMESCALES)
-    return parser.parse_args()
-
-
-def identity_sha256(rows):
-    digest = hashlib.sha256()
-    for row in sorted(rows):
-        digest.update(json.dumps(row, separators=(",", ":")).encode())
-        digest.update(b"\n")
-    return digest.hexdigest()
-
-
-@contextmanager
-def atomic_csv(path, fields):
-    with atomic_file(path, mode="w+b") as raw:
-        with gzip.GzipFile(
-            filename="", fileobj=raw, mode="wb", mtime=0
-        ) as compressed:
-            with io.TextIOWrapper(compressed, encoding="utf-8", newline="") as text:
-                writer = csv.DictWriter(text, fieldnames=fields)
-                writer.writeheader()
-                yield writer
-
-
-def read_scores(path, study_id):
-    scores = {}
-    with gzip.open(path, "rt", encoding="utf-8", newline="") as handle:
-        for row in csv.DictReader(handle):
-            if row["study_id"] != study_id:
-                raise ValueError(f"unexpected study in {path}: {row['study_id']}")
-            point_id = int(row["point_id_start"])
-            score = float(row["energy_score_m"])
-            if point_id in scores or not math.isfinite(score):
-                raise ValueError(f"invalid score row in {path}: {point_id}")
-            scores[point_id] = score
-    return scores
-
-
-def selected_study(study_id, studies):
-    studies = list(studies)
-    if study_id is not None:
-        if study_id not in studies:
-            raise ValueError(f"study is not in the configured selection: {study_id}")
-        return study_id
-    index = int(os.environ["SLURM_ARRAY_TASK_ID"])
-    return studies[index]
-
-
-def resolve_model_timescale(config, timescale):
-    configured = tuple(config.get("timescales") or (config["timescale"],))
-    if timescale is None:
-        if len(configured) != 1:
-            raise ValueError("--timescale is required for unified model evaluation")
-        return configured[0]
-    if timescale not in configured:
-        raise ValueError(f"timescale is not configured for this model: {timescale}")
-    return timescale
-
-
-def evaluation_output_dir(run_dir, step, config, timescale):
-    output_dir = Path(run_dir).resolve() / "full_evaluation"
-    if config.get("timescales"):
-        output_dir /= timescale
-    return output_dir / f"step_{step}"
-
-
-def model_output_dir(manifest):
-    output_dir = Path(manifest["run_dir"]) / "full_evaluation"
-    if manifest.get("unified"):
-        output_dir /= manifest["timescale"]
-    return output_dir / f"step_{manifest['step']}"
-
-
-def prepare_model(run_dir, step=None, timescale=None):
-    run_dir = Path(run_dir).resolve()
-    requested = run_dir / "checkpoints" / (f"step_{step}.pt" if step else "best.pt")
-    _, checkpoint = load_checkpoint(requested)
-    step = int(checkpoint["step"])
-    checkpoint_path = run_dir / "checkpoints" / f"step_{step}.pt"
-    if not checkpoint_path.exists():
-        raise FileNotFoundError(checkpoint_path)
-    if requested.name == "best.pt" and not requested.samefile(checkpoint_path):
-        raise ValueError(f"best.pt is not the selected step hardlink: {run_dir}")
-    config = dict(checkpoint["config"])
-    timescale = resolve_model_timescale(config, timescale)
-    resolve_movement_timescale(timescale)
-    validation = json.loads(
-        (run_dir / "validation" / f"step_{step}.json").read_text()
-    )
-    if validation.get("geometry") != LOCAL_GEOMETRY:
-        raise ValueError(f"validation geometry mismatch: {run_dir}")
-    validation_section = (
-        validation["timescales"][timescale]
-        if config.get("timescales")
-        else validation
-    )
-    output_dir = evaluation_output_dir(run_dir, step, config, timescale)
+def prepare(run_dir=None, *, weights=None, output_dir=None):
+    if run_dir is not None:
+        run_dir = Path(run_dir).resolve()
+        last, _ = load_resume(run_dir / "checkpoints/last.pt")
+        if last["step"] != last["config"]["training"]["max_steps"]:
+            raise RuntimeError(
+                "training has not completed its configured update budget"
+            )
+        config = last["config"]
+        del last
+        selection = select_best(run_dir, config, final=True)
+        source = run_dir / "checkpoints/best.pt"
+        if sha256(source) != selection["checkpoint_sha256"]:
+            raise ValueError("best checkpoint changed after selection")
+        checkpoint, _ = load_resume(source)
+        if checkpoint["step"] != selection["step"]:
+            raise ValueError("best checkpoint step mismatch")
+        payload = {
+            "format": WEIGHTS_FORMAT,
+            "model": checkpoint["ema"],
+            "config": config,
+            "taxonomy": checkpoint["taxonomy"],
+            "identities": checkpoint["identities"],
+            "step": checkpoint["step"],
+            "model_weights": "ema",
+            "source_checkpoint_sha256": selection["checkpoint_sha256"],
+            "selection": selection,
+            "provenance": {
+                **checkpoint["provenance"],
+                "kind": "native-run",
+                "run_identity": checkpoint["run_identity"],
+            },
+        }
+        output_dir = Path(
+            output_dir or run_dir / "full_evaluation" / f"step_{selection['step']}"
+        ).resolve()
+    else:
+        source = None
+        weights = Path(weights).resolve()
+        payload = torch.load(weights, map_location="cpu", weights_only=False)
+        reference = reference_manifest()
+        if (
+            payload.get("format") != WEIGHTS_FORMAT
+            or payload["provenance"]["kind"] != "reference-import"
+            or payload["source_checkpoint_sha256"] != reference["sha256"]["checkpoint"]
+            or payload["step"] != reference["selected_step"]
+            or payload["model_weights"] != "ema"
+        ):
+            raise ValueError(
+                "explicit imported evaluation requires verified reference EMA weights"
+            )
+        output_dir = Path(
+            output_dir or weights.parent / "reference-evaluation"
+        ).resolve()
+        config = payload["config"]
     manifest_path = output_dir / "manifest.json"
     if manifest_path.exists():
-        return load_model_manifest(run_dir, step, timescale)
+        manifest, _ = read_manifest(manifest_path)
+        if manifest["source_checkpoint_sha256"] != payload["source_checkpoint_sha256"]:
+            raise ValueError(
+                "evaluation directory is already pinned to another checkpoint"
+            )
+        return manifest_path
+    output_dir.mkdir(parents=True, exist_ok=True)
+    dataset = CompiledDatasetManifest.load(config["data"]["evaluation_dataset"])
+    if dataset.manifest_sha256 != payload["identities"]["evaluation_dataset"]:
+        raise ValueError("evaluation dataset identity changed")
+    normalizers_path = Path(config["evaluation"]["full_normalizers"])
+    normalizers = json.loads(normalizers_path.read_text())
+    validate_normalizers(
+        normalizers,
+        dataset.manifest_sha256,
+        payload["identities"]["geometry"],
+        dataset.study_order,
+    )
+    pinned_weights = output_dir / "weights.pt"
+    if pinned_weights.exists():
+        raise FileExistsError(
+            "incomplete preparation has an existing immutable weights file; use a new output directory"
+        )
+    if source is None:
+        replace_link(weights, pinned_weights)
+    else:
+        replace_link(source, output_dir / "selected-checkpoint.pt")
+        save_torch(pinned_weights, payload)
+    pinned_normalizers = output_dir / "normalizers.json"
+    with atomic_file(pinned_normalizers) as handle:
+        handle.write(normalizers_path.read_bytes())
     manifest = {
-        "version": VERSION,
-        "run_dir": str(run_dir),
-        "step": step,
-        "checkpoint": str(checkpoint_path),
-        "checkpoint_sha256": sha256(checkpoint_path),
-        "checkpoint_size": checkpoint_path.stat().st_size,
-        "model_weights": "ema" if "ema_model" in checkpoint else "raw",
-        "timescale": timescale,
-        "unified": bool(config.get("timescales")),
-        "geometry": LOCAL_GEOMETRY,
-        "mean_loss": float(validation_section["mean_loss"]),
-        "validation_manifest_sha256": validation["validation_manifest_sha256"],
-        "splits": list(config["validation_splits"]),
-        "studies": list(config["studies"]),
+        "format": MANIFEST_FORMAT,
+        "step": payload["step"],
+        "model_weights": "ema",
+        "source_checkpoint_sha256": payload["source_checkpoint_sha256"],
+        "weights": str(pinned_weights),
+        "weights_sha256": sha256(pinned_weights),
+        "normalizers": str(pinned_normalizers),
+        "normalizers_sha256": sha256(pinned_normalizers),
+        "evaluation_dataset": str(dataset.root.resolve()),
+        "evaluation_dataset_sha256": dataset.manifest_sha256,
+        "geometry": payload["identities"]["geometry"],
+        "target_time_tolerance_factor": 2.0,
+        "study_order": list(dataset.study_order),
+        "study_manifests": {
+            name: dataset.studies[name]["manifest_sha256"]
+            for name in dataset.study_order
+        },
+        "horizons": config["evaluation"]["horizons"],
+        "splits": config["evaluation"]["splits"],
+        "selection": payload["selection"],
+        "provenance": payload["provenance"],
     }
     write_json(manifest_path, manifest)
-    print(f"prepared {manifest_path}")
-    return manifest
+    return manifest_path
 
 
-def load_model_manifest(run_dir, step, timescale=None):
-    run_dir = Path(run_dir).resolve()
-    config = json.loads((run_dir / "config.json").read_text())
-    timescale = resolve_model_timescale(config, timescale)
-    path = evaluation_output_dir(run_dir, step, config, timescale) / "manifest.json"
-    if not path.exists():
-        return prepare_model(run_dir, step, timescale)
+def read_manifest(path):
+    path = Path(path)
     manifest = json.loads(path.read_text())
+    if manifest["format"] != MANIFEST_FORMAT or manifest["model_weights"] != "ema":
+        raise ValueError("invalid evaluation manifest")
+    for field in ("weights", "normalizers"):
+        if sha256(manifest[field]) != manifest[field + "_sha256"]:
+            raise ValueError(f"pinned {field} changed")
+    dataset = CompiledDatasetManifest.load(manifest["evaluation_dataset"])
     if (
-        manifest.get("version") != VERSION
-        or manifest.get("geometry") != LOCAL_GEOMETRY
-        or manifest.get("timescale") != timescale
-    ):
-        raise ValueError(f"model manifest geometry mismatch: {path}")
-    return manifest
-
-
-def model_status_valid(path, manifest, output):
-    if not path.exists():
-        return False
-    status = json.loads(path.read_text())
-    return (
-        status.get("version") == VERSION
-        and status.get("geometry") == LOCAL_GEOMETRY
-        and status["checkpoint_sha256"] == manifest["checkpoint_sha256"]
-        and (status["num_points"] == 0 or output.exists())
-    )
-
-
-def empty_dataset_error(exc, split):
-    return str(exc).startswith(f"No '{split}' sequence windows found")
-
-
-def score_model_study(run_dir, step=None, study_id=None, timescale=None):
-    manifest = (
-        prepare_model(run_dir, step, timescale)
-        if step is None
-        else load_model_manifest(run_dir, step, timescale)
-    )
-    study_id = selected_study(study_id, manifest["studies"])
-    output_dir = model_output_dir(manifest)
-    outputs = {split: output_dir / split / f"{study_id}.csv.gz" for split in SPLITS}
-    statuses = {split: output_dir / split / f"{study_id}.json" for split in SPLITS}
-    if all(
-        model_status_valid(statuses[split], manifest, outputs[split])
-        for split in SPLITS
-    ):
-        print(f"model study already complete: {study_id}")
-        return
-    if not torch.cuda.is_available():
-        raise RuntimeError("full model evaluation requires CUDA")
-
-    _, checkpoint = load_checkpoint(Path(manifest["checkpoint"]))
-    config = dict(checkpoint["config"])
-    config["run_dir"] = manifest["run_dir"]
-    config["studies"] = [study_id]
-    model_args = argparse.Namespace(**config)
-    args = timescale_args(model_args, manifest["timescale"])
-    taxonomy = TaxonomyVocabulary.from_dict(checkpoint["taxonomy"])
-    device = torch.device("cuda")
-    model = None
-
-    for split in SPLITS:
-        if model_status_valid(statuses[split], manifest, outputs[split]):
-            continue
-        try:
-            dataset = load_evaluation_dataset(args, taxonomy, split)
-        except ValueError as exc:
-            if not empty_dataset_error(exc, split):
-                raise
-            write_json(
-                statuses[split],
-                {
-                    "version": VERSION,
-                    "geometry": LOCAL_GEOMETRY,
-                    "checkpoint_sha256": manifest["checkpoint_sha256"],
-                    "split": split,
-                    "study_id": study_id,
-                    "num_points": 0,
-                    "identity_sha256": identity_sha256([]),
-                    "energy_sum_m": 0.0,
-                    "mean_energy_score_m": None,
-                    "skip_reason": str(exc),
-                },
-            )
-            print(f"model {split} {study_id}: 0 points")
-            continue
-        if model is None:
-            model = build_model(dataset, taxonomy, model_args, device)
-            restore_checkpoint(checkpoint, model, use_ema=True)
-            model.eval()
-
-        output_hw = dataset.output_hw
-        loader_kwargs = {
-            "batch_size": getattr(args, "validation_batch_size", None)
-            or args.batch_size,
-            "shuffle": False,
-            "num_workers": args.num_workers,
-            "collate_fn": collate_step_sequences,
-            "pin_memory": args.pin_memory,
+        dataset.manifest_sha256 != manifest["evaluation_dataset_sha256"]
+        or list(dataset.study_order) != manifest["study_order"]
+        or {
+            name: dataset.studies[name]["manifest_sha256"]
+            for name in dataset.study_order
         }
-        if args.num_workers:
-            loader_kwargs["prefetch_factor"] = args.prefetch_factor
-            loader_kwargs["persistent_workers"] = False
-        loader = DataLoader(dataset, **loader_kwargs)
-        point_ids = []
-        total = 0.0
-        count = 0
-        with (
-            atomic_csv(outputs[split], SCORE_FIELDS) as writer,
-            torch.inference_mode(),
-        ):
-            for batch in loader:
-                eval_batch = batch
-                eval_out = forward_batch(
-                    model,
-                    batch,
-                    device,
-                    use_amp=True,
-                    loss_last_n=1,
-                )
-                n = int(eval_batch["real_mask"].shape[0])
-                logits = eval_out["loss_logits"]
-                probs = torch.softmax(logits.double(), dim=-1).reshape(
-                    n, *output_hw
-                )
-                scores = (
-                    grid_energy_scores(
-                        probs,
-                        eval_batch["target_xy_m"].to(device),
-                        eval_batch["scale_features"]
-                        .exp()
-                        .squeeze(-1)
-                        .to(device),
-                    )
-                    .cpu()
-                    .tolist()
-                )
-                for current_study, point_id, score in zip(
-                    eval_batch["study_id"],
-                    eval_batch["point_id_start"].tolist(),
-                    scores,
-                ):
-                    if current_study != study_id or not math.isfinite(score):
-                        raise ValueError(
-                            f"invalid model score: {current_study}/{point_id}"
-                        )
-                    writer.writerow(
-                        {
-                            "study_id": study_id,
-                            "point_id_start": point_id,
-                            "energy_score_m": repr(float(score)),
-                        }
-                    )
-                    point_ids.append(int(point_id))
-                    total += float(score)
-                count += n
-        if count != len(dataset) or len(set(point_ids)) != count:
-            raise ValueError(f"model coverage mismatch: {split} {study_id}")
-        write_json(
-            statuses[split],
-            {
-                "version": VERSION,
-                "geometry": LOCAL_GEOMETRY,
-                "checkpoint_sha256": manifest["checkpoint_sha256"],
-                "split": split,
-                "study_id": study_id,
-                "num_points": count,
-                "identity_sha256": identity_sha256(
-                    [(study_id, point_id) for point_id in point_ids]
-                ),
-                "energy_sum_m": total,
-                "mean_energy_score_m": total / count,
-                "skip_reason": None,
-            },
-        )
-        print(f"model {split} {study_id}: {count} points")
-
-
-def aggregate_model(run_dir, step, timescale=None):
-    manifest = load_model_manifest(run_dir, step, timescale)
-    run_dir = Path(manifest["run_dir"])
-    output_dir = model_output_dir(manifest)
-    run_dirs, baseline_sources = resolve_baseline_runs(
-        RESULTS_ROOT, (manifest["timescale"],)
+        != manifest["study_manifests"]
+    ):
+        raise ValueError("pinned evaluation dataset changed")
+    normalizers = json.loads(Path(manifest["normalizers"]).read_text())
+    validate_normalizers(
+        normalizers, dataset.manifest_sha256, manifest["geometry"], dataset.study_order
     )
-    study_rows = []
-    result = {
-        "version": VERSION,
-        "run_dir": str(run_dir),
-        "step": step,
-        "checkpoint_sha256": manifest["checkpoint_sha256"],
-        "timescale": manifest["timescale"],
-        "metric": METRIC,
-        "geometry": LOCAL_GEOMETRY,
-        "mean_loss": manifest["mean_loss"],
-        "validation_manifest_sha256": manifest["validation_manifest_sha256"],
-        "baseline_sources": baseline_sources,
-        "splits": {},
+    return manifest, normalizers
+
+
+def shard_paths(manifest_path, horizon, study, split):
+    directory = Path(manifest_path).parent / "shards" / horizon / study
+    return directory / f"{split}.csv.gz", directory / f"{split}.json"
+
+
+def expected_shard(manifest_path, manifest, normalizers, horizon, study, split):
+    record = normalizers["groups"][horizon][split][study]
+    return {
+        "horizon": horizon,
+        "split": split,
+        "study_id": study,
+        "count": record["count"],
+        "identity_sha256": record["identity_sha256"],
+        "source_checkpoint_sha256": manifest["source_checkpoint_sha256"],
+        "weights_sha256": manifest["weights_sha256"],
+        "evaluation_dataset_sha256": manifest["evaluation_dataset_sha256"],
+        "study_manifest_sha256": manifest["study_manifests"][study],
+        "geometry": manifest["geometry"],
+        "manifest_sha256": sha256(manifest_path),
+        "precision": "cuda-bfloat16-autocast",
+        "complete": True,
     }
 
-    for split in SPLITS:
-        full_rows = []
-        common_rows = []
-        method_ratios = {MODEL_METHOD: [], **{method: [] for method in BASELINES}}
-        zero_nomove_studies = []
-        missing_baseline_studies = []
-        source_digest = hashlib.sha256()
-        for study_id in sorted(manifest["studies"]):
-            status_path = output_dir / split / f"{study_id}.json"
-            if not status_path.exists():
-                raise FileNotFoundError(f"missing model status: {status_path}")
-            status = json.loads(status_path.read_text())
-            if (
-                status.get("version") != VERSION
-                or status.get("geometry") != LOCAL_GEOMETRY
-                or status["checkpoint_sha256"] != manifest["checkpoint_sha256"]
-            ):
-                raise ValueError(f"stale model status: {status_path}")
-            if status["num_points"] == 0:
-                continue
-            model_scores = read_scores(
-                output_dir / split / f"{study_id}.csv.gz", study_id
-            )
-            if len(model_scores) != status["num_points"]:
-                raise ValueError(f"model row-count mismatch: {split} {study_id}")
-            mean_full = sum(model_scores.values()) / len(model_scores)
-            full_rows.extend((study_id, point_id) for point_id in model_scores)
-            study_rows.append(
-                {
-                    "split": split,
-                    "cohort": "full",
-                    "study_id": study_id,
-                    "method": MODEL_METHOD,
-                    "num_points": len(model_scores),
-                    "mean_energy_score_m": mean_full,
-                    "no_move_mean_energy_score_m": "",
-                    "normalized_energy_score": "",
-                }
-            )
 
-            try:
-                baseline_scores, common_ids, provenance = (
-                    read_baseline_study_scores(
-                        run_dirs,
-                        manifest["timescale"],
-                        study_id,
-                        split,
-                    )
-                )
-            except FileNotFoundError:
-                missing_baseline_studies.append(study_id)
-                continue
-            for method, source in provenance.items():
-                source_digest.update(
-                    json.dumps(
-                        (study_id, method, source),
-                        sort_keys=True,
-                        separators=(",", ":"),
-                    ).encode()
-                )
-                source_digest.update(b"\n")
-
-            common_ids.intersection_update(model_scores)
-            if not common_ids:
-                continue
-            means = {
-                MODEL_METHOD: sum(model_scores[point_id] for point_id in common_ids)
-                / len(common_ids),
-                **{
-                    method: sum(scores[point_id] for point_id in common_ids)
-                    / len(common_ids)
-                    for method, scores in baseline_scores.items()
-                },
+def read_shard(scores_path, metadata_path, expected):
+    metadata = json.loads(Path(metadata_path).read_text())
+    if any(metadata.get(key) != value for key, value in expected.items()):
+        raise ValueError(f"stale or incomplete shard: {metadata_path}")
+    if sha256(scores_path) != metadata["scores_sha256"]:
+        raise ValueError(f"shard score file changed: {scores_path}")
+    with gzip.open(scores_path, "rt", newline="") as handle:
+        rows = [
+            {
+                "study_id": r["study_id"],
+                "point_id_start": int(r["point_id_start"]),
+                "nll": float(r["nll"]),
+                "energy_score_m": float(r["energy_score_m"]),
             }
-            no_move = means["baseline_nomove"]
-            if no_move <= 0:
-                zero_nomove_studies.append(study_id)
-                continue
-            common_rows.extend((study_id, point_id) for point_id in common_ids)
-            for method, mean in means.items():
-                ratio = mean / no_move
-                method_ratios[method].append(ratio)
-                study_rows.append(
-                    {
-                        "split": split,
-                        "cohort": "common",
-                        "study_id": study_id,
-                        "method": method,
-                        "num_points": len(common_ids),
-                        "mean_energy_score_m": mean,
-                        "no_move_mean_energy_score_m": no_move,
-                        "normalized_energy_score": ratio,
-                    }
-                )
-
-        full_means = [
-            row["mean_energy_score_m"]
-            for row in study_rows
-            if row["split"] == split
-            and row["cohort"] == "full"
-            and row["method"] == MODEL_METHOD
+            for r in csv.DictReader(handle)
         ]
-        methods = {
-            method: {
-                "normalized_study_macro_energy": sum(ratios) / len(ratios),
-                "num_studies": len(ratios),
-            }
-            for method, ratios in method_ratios.items()
-            if ratios
-        }
-        if MODEL_METHOD not in methods:
-            raise ValueError(
-                f"no common native MoveBench baseline cohort for "
-                f"{manifest['timescale']} {split}"
+    check_case_set(rows, expected)
+    return rows
+
+
+def check_case_set(rows, expected):
+    ids = sorted((r["study_id"], r["point_id_start"]) for r in rows)
+    if (
+        len(ids) != len(set(ids))
+        or len(ids) != expected["count"]
+        or identity_hash(ids) != expected["identity_sha256"]
+    ):
+        raise ValueError("missing, duplicate, or unexpected scored identities")
+    if any(
+        not math.isfinite(row["nll"]) or not math.isfinite(row["energy_score_m"])
+        for row in rows
+    ):
+        raise ValueError("nonfinite shard score")
+
+
+def score(manifest_path, horizon, study, *, device, num_workers=None, batch_size=None):
+    manifest, normalizers = read_manifest(manifest_path)
+    if horizon not in manifest["horizons"] or study not in manifest["study_order"]:
+        raise ValueError("unexpected execution shard")
+    model = taxonomy = metadata = compiled = None
+    for split in manifest["splits"]:
+        paths = shard_paths(manifest_path, horizon, study, split)
+        expected = expected_shard(
+            manifest_path, manifest, normalizers, horizon, study, split
+        )
+        if paths[1].exists():
+            read_shard(*paths, expected)
+            continue
+        rows = []
+        if expected["count"]:
+            if device.type != "cuda":
+                raise ValueError("benchmark scoring requires CUDA bfloat16 precision")
+            if model is None:
+                model, taxonomy, metadata = load_evaluation_model(
+                    manifest["weights"], device
+                )
+                if (
+                    metadata["source_checkpoint_sha256"]
+                    != manifest["source_checkpoint_sha256"]
+                    or metadata["step"] != manifest["step"]
+                ):
+                    raise ValueError(
+                        "weights provenance disagrees with pinned manifest"
+                    )
+                compiled = CompiledDataset(manifest["evaluation_dataset"], taxonomy)
+            config = metadata["config"]
+            dataset = EvaluationCases(
+                compiled,
+                horizon,
+                split,
+                config["data"]["context_length"],
+                study_id=study,
             )
-        result["splits"][split] = {
-            "full": {
-                "num_points": len(full_rows),
-                "num_studies": len(full_means),
-                "cohort_sha256": identity_sha256(full_rows),
-                "raw_study_macro_energy_m": sum(full_means) / len(full_means),
-            },
-            "common": {
-                "num_points": len(common_rows),
-                "num_studies": methods[MODEL_METHOD]["num_studies"],
-                "cohort_sha256": identity_sha256(common_rows),
-                "source_metrics_sha256": source_digest.hexdigest(),
-                "excluded_missing_baseline_studies": missing_baseline_studies,
-                "excluded_zero_nomove_studies": zero_nomove_studies,
-                "methods": methods,
-            },
-        }
+            rows = list(
+                score_dataset(
+                    model,
+                    dataset,
+                    config,
+                    device,
+                    num_workers=num_workers,
+                    batch_size=batch_size,
+                )
+            )
+        check_case_set(rows, expected)
+        with atomic_file(paths[0]) as raw:
+            with gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as zipped:
+                with io.TextIOWrapper(zipped, encoding="utf-8", newline="") as handle:
+                    writer = csv.DictWriter(
+                        handle,
+                        fieldnames=[
+                            "study_id",
+                            "point_id_start",
+                            "nll",
+                            "energy_score_m",
+                        ],
+                    )
+                    writer.writeheader()
+                    writer.writerows(rows)
+        write_json(paths[1], {**expected, "scores_sha256": sha256(paths[0])})
+        print(horizon, study, split, len(rows), flush=True)
 
-    fields = (
-        "split",
-        "cohort",
-        "study_id",
-        "method",
-        "num_points",
-        "mean_energy_score_m",
-        "no_move_mean_energy_score_m",
-        "normalized_energy_score",
+
+def aggregate(manifest_path, horizon, *, log=True):
+    manifest, normalizers = read_manifest(manifest_path)
+    if horizon not in manifest["horizons"]:
+        raise ValueError("unexpected horizon")
+    expected_metadata = {
+        shard_paths(manifest_path, horizon, study, split)[1]
+        for study in manifest["study_order"]
+        for split in manifest["splits"]
+    }
+    actual_metadata = set(
+        (Path(manifest_path).parent / "shards" / horizon).glob("*/*.json")
     )
-    with atomic_csv(output_dir / "study_metrics.csv.gz", fields) as writer:
-        writer.writerows(study_rows)
-    write_json(output_dir / "summary.json", result)
+    if actual_metadata - expected_metadata:
+        raise ValueError("unexpected study/split shards")
+    splits = {}
+    for split in manifest["splits"]:
+        studies = {}
+        count = 0
+        for study in manifest["study_order"]:
+            paths = shard_paths(manifest_path, horizon, study, split)
+            if not all(path.exists() for path in paths):
+                raise RuntimeError(f"missing required shard: {horizon} {study} {split}")
+            rows = read_shard(
+                *paths,
+                expected_shard(
+                    manifest_path, manifest, normalizers, horizon, study, split
+                ),
+            )
+            group = study_macro(rows, normalizers["groups"][horizon][split])
+            count += group["count"]
+            studies.update(group["studies"])
+        splits[split] = {
+            "count": count,
+            "studies": studies,
+            "normalized_study_macro_energy": sum(
+                studies[name]["normalized_energy"] for name in sorted(studies)
+            )
+            / len(studies),
+        }
+    result = {
+        "step": manifest["step"],
+        "complete": True,
+        "manifest_sha256": sha256(manifest_path),
+        "source_checkpoint_sha256": manifest["source_checkpoint_sha256"],
+        "weights_sha256": manifest["weights_sha256"],
+        "groups": {horizon: splits},
+    }
+    output = Path(manifest_path).parent / f"aggregate-{horizon}.json"
+    write_json(output, result)
+    if log:
+        weights = torch.load(
+            manifest["weights"], map_location="cpu", weights_only=False
+        )
+        run = start_logging(
+            weights["config"],
+            "full_evaluation",
+            manifest["weights_sha256"][:12] + "-" + horizon,
+            output.parent,
+            extra={"manifest": manifest},
+        )
+        log_evaluation(run, result)
+        run.finish()
+    return result
 
-    config = json.loads((run_dir / "config.json").read_text())
-    config["run_dir"] = str(run_dir)
-    log_full_evaluation_result(config, result, output_dir / "wandb.lock")
-    print(json.dumps(result, indent=2))
+
+def assess(manifest_path):
+    manifest, _ = read_manifest(manifest_path)
+    reference = reference_manifest()
+    groups, means, gates = {}, {}, {}
+    for horizon in manifest["horizons"]:
+        result = json.loads(
+            (Path(manifest_path).parent / f"aggregate-{horizon}.json").read_text()
+        )
+        if (
+            result.get("complete") is not True
+            or result["manifest_sha256"] != sha256(manifest_path)
+            or result["weights_sha256"] != manifest["weights_sha256"]
+        ):
+            raise ValueError("missing or mismatched aggregate")
+        groups[horizon] = result["groups"][horizon]
+        for split in manifest["splits"]:
+            actual, expected = (
+                groups[horizon][split],
+                reference["groups"][horizon][split],
+            )
+            if (
+                actual["count"] != expected["count"]
+                or len(actual["studies"]) != expected["studies"]
+            ):
+                raise ValueError("full reference coverage not met")
+            gates[f"{horizon}/{split}"] = (
+                actual["normalized_study_macro_energy"] <= expected["score"] * 1.02
+            )
+    for split in manifest["splits"]:
+        means[split] = (
+            sum(
+                groups[h][split]["normalized_study_macro_energy"]
+                for h in manifest["horizons"]
+            )
+            / 4
+        )
+        gates[split] = (
+            means[split] <= reference["acceptance"]["split_reference"][split] * 1.01
+        )
+    weights = torch.load(manifest["weights"], map_location="cpu", weights_only=False)
+    config, preset = weights["config"], load_config(
+        "configs/models/raw-gaussian-fourier.yaml"
+    )
+    training_keys = (
+        "seed",
+        "batch_size",
+        "learning_rate",
+        "weight_decay",
+        "ema_decay",
+        "max_steps",
+        "validation_interval",
+    )
+    data_keys = (
+        "context_length",
+        "horizon_min_hours",
+        "horizon_max_hours",
+        "horizon_power",
+        "study_sampling_alpha",
+        "target_time_tolerance_factor",
+    )
+    gates["fresh_reference_recipe"] = (
+        manifest["provenance"]["kind"] == "native-run"
+        and manifest["selection"].get("final") is True
+        and config["model"] == preset["model"]
+        and all(
+            config["training"][key] == preset["training"][key] for key in training_keys
+        )
+        and all(config["data"][key] == preset["data"][key] for key in data_keys)
+    )
+    result = {
+        "complete": True,
+        "passed": all(gates.values()),
+        "gates": gates,
+        "split_means": means,
+        "manifest_sha256": sha256(manifest_path),
+        "source_checkpoint_sha256": manifest["source_checkpoint_sha256"],
+        "weights_sha256": manifest["weights_sha256"],
+        "groups": groups,
+    }
+    write_json(Path(manifest_path).parent / "acceptance.json", result)
     return result
 
 
 def main():
-    args = parse_args()
-    if args.command == "model-study":
-        score_model_study(
-            args.run_dir, args.step, args.study_id, args.timescale
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="operation", required=True)
+    p = sub.add_parser("prepare")
+    inputs = p.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--run-dir", type=Path)
+    inputs.add_argument("--weights", type=Path)
+    p.add_argument("--output-dir", type=Path)
+    p = sub.add_parser("score")
+    p.add_argument("--manifest", type=Path, required=True)
+    p.add_argument("--horizon", required=True)
+    selection = p.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--study-id")
+    selection.add_argument("--array-task", action="store_true")
+    p.add_argument("--num-workers", type=int)
+    p.add_argument("--batch-size", type=int)
+    for name in ("aggregate", "assess"):
+        p = sub.add_parser(name)
+        p.add_argument("--manifest", type=Path, required=True)
+        if name == "aggregate":
+            p.add_argument("--horizon", required=True)
+    args = parser.parse_args()
+    if args.operation == "prepare":
+        print(prepare(args.run_dir, weights=args.weights, output_dir=args.output_dir))
+    elif args.operation == "score":
+        study = args.study_id
+        if args.array_task:
+            manifest, _ = read_manifest(args.manifest)
+            study = manifest["study_order"][int(os.environ["SLURM_ARRAY_TASK_ID"])]
+        if (
+            args.num_workers is not None
+            and args.num_workers < 0
+            or args.batch_size is not None
+            and args.batch_size <= 0
+        ):
+            parser.error("workers must be nonnegative; batch size must be positive")
+        score(
+            args.manifest,
+            args.horizon,
+            study,
+            device=torch.device("cuda"),
+            num_workers=args.num_workers,
+            batch_size=args.batch_size,
         )
+    elif args.operation == "aggregate":
+        print(json.dumps(aggregate(args.manifest, args.horizon), indent=2))
     else:
-        aggregate_model(args.run_dir, args.step, args.timescale)
+        print(json.dumps(assess(args.manifest), indent=2))
 
 
 if __name__ == "__main__":

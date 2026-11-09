@@ -1,0 +1,253 @@
+{
+  "device": "cpu",
+  "evaluations": [
+    {
+      "count": 3,
+      "energy": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "horizon": "1h",
+      "lengths": [
+        24,
+        512,
+        173
+      ],
+      "logits": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "nll": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "probabilities": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "split": "test_temporal"
+    },
+    {
+      "count": 3,
+      "energy": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "horizon": "1h",
+      "lengths": [
+        2,
+        512,
+        512
+      ],
+      "logits": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "nll": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "probabilities": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "split": "test_individual"
+    },
+    {
+      "count": 3,
+      "energy": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "horizon": "12h",
+      "lengths": [
+        41,
+        512,
+        269
+      ],
+      "logits": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "nll": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "probabilities": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "split": "test_temporal"
+    },
+    {
+      "count": 3,
+      "energy": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "horizon": "12h",
+      "lengths": [
+        2,
+        512,
+        299
+      ],
+      "logits": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "nll": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "probabilities": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "split": "test_individual"
+    },
+    {
+      "count": 3,
+      "energy": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "horizon": "1d",
+      "lengths": [
+        40,
+        512,
+        512
+      ],
+      "logits": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "nll": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "probabilities": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "split": "test_temporal"
+    },
+    {
+      "count": 3,
+      "energy": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "horizon": "1d",
+      "lengths": [
+        2,
+        512,
+        109
+      ],
+      "logits": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "nll": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "probabilities": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "split": "test_individual"
+    },
+    {
+      "count": 3,
+      "energy": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "horizon": "7d",
+      "lengths": [
+        67,
+        512,
+        419
+      ],
+      "logits": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "nll": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "probabilities": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "split": "test_temporal"
+    },
+    {
+      "count": 3,
+      "energy": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "horizon": "7d",
+      "lengths": [
+        2,
+        512,
+        41
+      ],
+      "logits": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "nll": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "probabilities": {
+        "max_abs": 0.0,
+        "max_relative": 0.0,
+        "nonfinite": 0
+      },
+      "split": "test_individual"
+    }
+  ],
+  "exact_training_sample_indices": [
+    0,
+    1,
+    20000
+  ],
+  "fixture_sha256": "0da4dbab283348c33c70fdb180e3aac081bae466e60926b17b99e3d6bf8d790c",
+  "gpu": null,
+  "weights_sha256": "0321e1bcf50d4ba9cf4791e5a1778509776756406e94b2a06256ec0e66b30847"
+}

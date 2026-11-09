@@ -1,1 +1,1 @@
-"""Steppy dataloader and model modules."""
+"""Raw-observation Gaussian Fourier forecasting."""
