@@ -104,6 +104,8 @@ def validate(
         "model_weights": "ema",
         "complete": sample_limit is None,
         "checkpoint_sha256": digest,
+        "source_checkpoint_sha256": metadata.get("source_checkpoint_sha256", digest),
+        "weights_artifact_sha256": None if native else digest,
         "validation_manifest_sha256": sha256(config["data"]["validation_manifest"]),
         "evaluation_dataset_sha256": compiled.manifest.manifest_sha256,
         "geometry": manifest["geometry"],

@@ -1,0 +1,17 @@
+{
+  "python": "3.11.15 | packaged by conda-forge | (main, Mar  5 2026, 16:45:40) [GCC 14.3.0]",
+  "movebench": {
+    "git_revision": "16b634e1c1e02eaef0b0e690f676e0cfbf14fcb9",
+    "geometry": "aeqd_wgs84_per_observation_v2",
+    "repository": "movebench",
+    "version": 1,
+    "verified_files": {
+      "__init__.py": "23861b42b9be0e52c11e014d6529ea73f57f978636ea77eed5dc469d8c0f2010",
+      "geometry.py": "21c44dcfe427e1775ff751589fbca6b2b7981cee759eaa325210ab47bc2c31c3",
+      "trajectories.py": "d20c8d9ec8249e717f66e432640e6702e1af1ffec9a30a64d06ce6c5fb420185",
+      "bench/evaluation/energy.py": "75b54e6c10abb4294f6b68da05d19cb258a1d19d05dc027635366f1abacfb351"
+    }
+  },
+  "installed_path": "/data/vision/beery/scratch/justin/steppy2/.venv/lib/python3.11/site-packages/movebench",
+  "requirements_lock_sha256": "3816dfd6d60c385a026c6b244bfe8a260918b5d48c6063c82613117c07dc1add"
+}

@@ -12,9 +12,6 @@ import torch
 
 TAXONOMY_RANKS = ("kingdom", "phylum", "class", "order", "family", "genus", "species")
 
-# The raw AMT Deer trajectories use this common-name placeholder.
-NAME_OVERRIDES = {"deer": "Cervus elaphus"}
-
 
 @dataclass(frozen=True)
 class TaxonomyVocabulary:

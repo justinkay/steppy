@@ -22,7 +22,7 @@ from steppy.artifacts import (
     write_json,
 )
 from steppy.compiled_data import CompiledDataset, CompiledDatasetManifest
-from steppy.config import load_config
+from steppy.config import ROOT, load_config
 from steppy.data import EvaluationCases
 from steppy.evaluation import load_evaluation_model, score_dataset, study_macro
 from steppy.taxonomy import TaxonomyVocabulary
@@ -403,6 +403,8 @@ def assess(manifest_path):
     manifest, _ = read_manifest(manifest_path)
     reference = reference_manifest()
     groups, means, gates = {}, {}, {}
+    historical_path = ROOT / "reference_results/historical-study-metrics.json"
+    historical = json.loads(historical_path.read_text())
     for horizon in manifest["horizons"]:
         result = json.loads(
             (Path(manifest_path).parent / f"aggregate-{horizon}.json").read_text()
@@ -427,6 +429,26 @@ def assess(manifest_path):
             gates[f"{horizon}/{split}"] = (
                 actual["normalized_study_macro_energy"] <= expected["score"] * 1.02
             )
+            previous = historical["groups"][horizon][split]
+            if set(actual["studies"]) != set(previous):
+                raise ValueError("historical per-study coverage changed")
+            for study, metrics in actual["studies"].items():
+                old = previous[study]
+                if metrics["count"] != old["count"]:
+                    raise ValueError("historical study case count changed")
+                metrics["historical_mean_energy_m"] = old["mean_energy_m"]
+                metrics["historical_normalized_energy"] = old["normalized_energy"]
+                metrics["mean_energy_change_m"] = (
+                    metrics["mean_energy_m"] - old["mean_energy_m"]
+                )
+                metrics["normalized_energy_change"] = (
+                    metrics["normalized_energy"] - old["normalized_energy"]
+                )
+                metrics["relative_normalized_energy_change"] = (
+                    metrics["normalized_energy_change"] / old["normalized_energy"]
+                    if old["normalized_energy"]
+                    else None
+                )
     for split in manifest["splits"]:
         means[split] = (
             sum(
@@ -471,6 +493,7 @@ def assess(manifest_path):
     result = {
         "complete": True,
         "passed": all(gates.values()),
+        "historical_study_metrics_sha256": sha256(historical_path),
         "gates": gates,
         "split_means": means,
         "manifest_sha256": sha256(manifest_path),

@@ -389,11 +389,16 @@ def test_acceptance_gates_cannot_trade_off_groups_or_use_reference_import(
         "selection": {"final": True},
     }
     monkeypatch.setattr(full_evaluate, "read_manifest", lambda path: (manifest, {}))
+    historical = json.loads(
+        (
+            full_evaluate.ROOT / "reference_results/historical-study-metrics.json"
+        ).read_text()
+    )
     for horizon, splits in reference["groups"].items():
         groups = {
             split: {
                 "count": entry["count"],
-                "studies": {str(i): {} for i in range(entry["studies"])},
+                "studies": historical["groups"][horizon][split],
                 "normalized_study_macro_energy": entry["score"],
             }
             for split, entry in splits.items()
@@ -407,7 +412,14 @@ def test_acceptance_gates_cannot_trade_off_groups_or_use_reference_import(
                 "groups": {horizon: groups},
             },
         )
-    assert full_evaluate.assess(path)["passed"]
+    assessed = full_evaluate.assess(path)
+    assert assessed["passed"]
+    assert all(
+        m["normalized_energy_change"] == 0
+        for groups in assessed["groups"].values()
+        for group in groups.values()
+        for m in group["studies"].values()
+    )
     manifest["provenance"]["kind"] = "reference-import"
     assert not full_evaluate.assess(path)["passed"]
     manifest["provenance"]["kind"] = "native-run"
@@ -417,3 +429,61 @@ def test_acceptance_gates_cannot_trade_off_groups_or_use_reference_import(
     write_json(group, payload)
     result = full_evaluate.assess(path)
     assert not result["passed"] and not result["gates"]["1h/test_temporal"]
+
+
+def test_concurrent_validation_completions_keep_best(tmp_path):
+    import multiprocessing
+
+    config = run_files(tmp_path)
+    processes = []
+    for step, score in ((6, 0.6), (2, 0.7), (4, 0.5)):
+        path = tmp_path / f"checkpoints/step_{step}.pt"
+        process = multiprocessing.get_context("fork").Process(
+            target=lifecycle.commit_result,
+            args=(tmp_path, path, result_for(path, step, score, config), config),
+        )
+        process.start()
+        processes.append(process)
+    for process in processes:
+        process.join(timeout=20)
+        assert process.exitcode == 0
+    assert lifecycle.select_best(tmp_path, config, final=True)["step"] == 4
+
+
+def test_real_zero_case_scoring_writes_reusable_complete_shards(tmp_path, monkeypatch):
+    path = tmp_path / "manifest.json"
+    path.write_text("{}")
+    manifest = {
+        "horizons": ["1h"],
+        "study_order": ["empty"],
+        "splits": ["test_temporal", "test_individual"],
+        "source_checkpoint_sha256": "source",
+        "weights_sha256": "weights",
+        "evaluation_dataset_sha256": "dataset",
+        "study_manifests": {"empty": "study"},
+        "geometry": "geometry",
+    }
+    normalizers = {
+        "groups": {
+            "1h": {
+                split: {"empty": {"count": 0, "identity_sha256": identity_hash([])}}
+                for split in manifest["splits"]
+            }
+        }
+    }
+    monkeypatch.setattr(
+        full_evaluate, "read_manifest", lambda path: (manifest, normalizers)
+    )
+    full_evaluate.score(path, "1h", "empty", device=torch.device("cpu"))
+    for split in manifest["splits"]:
+        files = full_evaluate.shard_paths(path, "1h", "empty", split)
+        assert (
+            full_evaluate.read_shard(
+                *files,
+                full_evaluate.expected_shard(
+                    path, manifest, normalizers, "1h", "empty", split
+                ),
+            )
+            == []
+        )
+    full_evaluate.score(path, "1h", "empty", device=torch.device("cpu"))
