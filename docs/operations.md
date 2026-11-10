@@ -95,7 +95,7 @@ Raw model state, AdamW, EMA and Torch CPU/CUDA RNG states are restored. The next
 
 ## Validation modes and retries
 
-`training.validation_mode` accepts `inline` (preset default) or `async_slurm`. Both invoke `validate.py` against the same immutable completed-step checkpoint and frozen cohort. Inline waits in the training allocation; async submits the configured A100 validation profile and continues. Failed validations retain their checkpoints; successes are never repeated on resume. Out-of-order completions select by `(normalized study-macro energy, step)` under a lock. The final selection requires all 50 scheduled results.
+`training.validation_mode` accepts `inline` (preset default) or `async_slurm`. Both invoke `validate.py` against the same immutable completed-step checkpoint and frozen cohort. Inline waits in the training allocation; async submits the configured A100 validation profile and continues. Separate validation jobs use QoS `vision-beery-free`, including `scripts/qualify_reference.slurm`. Inline validation inherits the training allocation's QoS (`vision-beery-main` with the default training profile). Failed validations retain their checkpoints; successes are never repeated on resume. Out-of-order completions select by `(normalized study-macro energy, step)` under a lock. The final selection requires all 50 scheduled results.
 
 Set async mode in an explicit config before a fresh launch, or make the recorded operational change on resume:
 
@@ -128,7 +128,7 @@ Preparation requires the complete training budget and successful validation sche
   --run-dir runs/production/raw-gaussian-fourier-seed1
 ```
 
-There are 147 study tasks per horizon and a cap of 16 concurrent workers **per horizon**, allowing **64 simultaneous GPU workers** across four horizons. Aggregators depend on successful completion of their arrays; acceptance assessment depends on every aggregator. The launcher records submitted job IDs. No automatic relaunch or alternative seed is performed on a failed performance gate.
+Full-evaluation scoring, CPU aggregation, and acceptance assessment default to QoS `vision-beery-free` on partition `vision-beery`. There are 147 study tasks per horizon and a cap of 16 concurrent workers **per horizon**, allowing **64 simultaneous GPU workers** across four horizons. Aggregators depend on successful completion of their arrays; acceptance assessment depends on every aggregator. The launcher records submitted job IDs. No automatic relaunch or alternative seed is performed on a failed performance gate.
 
 The prepared manifest path is printed by `prepare`; use that literal path for manual shards:
 

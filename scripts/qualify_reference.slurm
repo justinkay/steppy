@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #SBATCH --partition=vision-beery
-#SBATCH --qos=vision-beery-main
+#SBATCH --qos=vision-beery-free
 #SBATCH --account=vision-beery
 #SBATCH --mem=64GB
 #SBATCH --cpus-per-task=16

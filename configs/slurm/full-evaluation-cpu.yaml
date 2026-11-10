@@ -1,6 +1,6 @@
 defaults:
   partition: vision-beery
-  qos: vision-beery-main
+  qos: vision-beery-free
   account: vision-beery
   mem: 64GB
   cpus_per_task: 16
