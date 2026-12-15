@@ -2,7 +2,9 @@
 
 import argparse
 from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 import csv
 import hashlib
 import json
@@ -383,6 +385,12 @@ def thin_indices(times):
     return np.asarray(kept, dtype=np.int64)
 
 
+def read_source(source, transform=None):
+    removed, changes = Counter(), Counter()
+    tracks = list(read_tracks(source, False, removed, changes, transform))
+    return tracks, removed, changes
+
+
 def clean_studies(sources, studies, taxonomy, counts, report, screening, transform=None):
     tracks = []
     changes_total = report.setdefault("changes", Counter())
@@ -396,16 +404,18 @@ def clean_studies(sources, studies, taxonomy, counts, report, screening, transfo
     test = pd.concat(protected, ignore_index=True).drop_duplicates()
     if not len(test):
         raise ValueError(f"No held-out MoveBench observations under {studies}")
-    for source_index, source in enumerate(sources, 1):
-        removed, changes = Counter(), Counter()
-        tracks.extend(read_tracks(source, False, removed, changes, transform))
-        counts.update(removed)
-        changes_total.update(changes)
-        report["inputs"].append(dict(path=str(source.path), sha256=sha256(source.path),
-                                     priority=source.priority, rows=removed, changes=changes,
-                                     metadata=[dict(path=str(p), sha256=sha256(p)) for p in source.metadata]))
-        if source_index % 25 == 0 or source_index == len(sources):
-            print(f"Read {source_index}/{len(sources)} sources: {counts['input']:,} rows", flush=True)
+    # map returns results in input order, preserving deterministic source ownership.
+    with ProcessPoolExecutor(max_workers=min(4, len(sources))) as pool:
+        loaded = pool.map(partial(read_source, transform=transform), sources)
+        for source_index, (source, (animals, removed, changes)) in enumerate(zip(sources, loaded), 1):
+            tracks.extend(animals)
+            counts.update(removed)
+            changes_total.update(changes)
+            report["inputs"].append(dict(path=str(source.path), sha256=sha256(source.path),
+                                         priority=source.priority, rows=removed, changes=changes,
+                                         metadata=[dict(path=str(p), sha256=sha256(p)) for p in source.metadata]))
+            if source_index % 25 == 0 or source_index == len(sources):
+                print(f"Read {source_index}/{len(sources)} sources: {counts['input']:,} rows", flush=True)
     unreviewed = set().union(*(set(t.fixes[TAXON]) for t in tracks if not t.benchmark)) - set(taxonomy.by_input)
     if unreviewed:
         raise ValueError(f"Taxa need reviewed local mappings: {sorted(unreviewed)}")
@@ -761,6 +771,11 @@ def compile_study(root, study, rows, compiler_sha, origins):
     return dict(manifest=path.relative_to(root).as_posix(), row_count=n, manifest_sha256=sha256(path))
 
 
+def compile_prepared_study(item, root, compiler_sha):
+    study, rows, origins = item
+    return study, len(rows), compile_study(root, study, rows, compiler_sha, origins)
+
+
 def prepare(sources, studies, output, taxonomy_csv=ROOT / "taxonomy_mappings.csv", transform=None,
             excluded_identities=()):
     if output.exists():
@@ -774,7 +789,7 @@ def prepare(sources, studies, output, taxonomy_csv=ROOT / "taxonomy_mappings.csv
                   excluded_identities=[*EXCLUDED_IDENTITIES, *excluded_identities])
     if transform is not None:
         import inspect
-        report["extension_sha256"] = sha256(inspect.getsourcefile(transform))
+        report["extension_sha256"] = sha256(inspect.getsourcefile(getattr(transform, "func", transform)))
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent) as temporary:
         root = Path(temporary)
@@ -786,16 +801,18 @@ def prepare(sources, studies, output, taxonomy_csv=ROOT / "taxonomy_mappings.csv
                 writer = csv.DictWriter(handle, fieldnames=list(taxonomy.rows[0]))
                 writer.writerow({"input_name": UNKNOWN})
             taxonomy = load_taxonomy_vocabulary(root / "taxonomy_mappings.csv")
-        for study, rows, origins in clean_studies(sources, studies, taxonomy, counts, report, screening, transform):
-            entry = compile_study(root, study, rows, compiler_sha, origins)
-            if entry is None:
-                counts["unsupported"] += len(rows)
-                report["unsupported"].append(dict(study=study, points=len(rows),
-                                                  reason="No valid forecast pair at a supported horizon"))
-                continue
-            entries[study] = entry
-            counts["retained"] += len(rows)
-            print(study, len(rows), flush=True)
+        cleaned = clean_studies(sources, studies, taxonomy, counts, report, screening, transform)
+        with ProcessPoolExecutor(max_workers=4) as pool:
+            compiled = pool.map(partial(compile_prepared_study, root=root, compiler_sha=compiler_sha), cleaned)
+            for study, n, entry in compiled:
+                if entry is None:
+                    counts["unsupported"] += n
+                    report["unsupported"].append(dict(study=study, points=n,
+                                                      reason="No valid forecast pair at a supported horizon"))
+                    continue
+                entries[study] = entry
+                counts["retained"] += n
+                print(study, n, flush=True)
         accounted = sum(value for key, value in counts.items() if key != "input")
         if not entries or accounted != counts["input"]:
             raise ValueError(f"Empty dataset or inconsistent row accounting: {counts}")

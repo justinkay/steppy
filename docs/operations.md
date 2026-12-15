@@ -81,7 +81,9 @@ The audit rereads the compiled arrays, checks copied sequences and shifted clock
 and independently joins their GPS observations against the protected test data.
 Remaining protected observations or strong copied sequences block publication.
 Existing output directories are never overwritten. Preparation uses
-in-memory matching of all input tracks; allow memory for the full source collection.
+up to four processes for independent input reads and study compilation, preserving
+input and output order. Matching keeps all input tracks in memory; allow memory
+for the full source collection.
 
 Preparation and auditing live in this one script. It uses the maintained environment
 and requires no `reference/` or sandbox preparation code. It does not replace the
