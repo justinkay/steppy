@@ -57,6 +57,8 @@ holdouts across confirmed aliases, excludes uncertain partial copies, and remove
 remaining protected GPS observations. Confirmed training copies are merged before
 thinning. Conflicting known species stay separate, including through unknown-label
 copies; holdout restrictions still propagate across their matches.
+Partial-copy exclusions require a consecutive copied section. Scattered shared
+locations do not discard an entire animal; protected observations are removed individually.
 
 Thinning keeps the first observation, then chooses the observation nearest 20
 minutes in the inclusive 10–30 minute window, breaking ties toward the earlier

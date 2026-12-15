@@ -107,6 +107,21 @@ def test_partial_copy_is_quarantined_not_merged():
     assert b.cutoff is None
 
 
+def test_scattered_coincident_fixes_do_not_discard_an_entire_animal(tmp_path):
+    original = fixes(200)
+    original[SET_COL] = "test_individual"
+    studies = benchmark(tmp_path, original)
+    nearby = original.drop(columns=SET_COL).assign(**{ID: "different", LON: original[LON] + 5e-5})
+    nearby.loc[::8, LON] = original.loc[::8, LON]
+    nearby.to_csv(tmp_path / "nearby.csv", index=False)
+    fixes(10, longitude=90).to_csv(tmp_path / "safe.csv", index=False)
+    output = tmp_path / "prepared"
+    prepare([Source(tmp_path / "nearby.csv"), Source(tmp_path / "safe.csv")], studies, output)
+    report = json.loads((output / "preparation.json").read_text())
+    assert report["rows"]["protected_gps"] == 25
+    assert report["rows"]["retained"] == 185
+
+
 def test_coordinate_bin_boundaries_and_conflicting_species():
     rows = fixes()
     rows[LON] = 10.0000099 + np.arange(len(rows)) * .001

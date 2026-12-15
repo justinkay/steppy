@@ -251,8 +251,12 @@ def match(a, b):
 
     if len(hits) >= 0.9 * len(times) and moving(hits):
         return "same"
-    # A copied section alone does not establish identity for the rest of a track.
-    if len(hits) >= 20 and moving(hits):
+    # Scattered shared locations do not establish a copied section. Require
+    # consecutive copied observations among the timestamps shared by both tracks.
+    precise = copied_coordinates(xy, right[[LAT, LON]].to_numpy()[j])
+    matching = np.flatnonzero(precise)
+    runs = np.split(matching, np.flatnonzero(np.diff(matching) > 1) + 1)
+    if any(len(run) >= 20 and moving(run) for run in runs):
         return "partial"
     return None
 
