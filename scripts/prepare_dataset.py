@@ -584,9 +584,10 @@ class LeakageAudit:
                         (seconds - offset) // unit, self.track_seconds[reference_id] // unit,
                         return_indices=True,
                     )
-                    same = (copied_coordinates(xy[left], self.track_xy[reference_id][right]) if offset
-                            else np.max(np.abs(xy[left] - self.track_xy[reference_id][right]), axis=1) <= 1e-5)
-                    matching = np.flatnonzero(same)
+                    precise = copied_coordinates(xy[left], self.track_xy[reference_id][right])
+                    same = (precise if offset else
+                            np.max(np.abs(xy[left] - self.track_xy[reference_id][right]), axis=1) <= 1e-5)
+                    matching = np.flatnonzero(precise)
                     runs = np.split(matching, np.flatnonzero(np.diff(matching) > 1) + 1)
                     section = any(len(run) >= 20 and np.ptp(times[left[run]]) >= HOUR_NS
                                   and len(np.unique(xy[left[run]].round(5), axis=0)) >= 3 for run in runs)

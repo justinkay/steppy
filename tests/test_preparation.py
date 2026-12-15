@@ -107,19 +107,23 @@ def test_partial_copy_is_quarantined_not_merged():
     assert b.cutoff is None
 
 
-def test_scattered_coincident_fixes_do_not_discard_an_entire_animal(tmp_path):
+@pytest.mark.parametrize("case, protected", [("scattered", 25), ("nearby_section", 0)])
+def test_weak_partial_matches_do_not_discard_an_entire_animal(tmp_path, case, protected):
     original = fixes(200)
     original[SET_COL] = "test_individual"
     studies = benchmark(tmp_path, original)
     nearby = original.drop(columns=SET_COL).assign(**{ID: "different", LON: original[LON] + 5e-5})
-    nearby.loc[::8, LON] = original.loc[::8, LON]
+    if case == "scattered":
+        nearby.loc[::8, LON] = original.loc[::8, LON]
+    else:
+        nearby.loc[:39, LON] = original.loc[:39, LON] + 5e-6
     nearby.to_csv(tmp_path / "nearby.csv", index=False)
     fixes(10, longitude=90).to_csv(tmp_path / "safe.csv", index=False)
     output = tmp_path / "prepared"
     prepare([Source(tmp_path / "nearby.csv"), Source(tmp_path / "safe.csv")], studies, output)
     report = json.loads((output / "preparation.json").read_text())
-    assert report["rows"]["protected_gps"] == 25
-    assert report["rows"]["retained"] == 185
+    assert report["rows"]["protected_gps"] == protected
+    assert report["rows"]["retained"] == 210 - protected
 
 
 def test_coordinate_bin_boundaries_and_conflicting_species():
