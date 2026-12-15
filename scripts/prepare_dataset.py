@@ -25,10 +25,12 @@ from movebench.trajectories import (
     prepare_interval_step_starts,
 )
 from scipy import sparse
+from scipy.spatial import cKDTree
 
 from steppy.artifacts import sha256, write_json
 from steppy.compiled_data import (
     ARRAY_NAMES,
+    CompiledDataset,
     COMPILED_DATASET_VERSION,
     COMPILED_STUDY_VERSION,
 )
@@ -39,6 +41,7 @@ from steppy.taxonomy import load_taxonomy_vocabulary
 TAXON = "individual-taxon-canonical-name"
 GPS = [TIME, LON, LAT]
 UNKNOWN = "Unknown taxon"
+EXCLUDED_IDENTITIES = [("Chynoweth_161b478c_raw_merged", "F2")]
 STEP_NS = HOUR_NS // 3
 RATIO = (168 * 3) ** (1 / 16)
 SUPPORT_HOURS = sorted({(1 / 3) * RATIO**i for i in range(16)} | set(HORIZONS.values()))
@@ -60,6 +63,17 @@ class Track:
     benchmark: bool
     cutoff: pd.Timestamp | None = pd.Timestamp.max
     priority: int = 0
+    minute_clock: bool = False
+
+
+def minute_clock(rows):
+    return bool(len(rows) and not (rows[TIME].to_numpy("datetime64[ns]").view("int64")
+                                   % 60_000_000_000).any())
+
+
+def source_minute_clock(rows, origins):
+    precision = [o["minute_clock"] for o in origins if "minute_clock" in o]
+    return any(precision) if precision else minute_clock(rows)
 
 
 def training_sources(directory):
@@ -166,13 +180,15 @@ def read_tracks(source, benchmark, counts, changes, transform=None):
                 ["true", "1", "t", "yes", "y"]), "outlier")
         discard(df[TAXON].str.lower().isin(["test", "calibration"]), "equipment")
         # F2 contains a copied section of F1, but its remaining identity is unclear.
-        if study == "Chynoweth_161b478c_raw_merged":
-            discard(df[ID].eq("F2"), "uncertain_identity")
+        for excluded_study, name in EXCLUDED_IDENTITIES:
+            if study == excluded_study:
+                discard(df[ID].eq(name), "uncertain_identity")
 
     changes["unknown_taxon"] += int((valid & df[TAXON].eq("")).sum())
     df[TAXON] = df[TAXON].replace("", UNKNOWN)
 
     df = df.loc[valid].sort_values([ID, TIME], kind="stable")
+    minutes = minute_clock(df)
     for name, rows in df.groupby(ID, sort=False):
         cutoff = pd.Timestamp.max
         if benchmark:
@@ -181,7 +197,7 @@ def read_tracks(source, benchmark, counts, changes, transform=None):
             elif rows[SET_COL].eq("test_temporal").any():
                 cutoff = rows.loc[rows[SET_COL].eq("test_temporal"), TIME].min()
         yield Track(study, name, rows[[*GPS, TAXON, *([SET_COL] if benchmark else [])]],
-                    benchmark, cutoff, source.priority)
+                    benchmark, cutoff, source.priority, minutes)
 
 
 def candidates(tracks):
@@ -191,7 +207,7 @@ def candidates(tracks):
         frame = track.fixes[GPS].copy()
         frame[LON] = np.floor(frame[LON] / 2e-5 + dx).astype(np.int64)
         frame[LAT] = np.floor(frame[LAT] / 2e-5 + dy).astype(np.int64)
-        frame[TIME] = frame[TIME].dt.floor("s")
+        frame[TIME] = frame[TIME].dt.floor("min")
         return pd.util.hash_pandas_object(frame, index=False).to_numpy()
 
     offsets = np.cumsum([0] + [len(t.fixes) for t in tracks])
@@ -214,9 +230,10 @@ def candidates(tracks):
 
 def match(a, b):
     left, right = a.fixes, b.fixes
+    unit = "datetime64[m]" if a.minute_clock or b.minute_clock else "datetime64[s]"
     times, i, j = np.intersect1d(
-        left[TIME].to_numpy("datetime64[s]"),
-        right[TIME].to_numpy("datetime64[s]"),
+        left[TIME].to_numpy(unit),
+        right[TIME].to_numpy(unit),
         return_indices=True,
     )
     xy = left[[LAT, LON]].to_numpy()[i]
@@ -291,6 +308,10 @@ def group_tracks(tracks, taxonomy):
     for group, track in zip(protected, tracks):
         if track.cutoff < pd.Timestamp.max:
             cutoffs[group] = min(cutoffs[group], track.cutoff)
+    for group, track in zip(protected, tracks):
+        if (track.minute_clock and group in cutoffs
+                and pd.Timestamp.min < cutoffs[group] < pd.Timestamp.max):
+            cutoffs[group] = cutoffs[group].floor("min")
     # Quarantine the unrecognized copy, retaining the benchmark animal's history.
     quarantine = set()
     for i, j in partial:
@@ -311,16 +332,19 @@ def group_tracks(tracks, taxonomy):
             for group in groups.values()]
 
 
-def protected_mask(rows, test):
-    # UTC-second identity also catches exports that round fractional seconds.
+def protected_mask(rows, test, minutes=None):
+    """Independent time/coordinate join, including documented minute clocks."""
     left, right = rows[GPS].copy(), test[GPS].copy()
-    left[TIME], right[TIME] = left[TIME].dt.floor("s"), right[TIME].dt.floor("s")
+    left["second"], right["second"] = left[TIME].dt.floor("s"), right[TIME].dt.floor("s")
+    right["minute_clock"] = test.get("minute_clock", False)
+    left[TIME], right[TIME] = left[TIME].dt.floor("min"), right[TIME].dt.floor("min")
     matched = left.reset_index(drop=True).rename_axis("row").reset_index().merge(
-        right.drop_duplicates(), on=TIME, suffixes=("", "_test")
-    )
+        right.drop_duplicates(), on=TIME, suffixes=("", "_test"))
     near = ((matched[LON] - matched[LON + "_test"]).abs() <= 1e-8) & (
         (matched[LAT] - matched[LAT + "_test"]).abs() <= 1e-8
     )
+    minutes = minute_clock(rows) if minutes is None else minutes
+    near &= matched["second"].eq(matched["second_test"]) | matched["minute_clock"] | minutes
     mask = np.zeros(len(rows), dtype=bool)
     mask[matched.loc[near, "row"].to_numpy(dtype=np.int64)] = True
     return mask
@@ -356,11 +380,11 @@ def clean_studies(sources, studies, taxonomy, counts, report, screening, transfo
         report["benchmark"].append(dict(path=str(source.path), sha256=sha256(source.path),
                                         manifest_sha256=sha256(source.path.with_name("manifest.json"))))
     protected = [t.fixes.loc[t.fixes[SET_COL].isin(
-        ["test_temporal", "test_individual"]), GPS] for t in tracks]
+        ["test_temporal", "test_individual"]), GPS].assign(minute_clock=t.minute_clock) for t in tracks]
     test = pd.concat(protected, ignore_index=True).drop_duplicates()
     if not len(test):
         raise ValueError(f"No held-out MoveBench observations under {studies}")
-    for source in sources:
+    for source_index, source in enumerate(sources, 1):
         removed, changes = Counter(), Counter()
         tracks.extend(read_tracks(source, False, removed, changes, transform))
         counts.update(removed)
@@ -368,6 +392,8 @@ def clean_studies(sources, studies, taxonomy, counts, report, screening, transfo
         report["inputs"].append(dict(path=str(source.path), sha256=sha256(source.path),
                                      priority=source.priority, rows=removed, changes=changes,
                                      metadata=[dict(path=str(p), sha256=sha256(p)) for p in source.metadata]))
+        if source_index % 25 == 0 or source_index == len(sources):
+            print(f"Read {source_index}/{len(sources)} sources: {counts['input']:,} rows", flush=True)
     unreviewed = set().union(*(set(t.fixes[TAXON]) for t in tracks if not t.benchmark)) - set(taxonomy.by_input)
     if unreviewed:
         raise ValueError(f"Taxa need reviewed local mappings: {sorted(unreviewed)}")
@@ -376,7 +402,8 @@ def clean_studies(sources, studies, taxonomy, counts, report, screening, transfo
     for group in group_tracks(tracks, taxonomy):
         first = group[0]
         cutoff = None if any(t.cutoff is None for t in group) else min(t.cutoff for t in group)
-        sources_of_animal = [{"study": t.study, "individual": t.name} for t in group]
+        sources_of_animal = [{"study": t.study, "individual": t.name,
+                              "minute_clock": t.minute_clock} for t in group]
         report["animals"].append(dict(study=first.study, individual=first.name,
                                      sources=sources_of_animal,
                                      cutoff=None if cutoff is None else str(cutoff)))
@@ -402,7 +429,10 @@ def clean_studies(sources, studies, taxonomy, counts, report, screening, transfo
 
     for study, parts in sorted(by_study.items()):
         rows = pd.concat(parts, ignore_index=True)
-        exact = protected_mask(rows, test)
+        exact = np.zeros(len(rows), dtype=bool)
+        for name, indices in rows.groupby(ID, sort=False).indices.items():
+            exact[indices] = protected_mask(rows.iloc[indices], test,
+                                           any(o["minute_clock"] for o in origins[study][name]))
         counts["protected_gps"] += int(exact.sum())
         rows = rows.loc[~exact].sort_values([ID, TIME], kind="stable")
         # Check raw histories: thinning can otherwise hide the matching fixes.
@@ -414,6 +444,7 @@ def clean_studies(sources, studies, taxonomy, counts, report, screening, transfo
         counts["thinned"] += len(rows) - len(keep)
         if keep:
             yield study, rows.iloc[keep].reset_index(drop=True), origins[study]
+    report["weak_matches"] = screening.warnings
 
 
 def calendar_features(rows):
@@ -429,15 +460,233 @@ def calendar_features(rows):
 
 
 def exclude_test_aliases(study, rows, origins, audit, counts, report):
-    excluded = []
+    kept = []
     for name, animal in rows.groupby(ID, sort=False):
-        findings, _ = audit.check(study, name, animal, origins[name])
-        if findings:
-            # Identity/clock ambiguity cannot safely be resolved by a time cutoff.
-            excluded.append(name)
-            counts["uncertain_alias"] += len(animal)
-            report.setdefault("quarantined", []).extend(findings)
-    return rows.loc[~rows[ID].isin(excluded)].reset_index(drop=True)
+        findings, excluded = audit.check(study, name, animal, origins[name])
+        counts["screening"] += int(excluded.sum())
+        report.setdefault("screening", []).extend(findings)
+        kept.append(animal.loc[~excluded])
+    return pd.concat(kept, ignore_index=True) if kept else rows.iloc[:0]
+
+
+def copied_coordinates(left, right):
+    """Allow literal copies and deterministic export rounding, not nearby revisits."""
+    same = np.max(np.abs(left - right), axis=1) <= 1e-7
+    for decimals in (5, 6):
+        same |= np.max(np.abs(left - right.round(decimals)), axis=1) <= 1e-8
+        same |= np.max(np.abs(right - left.round(decimals)), axis=1) <= 1e-8
+    return same
+
+
+class LeakageAudit:
+    """Spatial lookup is independent of the preparer's timestamp fingerprinting."""
+
+    def __init__(self, studies):
+        self.tracks, self.inputs, self.warnings = [], [], []
+        for source in benchmark_sources(studies):
+            self.tracks.extend(t for t in read_tracks(source, True, Counter(), Counter())
+                               if t.cutoff < pd.Timestamp.max)
+            self.inputs.append(dict(path=str(source.path), sha256=sha256(source.path),
+                                    manifest_sha256=sha256(source.path.with_name("manifest.json"))))
+        if not self.tracks:
+            raise ValueError("No MoveBench test animals")
+        self.identities = {(t.study, t.name): t for t in self.tracks}
+        points = pd.concat([t.fixes.assign(reference=i)
+                            for i, t in enumerate(self.tracks)], ignore_index=True)
+        self.xy = points[[LON, LAT]].to_numpy()
+        self.times = points[TIME].to_numpy("datetime64[ns]").view("int64")
+        self.reference = points.reference.to_numpy()
+        self.test = points[SET_COL].isin(["test_individual", "test_temporal"]).to_numpy()
+        self.minute_clocks = np.asarray([t.minute_clock for t in self.tracks])[self.reference]
+        self.protected = points.loc[self.test, GPS].assign(minute_clock=self.minute_clocks[self.test])
+        self.tree = cKDTree(self.xy)
+        self.track_seconds = [t.fixes[TIME].to_numpy("datetime64[s]").astype(np.int64)
+                              for t in self.tracks]
+        self.track_xy = [t.fixes[[LON, LAT]].to_numpy() for t in self.tracks]
+
+    def check(self, study, individual, rows, origins):
+        times = rows[TIME].to_numpy("datetime64[ns]").view("int64")
+        seconds = times // 1_000_000_000
+        minutes = source_minute_clock(rows, origins)
+        xy = rows[[LON, LAT]].to_numpy()
+        flagged = np.zeros(len(rows), dtype=bool)
+        findings, hits, nearby_rows = [], [], []
+        supported = set()
+
+        def record(reason, mask, **evidence):
+            flagged[:] |= mask
+            findings.append(dict(study=study, individual=individual, reason=reason,
+                                 points=int(np.sum(mask)), **evidence))
+
+        for origin in origins:
+            reference = self.identities.get((origin["study"], origin["individual"]))
+            if reference is not None:
+                cutoff = reference.cutoff
+                if minutes and pd.Timestamp.min < cutoff < pd.Timestamp.max:
+                    cutoff = cutoff.floor("min")
+                bad = times >= cutoff.value
+                if bad.any():
+                    record("held_out_identity", bad, benchmark_study=reference.study,
+                           benchmark_individual=reference.name)
+
+        exact = np.zeros(len(rows), dtype=bool)
+        for start in range(0, len(rows), 20_000):
+            nearby = self.tree.query_ball_point(xy[start:start + 20_000], 1e-5, p=np.inf)
+            lengths = np.fromiter((len(v) for v in nearby), dtype=np.int64)
+            if not lengths.sum():
+                continue
+            left = np.repeat(np.arange(start, start + len(nearby)), lengths)
+            right = np.concatenate([v for v in nearby if len(v)]).astype(np.int64)
+            units = np.where(minutes | self.minute_clocks[right], 60, 1)
+            offsets = (seconds[left] // units - self.times[right] // 1_000_000_000 // units) * units
+            close = np.max(np.abs(xy[left] - self.xy[right]), axis=1)
+            exact[left[(offsets == 0) & self.test[right] & (close <= 1e-8)]] = True
+            precise = copied_coordinates(xy[left], self.xy[right])
+            pairs = pd.MultiIndex.from_arrays([left, self.reference[right]])
+            nearby_rows.append(pd.DataFrame(dict(row=left, reference=self.reference[right])).drop_duplicates())
+            # A same-time observation explains a revisit to the same location.
+            explained = pairs.isin(pairs[(offsets == 0) & precise])
+            keep = (offsets == 0) | (precise & ~explained)
+            hits.append(pd.DataFrame(dict(row=left[keep], reference=self.reference[right[keep]],
+                                          point=right[keep], offset=offsets[keep], precise=precise[keep])))
+        if exact.any():
+            record("protected_gps", exact)
+        if hits:
+            hits = pd.concat(hits, ignore_index=True).drop_duplicates()
+            for reference_id, pairs in hits.groupby("reference", sort=False):
+                reference = self.tracks[reference_id]
+                named = any(o["individual"] == reference.name for o in origins)
+                unit = 60 if minutes or reference.minute_clock else 1
+                cutoff = reference.cutoff
+                if unit == 60 and pd.Timestamp.min < cutoff < pd.Timestamp.max:
+                    cutoff = cutoff.floor("min")
+                evidence = dict(benchmark_study=reference.study, benchmark_individual=reference.name)
+                safe_offsets = []
+                for offset, matches in pairs.groupby("offset", sort=False):
+                    indices = np.unique(matches.row.to_numpy())
+                    if (len(indices) < (5 if named else 20)
+                            or np.ptp(times[indices]) < HOUR_NS
+                            or len(np.unique(xy[indices].round(5), axis=0)) < 3):
+                        continue
+                    _, left, right = np.intersect1d(
+                        (seconds - offset) // unit, self.track_seconds[reference_id] // unit,
+                        return_indices=True,
+                    )
+                    same = (copied_coordinates(xy[left], self.track_xy[reference_id][right]) if offset
+                            else np.max(np.abs(xy[left] - self.track_xy[reference_id][right]), axis=1) <= 1e-5)
+                    matching = np.flatnonzero(same)
+                    runs = np.split(matching, np.flatnonzero(np.diff(matching) > 1) + 1)
+                    section = any(len(run) >= 20 and np.ptp(times[left[run]]) >= HOUR_NS
+                                  and len(np.unique(xy[left[run]].round(5), axis=0)) >= 3 for run in runs)
+                    if not len(same) or (same.mean() < .9 and not section):
+                        continue
+                    supported.add(reference_id)
+                    if offset:
+                        if not np.any(times - int(offset) * 1_000_000_000 >= cutoff.value):
+                            safe_offsets.append(offset)
+                            continue
+                        bad, reason = np.ones(len(rows), dtype=bool), "uncertain_clock_copy"
+                    else:
+                        bad, reason = times >= cutoff.value, "matched_test_animal"
+                    if bad.any():
+                        record(reason, bad, matching_points=len(indices),
+                               clock_offset_seconds=int(offset), **evidence)
+
+                # Moving locations copied in the same order also expose clocks
+                # whose error varies. Repeated/ambiguous locations are not evidence.
+                sequence = pairs.loc[pairs.precise & pairs.offset.ne(0)
+                                     & ~pairs.offset.isin(safe_offsets), ["row", "point"]].drop_duplicates()
+                sequence = sequence.loc[~sequence.row.duplicated(keep=False)
+                                        & ~sequence.point.duplicated(keep=False)].sort_values("row")
+                order = sequence.point.to_numpy()
+                runs = np.split(np.arange(len(sequence)), np.flatnonzero(np.diff(order) <= 0) + 1)
+                for run in runs:
+                    if len(run) < 20:
+                        continue
+                    left, right = sequence.row.to_numpy()[run], order[run]
+                    if np.ptp(times[left]) < HOUR_NS or len(np.unique(xy[left].round(5), axis=0)) < 3:
+                        continue
+                    span = min(int(np.ptp(left)) + 1, int(np.ptp(right)) + 1)
+                    if len(run) < .9 * span:
+                        continue  # Sparse ordered revisits are not a copied section.
+                    supported.add(reference_id)
+                    earliest_offset = int((times[left] - self.times[right]).min())
+                    if not self.test[right].any() and int(times.max()) - earliest_offset < cutoff.value:
+                        continue
+                    record("uncertain_clock_sequence", np.ones(len(rows), dtype=bool),
+                           matching_points=len(left), **evidence)
+                    break
+
+        if nearby_rows:
+            nearby_rows = pd.concat(nearby_rows, ignore_index=True).drop_duplicates()
+            for reference_id, candidates in nearby_rows.groupby("reference", sort=False):
+                if reference_id in supported:
+                    continue
+                indices = candidates.row.to_numpy()
+                if (len(indices) < 5 or np.ptp(times[indices]) < HOUR_NS
+                        or len(np.unique(xy[indices].round(5), axis=0)) < 3):
+                    continue
+                reference = self.tracks[reference_id]
+                self.warnings.append(dict(study=study, individual=individual,
+                                          reason="weak_spatial_match", matching_points=len(indices),
+                                          benchmark_study=reference.study,
+                                          benchmark_individual=reference.name))
+        return findings, flagged
+
+
+def audit_dataset(dataset, studies):
+    taxonomy = load_taxonomy_vocabulary(dataset / "taxonomy_mappings.csv")
+    compiled = CompiledDataset(dataset, taxonomy)
+    manifest = json.loads((dataset / "manifest.json").read_text())
+    if manifest["taxonomy_sha256"] != taxonomy.csv_sha256:
+        raise ValueError("Taxonomy checksum mismatch")
+    audit = LeakageAudit(studies)
+    preparation = dataset / "preparation.json"
+    declared = json.loads(preparation.read_text()).get("excluded_identities", []) if preparation.exists() else []
+    excluded_identities = set(EXCLUDED_IDENTITIES) | {tuple(item) for item in declared}
+    findings, checked, flagged = [], 0, 0
+    for study_id in compiled.manifest.study_order:
+        metadata = json.loads(compiled.manifest.study_manifest_path(study_id).read_text())
+        for descriptor in metadata["arrays"].values():
+            if sha256(dataset / descriptor["path"]) != descriptor["sha256"]:
+                raise ValueError(f"Array checksum mismatch: {descriptor['path']}")
+        source = compiled.study(study_id)
+        if not len(source.support_horizons):
+            raise ValueError(f"Unsupported study was published: {study_id}")
+        if (not np.isfinite(source.longitudes).all() or not np.isfinite(source.latitudes).all()
+                or np.any(np.abs(source.longitudes) > 180) or np.any(np.abs(source.latitudes) > 90)):
+            raise ValueError(f"Invalid coordinates in {study_id}")
+        if len(set(source.individual_names)) != len(source.individual_names):
+            raise ValueError(f"Duplicate animal identifiers in {study_id}")
+        ends = np.append(source.individual_boundary_starts, source.row_count)
+        for name, start, end in zip(source.individual_names, ends, ends[1:]):
+            times = source.timestamps_ns[start:end]
+            if np.any(np.diff(times) <= 0):
+                raise ValueError(f"Unsorted/repeated timestamps in {study_id}/{name}")
+            rows = pd.DataFrame({TIME: times.view("datetime64[ns]"),
+                                 LON: source.longitudes[start:end], LAT: source.latitudes[start:end]})
+            origins = metadata.get("individual_sources", {}).get(
+                name, [dict(study=study_id, individual=name)])
+            issues, excluded = audit.check(study_id, name, rows, origins)
+            identities = {(study_id, name)} | {(o["study"], o["individual"]) for o in origins}
+            if identities & excluded_identities:
+                issues.append(dict(study=study_id, individual=name, reason="excluded_identity_output",
+                                   points=len(rows)))
+                excluded[:] = True
+            # A direct time/coordinate join is independent of trajectory matching.
+            exact = protected_mask(rows, audit.protected, source_minute_clock(rows, origins))
+            if exact.any():
+                issues.append(dict(study=study_id, individual=name, reason="protected_gps_output",
+                                   points=int(exact.sum())))
+            findings.extend(issues)
+            flagged += int((excluded | exact).sum())
+            checked += len(rows)
+    return dict(passed=not findings, checked_points=checked, flagged_points=flagged,
+                findings=findings, weak_matches=audit.warnings, benchmark=audit.inputs,
+                release_sha256=sha256(studies.parent / "release.yaml"),
+                dataset_sha256=compiled.manifest.manifest_sha256,
+                audit_sha256=sha256(__file__))
+
 
 
 def compile_study(root, study, rows, compiler_sha, origins):
@@ -499,9 +748,8 @@ def compile_study(root, study, rows, compiler_sha, origins):
     return dict(manifest=path.relative_to(root).as_posix(), row_count=n, manifest_sha256=sha256(path))
 
 
-def prepare(sources, studies, output, taxonomy_csv=ROOT / "taxonomy_mappings.csv", transform=None):
-    from scripts.audit_dataset import LeakageAudit, audit_dataset
-
+def prepare(sources, studies, output, taxonomy_csv=ROOT / "taxonomy_mappings.csv", transform=None,
+            excluded_identities=()):
     if output.exists():
         raise FileExistsError(output)
     if not sources or len({s.path.stem for s in sources}) != len(sources):
@@ -509,7 +757,8 @@ def prepare(sources, studies, output, taxonomy_csv=ROOT / "taxonomy_mappings.csv
     compiler_sha = sha256(__file__)
     screening = LeakageAudit(studies)
     counts, entries = Counter(), {}
-    report = dict(inputs=[], benchmark=[], animals=[], unsupported=[], rows=counts)
+    report = dict(inputs=[], benchmark=[], animals=[], unsupported=[], rows=counts,
+                  excluded_identities=[*EXCLUDED_IDENTITIES, *excluded_identities])
     if transform is not None:
         import inspect
         report["extension_sha256"] = sha256(inspect.getsourcefile(transform))

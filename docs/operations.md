@@ -70,25 +70,20 @@ only the eight documented elephant-seal longitude errors are corrected. Study
 movement scales and eligibility are fitted after cleaning and merging.
 
 The output contains compiled arrays, its taxonomy table, `preparation.json` with
-source hashes, merged identities and point counts, and `audit.json`. The independent
-audit checks the final arrays against every test split, including spatial copies
-with shifted clocks and partial overlap. Preparation quarantines animals whose
-identity or clock cannot support a safe holdout cutoff, then fits study scales.
-The audit rereads the compiled arrays and blocks publication if any overlap remains.
+source hashes, merged identities and point counts, and `audit.json`. Both reports
+list weak spatial matches separately; these do not exclude animals or block a build.
+Matching handles sources that omit seconds at minute precision, including the
+temporal cutoff minute. Original timestamps are preserved. Preparation quarantines
+animals whose identity or clock cannot support a safe holdout cutoff, then fits study scales.
+The audit rereads the compiled arrays, checks copied sequences and shifted clocks,
+and independently joins their GPS observations against the protected test data.
+Remaining protected observations or strong copied sequences block publication.
 Existing output directories are never overwritten. Preparation uses
 in-memory matching of all input tracks; allow memory for the full source collection.
 
-To rerun the audit on an existing prepared dataset:
-
-```bash
-.venv/bin/python -m scripts.audit_dataset \
-  --dataset artifacts/production-clean \
-  --studies /archive/vision/beery/movebench/releases/1.0.0/studies \
-  --report artifacts/production-clean-audit.json
-```
-
-Both commands use the maintained environment and require no `reference/` or sandbox
-preparation code. They do not replace the training preset's pinned artifacts.
+Preparation and auditing live in this one script. It uses the maintained environment
+and requires no `reference/` or sandbox preparation code. It does not replace the
+training preset's pinned artifacts.
 
 ## Production qualification (prepared, not launched)
 
