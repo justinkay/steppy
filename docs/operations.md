@@ -39,6 +39,55 @@ bash reference/python.sh -m scripts.export_normalizers \
 
 The importer checks the historical checkpoint hash and all tensor mappings. Reusing an existing output requires identical config, taxonomy, source checkpoint and model tensors; it does not overwrite a different artifact. Full normalizers were checked against every compiled case and all eight historical coverage totals. The consolidated benchmark manifest includes the repaired 1-day sea-lion result omitted by the older planner manifest.
 
+## Preparing training data
+
+Use the unthinned, expanded training CSVs and a complete MoveBench release. Inputs
+must already express timestamps in UTC; original source timezone conversion belongs
+upstream. Preparation keeps the existing longitude-based solar-time features.
+
+```bash
+.venv/bin/python -m scripts.prepare_dataset \
+  --csv-dir /archive/vision/beery/movebench/movebench-all-train-csvs \
+  --studies /archive/vision/beery/movebench/releases/1.0.0/studies \
+  --output artifacts/production-clean
+```
+
+The command reads the release's complete study list, applies individual and temporal
+holdouts across confirmed aliases, excludes uncertain partial copies, and removes
+remaining protected GPS observations. Confirmed training copies are merged before
+thinning. Conflicting known species stay separate, including through unknown-label
+copies; holdout restrictions still propagate across their matches.
+
+Thinning keeps the first observation, then chooses the observation nearest 20
+minutes in the inclusive 10–30 minute window, breaking ties toward the earlier
+observation. It consumes the entire window before continuing. If the window is
+empty, it keeps the next later observation. This is not a strict 20-minute minimum.
+
+Animal identifiers stay literal text. Missing taxa remain unknown; new named taxa
+require a reviewed local mapping. The existing taxonomy rows and node IDs retain
+their order. Outliers, equipment tests, and invalid required fields are excluded;
+only the eight documented elephant-seal longitude errors are corrected. Study
+movement scales and eligibility are fitted after cleaning and merging.
+
+The output contains compiled arrays, its taxonomy table, `preparation.json` with
+source hashes, merged identities and point counts, and `audit.json`. The independent
+audit checks the final arrays against every test split, including spatial copies
+with shifted clocks and partial overlap. An unresolved strong match blocks output
+publication. Existing output directories are never overwritten. Preparation uses
+in-memory matching of all input tracks; allow memory for the full source collection.
+
+To rerun the audit on an existing prepared dataset:
+
+```bash
+.venv/bin/python -m scripts.audit_dataset \
+  --dataset artifacts/production-clean \
+  --studies /archive/vision/beery/movebench/releases/1.0.0/studies \
+  --report artifacts/production-clean-audit.json
+```
+
+Both commands use the maintained environment and require no `reference/` or sandbox
+preparation code. They do not replace the training preset's pinned artifacts.
+
 ## Production qualification (prepared, not launched)
 
 The smoke already passed on L40S. To qualify the initial A100 production allocation, run these commands and review their outputs before launching training:

@@ -1,0 +1,549 @@
+"""Prepare unthinned training CSVs, protecting every MoveBench test split."""
+
+import argparse
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+import csv
+import hashlib
+import json
+from pathlib import Path
+import shutil
+from tempfile import TemporaryDirectory
+
+import numpy as np
+import pandas as pd
+import yaml
+from movebench.trajectories import (
+    INDIVIDUAL_COL as ID,
+    LAT_COL as LAT,
+    LON_COL as LON,
+    OUTLIER_COL,
+    SET_COL,
+    TIME_COL as TIME,
+    compute_step_length_extent_m,
+    fit_interval_gap_cutoffs,
+    prepare_interval_step_starts,
+)
+from scipy import sparse
+
+from steppy.artifacts import sha256, write_json
+from steppy.compiled_data import (
+    ARRAY_NAMES,
+    COMPILED_DATASET_VERSION,
+    COMPILED_STUDY_VERSION,
+)
+from steppy.config import ROOT
+from steppy.data import HORIZONS, HOUR_NS
+from steppy.taxonomy import load_taxonomy_vocabulary
+
+TAXON = "individual-taxon-canonical-name"
+GPS = [TIME, LON, LAT]
+UNKNOWN = "Unknown taxon"
+STEP_NS = HOUR_NS // 3
+RATIO = (168 * 3) ** (1 / 16)
+SUPPORT_HOURS = sorted({(1 / 3) * RATIO**i for i in range(16)} | set(HORIZONS.values()))
+
+
+@dataclass(frozen=True)
+class Source:
+    path: Path
+    priority: int = 0
+    encoding: str = "utf-8"
+    metadata: tuple[Path, ...] = ()
+
+
+@dataclass
+class Track:
+    study: str
+    name: str
+    fixes: pd.DataFrame
+    benchmark: bool
+    cutoff: pd.Timestamp | None = pd.Timestamp.max
+    priority: int = 0
+
+
+def training_sources(directory):
+    paths = sorted(directory.glob("*.csv"))
+    if not paths:
+        raise ValueError(f"No training CSVs in {directory}")
+    return [Source(path) for path in paths]
+
+
+def benchmark_sources(studies):
+    release = studies.parent / "release.yaml"
+    expected = set(yaml.safe_load(release.read_text())["studies"])
+    paths = sorted(studies.glob("*/trajectories.csv"))
+    if not expected or {p.parent.name for p in paths} != expected:
+        raise ValueError("Incomplete MoveBench study directory")
+    return [Source(path) for path in paths]
+
+
+def correct_longitudes(study, rows, changes):
+    # These eight documented elephant-seal observations cross the date line.
+    # Do not wrap arbitrary invalid coordinates from other animals/sources.
+    if study != "costa2024_elephant_seals":
+        return
+    fixes = [
+        ("U448", "2014-10-16 15:45:00", 180.0299),
+        ("U448", "2014-10-16 21:19:00", 180.2371),
+        ("U448", "2014-10-16 22:42:00", 180.3124),
+        ("U448", "2014-10-16 23:43:00", 180.3676),
+        ("U448", "2014-10-17 00:47:00", 180.425),
+        ("2193", "2015-08-02 03:46:53", -180.396),
+        ("2193", "2015-08-02 04:50:33", -180.44535),
+        ("2193", "2015-09-21 22:51:53", -180.01952),
+    ]
+    for name, time, old in fixes:
+        mask = rows[ID].eq(name) & rows[TIME].eq(pd.Timestamp(time))
+        new = (old + 180) % 360 - 180
+        values = rows.loc[mask, LON]
+        if not (np.isclose(values, old, rtol=0, atol=1e-9)
+                | np.isclose(values, new, rtol=0, atol=1e-9)).all():
+            raise ValueError(f"Changed coordinate correction source: {study}/{name}/{time}")
+        change = mask & np.isclose(rows[LON], old, rtol=0, atol=1e-9)
+        changes["longitude_corrected"] += int(change.sum())
+        rows.loc[change, LON] = new
+
+
+def read_tracks(source, benchmark, counts, changes, transform=None):
+    path = source.path
+    study = path.stem
+    if benchmark:
+        study = path.parent.name
+        # Published study names can differ from the original expansion filenames.
+        manifest = path.with_name("manifest.json")
+        if manifest.exists():
+            study = Path(json.loads(manifest.read_text()).get("source_csv") or study).stem
+
+    columns = [ID, *GPS, TAXON, SET_COL, OUTLIER_COL, "individual-id"]
+    if transform is not None:
+        columns += ["tag-id", "deployment-id"]
+    df = pd.read_csv(
+        path, usecols=lambda col: col in columns, encoding=source.encoding,
+        dtype=str, keep_default_na=False, float_precision="round_trip",
+    )
+    missing = set([ID, *GPS]) - set(df)
+    if missing:
+        raise ValueError(f"Missing columns in {path}: {sorted(missing)}")
+    df[ID] = df[ID].str.strip()
+    df[TIME] = pd.to_datetime(df[TIME], format="mixed", utc=True, errors="coerce").dt.tz_localize(None)
+    for col in (LAT, LON):
+        df[col] = pd.to_numeric(df[col], errors="coerce").astype("float64")
+    if TAXON not in df:
+        df[TAXON] = ""
+    df[TAXON] = df[TAXON].str.strip()
+    if not benchmark:
+        counts["input"] += len(df)
+        if transform is not None:
+            df = transform(source, df, counts, changes)
+        correct_longitudes(study, df, changes)
+    valid = (
+        df[ID].ne("") & df[TIME].notna()
+        & df[LAT].between(-90, 90) & df[LON].between(-180, 180)
+    )
+    if benchmark and SET_COL not in df:
+        raise ValueError(f"Missing MoveBench split column in {path}")
+    if SET_COL in df:
+        split = df[SET_COL].str.strip().str.replace("-", "_", regex=False)
+        if not split.isin(["train", "unused", "test_temporal", "test_individual"]).all():
+            raise ValueError(f"Unrecognized split in {path}")
+        if benchmark:
+            test = split.isin(["test_temporal", "test_individual"])
+            if (test & ~valid).any():
+                raise ValueError(f"Invalid held-out observation in {path}")
+            df[SET_COL] = split
+        else:
+            valid &= split.eq("train")
+    if not benchmark:
+        def discard(mask, reason):
+            nonlocal valid
+            counts[reason] += int((valid & mask).sum())
+            valid &= ~mask
+
+        counts["invalid"] += int((~valid).sum())
+        if OUTLIER_COL in df:
+            discard(df[OUTLIER_COL].str.lower().str.strip().isin(
+                ["true", "1", "t", "yes", "y"]), "outlier")
+        discard(df[TAXON].str.lower().isin(["test", "calibration"]), "equipment")
+        # F2 contains a copied section of F1, but its remaining identity is unclear.
+        if study == "Chynoweth_161b478c_raw_merged":
+            discard(df[ID].eq("F2"), "uncertain_identity")
+
+    changes["unknown_taxon"] += int((valid & df[TAXON].eq("")).sum())
+    df[TAXON] = df[TAXON].replace("", UNKNOWN)
+
+    df = df.loc[valid].sort_values([ID, TIME], kind="stable")
+    for name, rows in df.groupby(ID, sort=False):
+        cutoff = pd.Timestamp.max
+        if benchmark:
+            if rows[SET_COL].eq("test_individual").any():
+                cutoff = pd.Timestamp.min
+            elif rows[SET_COL].eq("test_temporal").any():
+                cutoff = rows.loc[rows[SET_COL].eq("test_temporal"), TIME].min()
+        yield Track(study, name, rows[[*GPS, TAXON, *([SET_COL] if benchmark else [])]],
+                    benchmark, cutoff, source.priority)
+
+
+def candidates(tracks):
+    # Sparse track-by-fix incidence avoids comparing every pair of animals.
+    # Rounded hashes nominate candidates only. Verify the actual coordinates below.
+    def fingerprints(track, dx, dy):
+        frame = track.fixes[GPS].copy()
+        frame[LON] = np.floor(frame[LON] / 2e-5 + dx).astype(np.int64)
+        frame[LAT] = np.floor(frame[LAT] / 2e-5 + dy).astype(np.int64)
+        frame[TIME] = frame[TIME].dt.floor("s")
+        return pd.util.hash_pandas_object(frame, index=False).to_numpy()
+
+    offsets = np.cumsum([0] + [len(t.fixes) for t in tracks])
+    shared = sparse.csr_matrix((len(tracks), len(tracks)), dtype=np.int32)
+    # Shifted grids avoid missing copies on opposite sides of a rounding boundary.
+    for dx, dy in ((0, 0), (0, .5), (.5, 0), (.5, .5)):
+        keys = np.concatenate([fingerprints(t, dx, dy) for t in tracks])
+        codes, unique = pd.factorize(keys)
+        matrix = sparse.csr_matrix(
+            (np.ones(len(codes), dtype=np.int32), codes, offsets),
+            shape=(len(tracks), len(unique)),
+        )
+        del keys, codes, unique
+        matrix.sum_duplicates()
+        matrix.data.fill(1)
+        shared += sparse.triu(matrix @ matrix.T, k=1, format="csr")
+    shared = shared.tocoo()
+    return zip(shared.row[shared.data >= 5], shared.col[shared.data >= 5])
+
+
+def match(a, b):
+    left, right = a.fixes, b.fixes
+    times, i, j = np.intersect1d(
+        left[TIME].to_numpy("datetime64[s]"),
+        right[TIME].to_numpy("datetime64[s]"),
+        return_indices=True,
+    )
+    xy = left[[LAT, LON]].to_numpy()[i]
+    near = np.all(np.abs(xy - right[[LAT, LON]].to_numpy()[j]) <= 1e-5, axis=1)
+    hits = np.flatnonzero(near)
+    named = a.benchmark != b.benchmark and a.name == b.name
+    if len(hits) < (5 if named else 20):
+        return None
+
+    def moving(indices):
+        return (
+            times[indices[-1]] - times[indices[0]] >= np.timedelta64(1, "h")
+            and len(np.unique(xy[indices].round(5), axis=0)) >= 3
+        )
+
+    if len(hits) >= 0.9 * len(times) and moving(hits):
+        return "same"
+    # A copied section alone does not establish identity for the rest of a track.
+    if len(hits) >= 20 and moving(hits):
+        return "partial"
+    return None
+
+
+def group_tracks(tracks, taxonomy):
+    # Propagate exclusions even when conflicting species prevent a merge.
+    ids = {}
+    links, merges, partial = [], [], []
+    for i, track in enumerate(tracks):
+        key = track.study, track.name
+        if track.benchmark:
+            ids[key] = i
+        elif key in ids:
+            links.append((ids[key], i))
+
+    def species(t):
+        return {taxonomy.by_input.get(n, {}).get("species", "") for n in t.fixes[TAXON].unique()} - {""}
+
+    taxa = [species(t) for t in tracks]
+    for i, j in candidates(tracks):
+        result = match(tracks[i], tracks[j])
+        if result == "same":
+            links.append((i, j))
+            if not (taxa[i] and taxa[j] and taxa[i].isdisjoint(taxa[j])):
+                merges.append((i, j))
+        elif result == "partial":
+            partial.append((i, j))
+
+    def components(edges):
+        n = len(tracks)
+        rows, cols = zip(*edges) if edges else ([], [])
+        graph = sparse.csr_matrix((np.ones(len(edges)), (rows, cols)), shape=(n, n))
+        return sparse.csgraph.connected_components(graph, directed=False)[1]
+
+    protected = components(links)
+    # An unknown-label copy must not bridge two conflicting known species.
+    animals = list(range(len(tracks)))
+    group_taxa = [set(t) for t in taxa]
+
+    def parent(i):
+        while animals[i] != i:
+            animals[i] = animals[animals[i]]
+            i = animals[i]
+        return i
+
+    for i, j in merges:
+        a, b = parent(i), parent(j)
+        if a != b and len(group_taxa[a] | group_taxa[b]) <= 1:
+            animals[b] = a
+            group_taxa[a].update(group_taxa[b])
+    animals = [parent(i) for i in range(len(tracks))]
+    cutoffs = defaultdict(lambda: pd.Timestamp.max)
+    for group, track in zip(protected, tracks):
+        if track.cutoff < pd.Timestamp.max:
+            cutoffs[group] = min(cutoffs[group], track.cutoff)
+    # Quarantine the unrecognized copy, retaining the benchmark animal's history.
+    quarantine = set()
+    for i, j in partial:
+        a, b = protected[i], protected[j]
+        if a != b:
+            if a in cutoffs and b not in cutoffs:
+                quarantine.add(b)
+            if b in cutoffs and a not in cutoffs:
+                quarantine.add(a)
+
+    groups = defaultdict(list)
+    for i, track in enumerate(tracks):
+        if not track.benchmark:
+            group = protected[i]
+            track.cutoff = None if group in quarantine else cutoffs[group]
+            groups[animals[i]].append(track)
+    return [sorted(group, key=lambda t: (t.priority, t.study, t.name))
+            for group in groups.values()]
+
+
+def protected_mask(rows, test):
+    # Join on the actual UTC instant; tolerate only floating-point coordinate noise.
+    matched = rows[GPS].reset_index(drop=True).rename_axis("row").reset_index().merge(
+        test.drop_duplicates(), on=TIME, suffixes=("", "_test")
+    )
+    near = ((matched[LON] - matched[LON + "_test"]).abs() <= 1e-8) & (
+        (matched[LAT] - matched[LAT + "_test"]).abs() <= 1e-8
+    )
+    mask = np.zeros(len(rows), dtype=bool)
+    mask[matched.loc[near, "row"].to_numpy(dtype=np.int64)] = True
+    return mask
+
+
+def thin_indices(times):
+    """Keep the point nearest 20 minutes in each 10–30 minute window."""
+    if not len(times):
+        return np.array([], dtype=np.int64)
+    kept, i = [0], 1
+    while i < len(times):
+        last = times[kept[-1]]
+        lo = max(i, int(np.searchsorted(times, last + STEP_NS // 2)))
+        hi = int(np.searchsorted(times, last + 3 * STEP_NS // 2, side="right"))
+        if lo < hi:
+            # argmin picks the earlier timestamp on a tie. Skip the whole window.
+            kept.append(lo + int(np.argmin(np.abs(times[lo:hi] - last - STEP_NS))))
+            i = hi
+        elif lo < len(times):
+            kept.append(lo)
+            i = lo + 1
+        else:
+            break
+    return np.asarray(kept, dtype=np.int64)
+
+
+def clean_studies(sources, studies, taxonomy, counts, report, transform=None):
+    tracks = []
+    changes_total = report.setdefault("changes", Counter())
+    report["release_sha256"] = sha256(studies.parent / "release.yaml")
+    for source in benchmark_sources(studies):
+        tracks.extend(read_tracks(source, True, Counter(), Counter()))
+        report["benchmark"].append(dict(path=str(source.path), sha256=sha256(source.path),
+                                        manifest_sha256=sha256(source.path.with_name("manifest.json"))))
+    protected = [t.fixes.loc[t.fixes[SET_COL].isin(
+        ["test_temporal", "test_individual"]), GPS] for t in tracks]
+    test = pd.concat(protected, ignore_index=True).drop_duplicates()
+    if not len(test):
+        raise ValueError(f"No held-out MoveBench observations under {studies}")
+    for source in sources:
+        removed, changes = Counter(), Counter()
+        tracks.extend(read_tracks(source, False, removed, changes, transform))
+        counts.update(removed)
+        changes_total.update(changes)
+        report["inputs"].append(dict(path=str(source.path), sha256=sha256(source.path),
+                                     priority=source.priority, rows=removed, changes=changes,
+                                     metadata=[dict(path=str(p), sha256=sha256(p)) for p in source.metadata]))
+    unreviewed = set().union(*(set(t.fixes[TAXON]) for t in tracks if not t.benchmark)) - set(taxonomy.by_input)
+    if unreviewed:
+        raise ValueError(f"Taxa need reviewed local mappings: {sorted(unreviewed)}")
+    print(f"Checking {len(tracks):,} tracks against {len(test):,} held-out fixes", flush=True)
+    by_study, origins = defaultdict(list), defaultdict(dict)
+    for group in group_tracks(tracks, taxonomy):
+        first = group[0]
+        cutoff = None if any(t.cutoff is None for t in group) else min(t.cutoff for t in group)
+        sources_of_animal = [{"study": t.study, "individual": t.name} for t in group]
+        report["animals"].append(dict(study=first.study, individual=first.name,
+                                     sources=sources_of_animal,
+                                     cutoff=None if cutoff is None else str(cutoff)))
+        if cutoff is None or cutoff == pd.Timestamp.min:
+            key = "partial_copy" if cutoff is None else "individual_holdout"
+            counts[key] += sum(len(t.fixes) for t in group)
+            continue
+        fixes = pd.concat([t.fixes for t in group], ignore_index=True)
+        before = fixes[TIME] < cutoff
+        counts["temporal_holdout"] += int((~before).sum())
+        fixes = fixes.loc[before]
+        known = set(fixes[TAXON]) - {UNKNOWN}
+        duplicate = fixes.duplicated(GPS)
+        counts["duplicate"] += int(duplicate.sum())
+        fixes = fixes.loc[~duplicate].copy()
+        if len(known) == 1:
+            changes_total["merged_animal_taxon"] += int(fixes[TAXON].eq(UNKNOWN).sum())
+            fixes[TAXON] = fixes[TAXON].replace(UNKNOWN, next(iter(known)))
+        if len(fixes):
+            by_study[first.study].append(fixes.assign(**{ID: first.name}))
+            origins[first.study][first.name] = sources_of_animal
+    tracks.clear()
+
+    for study, parts in sorted(by_study.items()):
+        rows = pd.concat(parts, ignore_index=True)
+        exact = protected_mask(rows, test)
+        counts["protected_gps"] += int(exact.sum())
+        rows = rows.loc[~exact].sort_values([ID, TIME], kind="stable")
+        keep = []
+        times = rows[TIME].to_numpy("datetime64[ns]").view("int64")
+        for indices in rows.groupby(ID, sort=False).indices.values():
+            keep.extend(indices[thin_indices(times[indices])])
+        counts["thinned"] += len(rows) - len(keep)
+        if keep:
+            yield study, rows.iloc[keep].reset_index(drop=True), origins[study]
+
+
+def calendar_features(rows):
+    # The model uses mean solar time at each longitude.
+    local = rows[TIME] + pd.to_timedelta(rows[LON] / 15, unit="h")
+    hour = local.dt.hour + local.dt.minute / 60 + local.dt.second / 3600
+    day = local.dt.dayofyear
+    return np.column_stack([
+        f(2 * np.pi * value / period)
+        for value, period in ((hour, 24), (day, 365.25))
+        for f in (np.sin, np.cos)
+    ]).astype(np.float32)
+
+
+def compile_study(root, study, rows, compiler_sha, origins):
+    # Fit only after every exclusion. Burst boundaries are independent of horizon.
+    points = rows[[ID, *GPS]]
+    gaps = fit_interval_gap_cutoffs(points)
+    supports = {}
+    for hours in SUPPORT_HOURS:
+        steps = prepare_interval_step_starts(
+            points, step_time_s=round(hours * 3600), gap_cutoffs=gaps
+        )
+        lengths = steps.loc[steps.valid_step_start, "step_length_m"]
+        if len(lengths):
+            supports[hours] = compute_step_length_extent_m(
+                lengths, step_q=0.95, step_multiplier=2.0
+            )
+    if not supports:
+        return None
+
+    n = len(rows)
+    starts = np.flatnonzero(rows[ID].ne(rows[ID].shift())).astype(np.uint32)
+    bursts = np.flatnonzero(steps.burst_id.ne(steps.burst_id.shift())
+                            | rows[ID].ne(rows[ID].shift())).astype(np.uint32)
+    ends = np.append(bursts, np.uint32(n))
+    codes, taxa = pd.factorize(rows[TAXON], sort=True)
+    arrays = {
+        "point_ids": np.arange(n, dtype=np.int64),
+        "timestamps_ns": rows[TIME].to_numpy("datetime64[ns]").view("int64"),
+        "longitudes": rows[LON].to_numpy(),
+        "latitudes": rows[LAT].to_numpy(),
+        "time_features": calendar_features(rows),
+        "taxon_codes": codes.astype(np.uint32),
+        "individual_starts": np.repeat(starts, np.diff(np.append(starts, n))),
+        "burst_starts": np.repeat(bursts, np.diff(ends)),
+        "burst_ends": np.repeat(ends[1:], np.diff(ends)),
+    }
+    directory = root / "studies" / study
+    directory.mkdir(parents=True)
+    descriptors = {}
+    for name in ARRAY_NAMES:
+        path = directory / f"{name}.npy"
+        np.save(path, arrays[name], allow_pickle=False)
+        descriptors[name] = dict(
+            path=path.relative_to(root).as_posix(), size=path.stat().st_size,
+            dtype=arrays[name].dtype.str, shape=arrays[name].shape, sha256=sha256(path),
+        )
+    path = directory / "study.json"
+    digest = hashlib.sha256(pd.util.hash_pandas_object(rows, index=False).values).hexdigest()
+    write_json(path, dict(
+        version=COMPILED_STUDY_VERSION, study_id=study, kind="training", row_count=n,
+        source_identity={"name": study, "cleaned_rows_sha256": digest},
+        compiler_sha256=compiler_sha, requested_support_horizons=SUPPORT_HOURS,
+        support_horizons=list(supports), support_meters=list(supports.values()),
+        taxon_dictionary=taxa.tolist(), individual_boundary_starts=starts.tolist(),
+        individual_names=rows[ID].iloc[starts].tolist(), arrays=descriptors,
+        individual_sources={name: origins[name] for name in rows[ID].unique()},
+        context_sequence_lengths={}, evaluation_indexes={},
+    ))
+    return dict(manifest=path.relative_to(root).as_posix(), row_count=n, manifest_sha256=sha256(path))
+
+
+def prepare(sources, studies, output, taxonomy_csv=ROOT / "taxonomy_mappings.csv", transform=None):
+    from scripts.audit_dataset import audit_dataset
+
+    if output.exists():
+        raise FileExistsError(output)
+    if not sources or len({s.path.stem for s in sources}) != len(sources):
+        raise ValueError("Expected nonempty training sources with unique study IDs")
+    compiler_sha = sha256(__file__)
+    counts, entries = Counter(), {}
+    report = dict(inputs=[], benchmark=[], animals=[], unsupported=[], rows=counts)
+    if transform is not None:
+        import inspect
+        report["extension_sha256"] = sha256(inspect.getsourcefile(transform))
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=output.parent) as temporary:
+        root = Path(temporary)
+        shutil.copyfile(taxonomy_csv, root / "taxonomy_mappings.csv")
+        taxonomy = load_taxonomy_vocabulary(root / "taxonomy_mappings.csv")
+        if UNKNOWN not in taxonomy.by_input:
+            # Preserve every existing row/node ID; unknown adds no taxonomy nodes.
+            with (root / "taxonomy_mappings.csv").open("a", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=list(taxonomy.rows[0]))
+                writer.writerow({"input_name": UNKNOWN})
+            taxonomy = load_taxonomy_vocabulary(root / "taxonomy_mappings.csv")
+        for study, rows, origins in clean_studies(sources, studies, taxonomy, counts, report, transform):
+            entry = compile_study(root, study, rows, compiler_sha, origins)
+            if entry is None:
+                counts["unsupported"] += len(rows)
+                report["unsupported"].append(dict(study=study, points=len(rows),
+                                                  reason="No valid forecast pair at a supported horizon"))
+                continue
+            entries[study] = entry
+            counts["retained"] += len(rows)
+            print(study, len(rows), flush=True)
+        accounted = sum(value for key, value in counts.items() if key != "input")
+        if not entries or accounted != counts["input"]:
+            raise ValueError(f"Empty dataset or inconsistent row accounting: {counts}")
+        write_json(root / "preparation.json", report)
+        write_json(root / "manifest.json", dict(
+            version=COMPILED_DATASET_VERSION, kind="training", studies=entries,
+            study_order=list(entries), compiler_sha256=compiler_sha,
+            compiler_config=dict(support_horizons=SUPPORT_HOURS,
+                                 context_sequence_lengths={}, training_split="train"),
+            row_counts=counts, taxonomy_sha256=taxonomy.csv_sha256,
+        ))
+        audit = audit_dataset(root, studies)
+        write_json(root / "audit.json", audit)
+        if not audit["passed"]:
+            raise ValueError("Leakage audit failed; dataset was not published:\n" + json.dumps(audit, indent=2))
+        root.rename(output)
+    print(json.dumps(dict(counts)), sha256(output / "manifest.json"))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--csv-dir", type=Path, required=True, help="Unthinned, expanded training CSVs")
+    parser.add_argument("--studies", type=Path, required=True, help="MoveBench studies directory")
+    parser.add_argument("--output", type=Path, required=True, help="New compiled training directory")
+    args = parser.parse_args()
+    prepare(training_sources(args.csv_dir), args.studies, args.output)
+
+
+if __name__ == "__main__":
+    main()
