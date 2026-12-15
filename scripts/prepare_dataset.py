@@ -312,9 +312,11 @@ def group_tracks(tracks, taxonomy):
 
 
 def protected_mask(rows, test):
-    # Join on the actual UTC instant; tolerate only floating-point coordinate noise.
-    matched = rows[GPS].reset_index(drop=True).rename_axis("row").reset_index().merge(
-        test.drop_duplicates(), on=TIME, suffixes=("", "_test")
+    # UTC-second identity also catches exports that round fractional seconds.
+    left, right = rows[GPS].copy(), test[GPS].copy()
+    left[TIME], right[TIME] = left[TIME].dt.floor("s"), right[TIME].dt.floor("s")
+    matched = left.reset_index(drop=True).rename_axis("row").reset_index().merge(
+        right.drop_duplicates(), on=TIME, suffixes=("", "_test")
     )
     near = ((matched[LON] - matched[LON + "_test"]).abs() <= 1e-8) & (
         (matched[LAT] - matched[LAT + "_test"]).abs() <= 1e-8
@@ -345,7 +347,7 @@ def thin_indices(times):
     return np.asarray(kept, dtype=np.int64)
 
 
-def clean_studies(sources, studies, taxonomy, counts, report, transform=None):
+def clean_studies(sources, studies, taxonomy, counts, report, screening, transform=None):
     tracks = []
     changes_total = report.setdefault("changes", Counter())
     report["release_sha256"] = sha256(studies.parent / "release.yaml")
@@ -403,6 +405,8 @@ def clean_studies(sources, studies, taxonomy, counts, report, transform=None):
         exact = protected_mask(rows, test)
         counts["protected_gps"] += int(exact.sum())
         rows = rows.loc[~exact].sort_values([ID, TIME], kind="stable")
+        # Check raw histories: thinning can otherwise hide the matching fixes.
+        rows = exclude_test_aliases(study, rows, origins[study], screening, counts, report)
         keep = []
         times = rows[TIME].to_numpy("datetime64[ns]").view("int64")
         for indices in rows.groupby(ID, sort=False).indices.values():
@@ -422,6 +426,18 @@ def calendar_features(rows):
         for value, period in ((hour, 24), (day, 365.25))
         for f in (np.sin, np.cos)
     ]).astype(np.float32)
+
+
+def exclude_test_aliases(study, rows, origins, audit, counts, report):
+    excluded = []
+    for name, animal in rows.groupby(ID, sort=False):
+        findings, _ = audit.check(study, name, animal, origins[name])
+        if findings:
+            # Identity/clock ambiguity cannot safely be resolved by a time cutoff.
+            excluded.append(name)
+            counts["uncertain_alias"] += len(animal)
+            report.setdefault("quarantined", []).extend(findings)
+    return rows.loc[~rows[ID].isin(excluded)].reset_index(drop=True)
 
 
 def compile_study(root, study, rows, compiler_sha, origins):
@@ -484,13 +500,14 @@ def compile_study(root, study, rows, compiler_sha, origins):
 
 
 def prepare(sources, studies, output, taxonomy_csv=ROOT / "taxonomy_mappings.csv", transform=None):
-    from scripts.audit_dataset import audit_dataset
+    from scripts.audit_dataset import LeakageAudit, audit_dataset
 
     if output.exists():
         raise FileExistsError(output)
     if not sources or len({s.path.stem for s in sources}) != len(sources):
         raise ValueError("Expected nonempty training sources with unique study IDs")
     compiler_sha = sha256(__file__)
+    screening = LeakageAudit(studies)
     counts, entries = Counter(), {}
     report = dict(inputs=[], benchmark=[], animals=[], unsupported=[], rows=counts)
     if transform is not None:
@@ -507,7 +524,7 @@ def prepare(sources, studies, output, taxonomy_csv=ROOT / "taxonomy_mappings.csv
                 writer = csv.DictWriter(handle, fieldnames=list(taxonomy.rows[0]))
                 writer.writerow({"input_name": UNKNOWN})
             taxonomy = load_taxonomy_vocabulary(root / "taxonomy_mappings.csv")
-        for study, rows, origins in clean_studies(sources, studies, taxonomy, counts, report, transform):
+        for study, rows, origins in clean_studies(sources, studies, taxonomy, counts, report, screening, transform):
             entry = compile_study(root, study, rows, compiler_sha, origins)
             if entry is None:
                 counts["unsupported"] += len(rows)

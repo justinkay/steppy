@@ -72,8 +72,10 @@ movement scales and eligibility are fitted after cleaning and merging.
 The output contains compiled arrays, its taxonomy table, `preparation.json` with
 source hashes, merged identities and point counts, and `audit.json`. The independent
 audit checks the final arrays against every test split, including spatial copies
-with shifted clocks and partial overlap. An unresolved strong match blocks output
-publication. Existing output directories are never overwritten. Preparation uses
+with shifted clocks and partial overlap. Preparation quarantines animals whose
+identity or clock cannot support a safe holdout cutoff, then fits study scales.
+The audit rereads the compiled arrays and blocks publication if any overlap remains.
+Existing output directories are never overwritten. Preparation uses
 in-memory matching of all input tracks; allow memory for the full source collection.
 
 To rerun the audit on an existing prepared dataset:

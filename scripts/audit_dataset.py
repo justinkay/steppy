@@ -17,6 +17,15 @@ from steppy.compiled_data import CompiledDataset
 from steppy.taxonomy import load_taxonomy_vocabulary
 
 
+def copied_coordinates(left, right):
+    """Allow literal copies and deterministic export rounding, not nearby revisits."""
+    same = np.max(np.abs(left - right), axis=1) <= 1e-7
+    for decimals in (5, 6):
+        same |= np.max(np.abs(left - right.round(decimals)), axis=1) <= 1e-8
+        same |= np.max(np.abs(right - left.round(decimals)), axis=1) <= 1e-8
+    return same
+
+
 class LeakageAudit:
     """Spatial lookup is independent of the preparer's timestamp fingerprinting."""
 
@@ -69,14 +78,18 @@ class LeakageAudit:
                 continue
             left = np.repeat(np.arange(start, start + len(nearby)), lengths)
             right = np.concatenate([v for v in nearby if len(v)]).astype(np.int64)
-            same = (times[left] == self.times[right]) & self.test[right] & (
+            offsets = times[left] // 1_000_000_000 - self.times[right] // 1_000_000_000
+            same = (offsets == 0) & self.test[right] & (
                 np.max(np.abs(xy[left] - self.xy[right]), axis=1) <= 1e-8
             )
             exact[left[same]] = True
             # Whole-second offsets find copies with shifted/rounded source clocks.
-            offsets = (times[left] - self.times[right] + 500_000_000) // 1_000_000_000
-            precise = np.max(np.abs(xy[left] - self.xy[right]), axis=1) <= 1e-7
-            keep = (offsets == 0) | precise
+            precise = copied_coordinates(xy[left], self.xy[right])
+            pairs = pd.MultiIndex.from_arrays([left, self.reference[right]])
+            explained = pairs.isin(pairs[(offsets == 0) & precise])
+            # An observation already recorded at this time is a legitimate revisit,
+            # not evidence that another occurrence of its location shifted clocks.
+            keep = (offsets == 0) | (precise & ~explained)
             hits.append(pd.DataFrame(dict(row=left[keep], reference=self.reference[right[keep]],
                                           offset=offsets[keep])))
         if exact.any():
@@ -98,9 +111,8 @@ class LeakageAudit:
                     times // 1_000_000_000 - offset, self.track_seconds[reference_id],
                     return_indices=True,
                 )
-                same = np.max(np.abs(xy[left] - self.track_xy[reference_id][right]), axis=1) <= (
-                    1e-7 if offset else 1e-5
-                )
+                same = (copied_coordinates(xy[left], self.track_xy[reference_id][right]) if offset
+                        else np.max(np.abs(xy[left] - self.track_xy[reference_id][right]), axis=1) <= 1e-5)
                 matching = np.flatnonzero(same)
                 runs = np.split(matching, np.flatnonzero(np.diff(matching) > 1) + 1)
                 copied_section = any(len(run) >= 20
@@ -110,6 +122,8 @@ class LeakageAudit:
                 if not len(same) or (same.mean() < .9 and not copied_section):
                     continue
                 if offset:
+                    if not np.any(times - int(offset) * 1_000_000_000 >= reference.cutoff.value):
+                        continue  # Even the shifted history is entirely before the test.
                     bad, reason = np.ones(len(rows), dtype=bool), "uncertain_clock_copy"
                 else:
                     bad, reason = times >= reference.cutoff.value, "matched_test_animal"

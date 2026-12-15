@@ -12,7 +12,7 @@ from scripts.audit_dataset import LeakageAudit, audit_dataset
 from scripts.prepare_dataset import (
     GPS, ID, LAT, LON, SET_COL, TAXON, TIME, UNKNOWN,
     Source, Track, benchmark_sources, calendar_features, compile_study,
-    group_tracks, prepare, read_tracks, thin_indices,
+    group_tracks, prepare, protected_mask, read_tracks, thin_indices,
 )
 from steppy.compiled_data import CompiledDataset
 from steppy.config import ROOT
@@ -122,12 +122,13 @@ def test_coordinate_bin_boundaries_and_conflicting_species():
     assert all(t.cutoff == pd.Timestamp.min for group in groups for t in group)
 
 
-def test_audit_detects_shift_partial_and_isolated_copies(tmp_path):
+@pytest.mark.parametrize("milliseconds", [0, 700])
+def test_audit_detects_shift_partial_and_isolated_copies(tmp_path, milliseconds):
     rows = fixes()
     rows[SET_COL] = "test_individual"
     audit = LeakageAudit(benchmark(tmp_path, rows))
     shifted = rows.copy()
-    shifted[TIME] += pd.Timedelta(hours=3)
+    shifted[TIME] += pd.Timedelta(hours=3, milliseconds=milliseconds)
     shifted.loc[40:, LON] += 20
     findings, count = audit.check("external", "alias", shifted, [])
     assert count == len(rows)
@@ -159,6 +160,38 @@ def test_nearby_revisits_do_not_establish_a_shifted_copy(tmp_path):
     findings, count = audit.check("different", "animal", revisits, [])
     assert not findings
     assert count == 0
+
+
+def test_audit_allows_repeated_locations_and_shifted_past_history(tmp_path):
+    rows = fixes()
+    rows.loc[1::2, [LON, LAT]] = rows.loc[::2, [LON, LAT]].to_numpy()
+    audit = LeakageAudit(benchmark(tmp_path, rows))
+    history = rows.iloc[:40].copy()
+    assert not audit.check("official", "bird", history, [dict(study="official", individual="bird")])[0]
+    history[TIME] -= pd.Timedelta(seconds=30)
+    assert not audit.check("alias", "bird", history, [dict(study="alias", individual="bird")])[0]
+
+
+def test_protected_gps_catches_fractional_second_rounding(tmp_path):
+    rows = fixes(1)
+    rows[SET_COL] = "test_individual"
+    audit = LeakageAudit(benchmark(tmp_path, rows))
+    rounded = rows.copy()
+    rounded[TIME] += pd.Timedelta(milliseconds=700)
+    assert protected_mask(rounded, rows).tolist() == [True]
+    assert audit.check("copy", "other", rounded, [])[1] == 1
+
+
+def test_audit_detects_rounded_coordinates_with_a_shifted_clock(tmp_path):
+    rows = fixes()
+    rows[SET_COL] = "test_individual"
+    audit = LeakageAudit(benchmark(tmp_path, rows))
+    rounded = rows.copy()
+    rounded[[LON, LAT]] = rounded[[LON, LAT]].round(5)
+    rounded[TIME] += pd.Timedelta(hours=3)
+    findings, count = audit.check("alias", "different", rounded, [])
+    assert count == len(rows)
+    assert any(f["reason"] == "uncertain_clock_copy" for f in findings)
 
 
 def test_incomplete_benchmark_cannot_pass(tmp_path):
@@ -216,13 +249,47 @@ def test_end_to_end_preparation_and_audit(tmp_path):
         prepare(sources, studies, output)
 
 
-def test_failed_audit_does_not_publish_dataset(tmp_path):
+def test_all_unsafe_data_cannot_be_published(tmp_path):
     studies = benchmark(tmp_path)
     shifted = fixes()
     shifted[TIME] += pd.Timedelta(days=2)
     path = tmp_path / "shifted.csv"
     shifted.to_csv(path, index=False)
     output = tmp_path / "unpublished"
-    with pytest.raises(ValueError, match="Leakage audit failed"):
+    with pytest.raises(ValueError, match="Empty dataset"):
         prepare([Source(path)], studies, output)
     assert not output.exists()
+
+
+def test_uncertain_clock_alias_is_excluded_before_fitting(tmp_path):
+    studies = benchmark(tmp_path)
+    shifted = fixes()
+    shifted[TIME] -= pd.Timedelta(days=2)
+    shifted.to_csv(tmp_path / "shifted.csv", index=False)
+    fixes(10, longitude=90).to_csv(tmp_path / "safe.csv", index=False)
+    output = tmp_path / "prepared"
+    prepare([Source(tmp_path / "shifted.csv"), Source(tmp_path / "safe.csv")], studies, output)
+    report = json.loads((output / "preparation.json").read_text())
+    assert report["rows"]["uncertain_alias"] == 80
+    assert report["rows"]["retained"] == 10
+    assert json.loads((output / "audit.json").read_text())["passed"]
+
+
+def test_alias_checks_precede_thinning_that_would_hide_all_matches(tmp_path):
+    reference = fixes()
+    reference[TIME] += pd.Timedelta(minutes=10)
+    reference[SET_COL] = "test_individual"
+    studies = benchmark(tmp_path, reference)
+    copied = reference.drop(columns=SET_COL).assign(**{ID: "alias"})
+    copied[TIME] -= pd.Timedelta(seconds=30)
+    ordinary = fixes(name="alias", longitude=90)
+    mixed = pd.concat([ordinary, copied]).sort_values(TIME)
+    mixed.to_csv(tmp_path / "mixed.csv", index=False)
+    fixes(10, longitude=-90).to_csv(tmp_path / "safe.csv", index=False)
+    selected = mixed.iloc[thin_indices(mixed[TIME].to_numpy("datetime64[ns]").view("int64"))]
+    assert selected[LON].min() >= 90  # No copied fix survives thinning.
+    output = tmp_path / "prepared"
+    prepare([Source(tmp_path / "mixed.csv"), Source(tmp_path / "safe.csv")], studies, output)
+    report = json.loads((output / "preparation.json").read_text())
+    assert report["rows"]["uncertain_alias"] == 160
+    assert report["rows"]["retained"] == 10
