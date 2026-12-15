@@ -334,6 +334,14 @@ def group_tracks(tracks, taxonomy):
 
 def protected_mask(rows, test, minutes=None):
     """Independent time/coordinate join, including documented minute clocks."""
+    # Restrict the large reference table before copying/joining it for an animal.
+    # The margins include every possible match, even when seconds were omitted.
+    relevant = test[TIME].ge(rows[TIME].min().floor("min")) & test[TIME].lt(
+        rows[TIME].max().floor("min") + pd.Timedelta(minutes=1))
+    for coordinate in (LON, LAT):
+        relevant &= test[coordinate].between(rows[coordinate].min() - 1e-7,
+                                             rows[coordinate].max() + 1e-7)
+    test = test.loc[relevant]
     left, right = rows[GPS].copy(), test[GPS].copy()
     left["second"], right["second"] = left[TIME].dt.floor("s"), right[TIME].dt.floor("s")
     right["minute_clock"] = test.get("minute_clock", False)
