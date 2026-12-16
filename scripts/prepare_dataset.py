@@ -391,7 +391,7 @@ def read_source(source, transform=None):
     return tracks, removed, changes
 
 
-def clean_studies(sources, studies, taxonomy, counts, report, screening, transform=None):
+def merge_studies(sources, studies, taxonomy, counts, report, transform=None):
     tracks = []
     changes_total = report.setdefault("changes", Counter())
     report["release_sha256"] = sha256(studies.parent / "release.yaml")
@@ -450,23 +450,7 @@ def clean_studies(sources, studies, taxonomy, counts, report, screening, transfo
     tracks.clear()
 
     for study, parts in sorted(by_study.items()):
-        rows = pd.concat(parts, ignore_index=True)
-        exact = np.zeros(len(rows), dtype=bool)
-        for name, indices in rows.groupby(ID, sort=False).indices.items():
-            exact[indices] = protected_mask(rows.iloc[indices], test,
-                                           any(o["minute_clock"] for o in origins[study][name]))
-        counts["protected_gps"] += int(exact.sum())
-        rows = rows.loc[~exact].sort_values([ID, TIME], kind="stable")
-        # Check raw histories: thinning can otherwise hide the matching fixes.
-        rows = exclude_test_aliases(study, rows, origins[study], screening, counts, report)
-        keep = []
-        times = rows[TIME].to_numpy("datetime64[ns]").view("int64")
-        for indices in rows.groupby(ID, sort=False).indices.values():
-            keep.extend(indices[thin_indices(times[indices])])
-        counts["thinned"] += len(rows) - len(keep)
-        if keep:
-            yield study, rows.iloc[keep].reset_index(drop=True), origins[study]
-    report["weak_matches"] = screening.warnings
+        yield study, parts, origins[study]
 
 
 def calendar_features(rows):
@@ -657,6 +641,49 @@ class LeakageAudit:
         return findings, flagged
 
 
+def audit_study(study_id, compiled, excluded_identities):
+    audit = _worker_screening
+    audit.warnings = []
+    dataset = compiled.manifest.root
+    findings, checked, flagged = [], 0, 0
+    metadata = json.loads(compiled.manifest.study_manifest_path(study_id).read_text())
+    for descriptor in metadata["arrays"].values():
+        if sha256(dataset / descriptor["path"]) != descriptor["sha256"]:
+            raise ValueError(f"Array checksum mismatch: {descriptor['path']}")
+    source = compiled.study(study_id)
+    if not len(source.support_horizons):
+        raise ValueError(f"Unsupported study was published: {study_id}")
+    if (not np.isfinite(source.longitudes).all() or not np.isfinite(source.latitudes).all()
+            or np.any(np.abs(source.longitudes) > 180) or np.any(np.abs(source.latitudes) > 90)):
+        raise ValueError(f"Invalid coordinates in {study_id}")
+    if len(set(source.individual_names)) != len(source.individual_names):
+        raise ValueError(f"Duplicate animal identifiers in {study_id}")
+    ends = np.append(source.individual_boundary_starts, source.row_count)
+    for name, start, end in zip(source.individual_names, ends, ends[1:]):
+        times = source.timestamps_ns[start:end]
+        if np.any(np.diff(times) <= 0):
+            raise ValueError(f"Unsorted/repeated timestamps in {study_id}/{name}")
+        rows = pd.DataFrame({TIME: times.view("datetime64[ns]"),
+                             LON: source.longitudes[start:end], LAT: source.latitudes[start:end]})
+        origins = metadata.get("individual_sources", {}).get(
+            name, [dict(study=study_id, individual=name)])
+        issues, excluded = audit.check(study_id, name, rows, origins)
+        identities = {(study_id, name)} | {(o["study"], o["individual"]) for o in origins}
+        if identities & excluded_identities:
+            issues.append(dict(study=study_id, individual=name, reason="excluded_identity_output",
+                               points=len(rows)))
+            excluded[:] = True
+        # A direct time/coordinate join is independent of trajectory matching.
+        exact = protected_mask(rows, audit.protected, source_minute_clock(rows, origins))
+        if exact.any():
+            issues.append(dict(study=study_id, individual=name, reason="protected_gps_output",
+                               points=int(exact.sum())))
+        findings.extend(issues)
+        flagged += int((excluded | exact).sum())
+        checked += len(rows)
+    return findings, checked, flagged, audit.warnings
+
+
 def audit_dataset(dataset, studies):
     taxonomy = load_taxonomy_vocabulary(dataset / "taxonomy_mappings.csv")
     compiled = CompiledDataset(dataset, taxonomy)
@@ -667,45 +694,18 @@ def audit_dataset(dataset, studies):
     preparation = dataset / "preparation.json"
     declared = json.loads(preparation.read_text()).get("excluded_identities", []) if preparation.exists() else []
     excluded_identities = set(EXCLUDED_IDENTITIES) | {tuple(item) for item in declared}
-    findings, checked, flagged = [], 0, 0
-    for study_id in compiled.manifest.study_order:
-        metadata = json.loads(compiled.manifest.study_manifest_path(study_id).read_text())
-        for descriptor in metadata["arrays"].values():
-            if sha256(dataset / descriptor["path"]) != descriptor["sha256"]:
-                raise ValueError(f"Array checksum mismatch: {descriptor['path']}")
-        source = compiled.study(study_id)
-        if not len(source.support_horizons):
-            raise ValueError(f"Unsupported study was published: {study_id}")
-        if (not np.isfinite(source.longitudes).all() or not np.isfinite(source.latitudes).all()
-                or np.any(np.abs(source.longitudes) > 180) or np.any(np.abs(source.latitudes) > 90)):
-            raise ValueError(f"Invalid coordinates in {study_id}")
-        if len(set(source.individual_names)) != len(source.individual_names):
-            raise ValueError(f"Duplicate animal identifiers in {study_id}")
-        ends = np.append(source.individual_boundary_starts, source.row_count)
-        for name, start, end in zip(source.individual_names, ends, ends[1:]):
-            times = source.timestamps_ns[start:end]
-            if np.any(np.diff(times) <= 0):
-                raise ValueError(f"Unsorted/repeated timestamps in {study_id}/{name}")
-            rows = pd.DataFrame({TIME: times.view("datetime64[ns]"),
-                                 LON: source.longitudes[start:end], LAT: source.latitudes[start:end]})
-            origins = metadata.get("individual_sources", {}).get(
-                name, [dict(study=study_id, individual=name)])
-            issues, excluded = audit.check(study_id, name, rows, origins)
-            identities = {(study_id, name)} | {(o["study"], o["individual"]) for o in origins}
-            if identities & excluded_identities:
-                issues.append(dict(study=study_id, individual=name, reason="excluded_identity_output",
-                                   points=len(rows)))
-                excluded[:] = True
-            # A direct time/coordinate join is independent of trajectory matching.
-            exact = protected_mask(rows, audit.protected, source_minute_clock(rows, origins))
-            if exact.any():
-                issues.append(dict(study=study_id, individual=name, reason="protected_gps_output",
-                                   points=int(exact.sum())))
+    findings, warnings, checked, flagged = [], [], 0, 0
+    with ProcessPoolExecutor(max_workers=4, initializer=initialize_screening_worker,
+                             initargs=(audit,)) as pool:
+        results = pool.map(partial(audit_study, compiled=compiled, excluded_identities=excluded_identities),
+                           compiled.manifest.study_order)
+        for issues, n, bad, weak in results:
             findings.extend(issues)
-            flagged += int((excluded | exact).sum())
-            checked += len(rows)
+            checked += n
+            flagged += bad
+            warnings.extend(weak)
     return dict(passed=not findings, checked_points=checked, flagged_points=flagged,
-                findings=findings, weak_matches=audit.warnings, benchmark=audit.inputs,
+                findings=findings, weak_matches=warnings, benchmark=audit.inputs,
                 release_sha256=sha256(studies.parent / "release.yaml"),
                 dataset_sha256=compiled.manifest.manifest_sha256,
                 audit_sha256=sha256(__file__))
@@ -771,9 +771,35 @@ def compile_study(root, study, rows, compiler_sha, origins):
     return dict(manifest=path.relative_to(root).as_posix(), row_count=n, manifest_sha256=sha256(path))
 
 
-def compile_prepared_study(item, root, compiler_sha):
-    study, rows, origins = item
-    return study, len(rows), compile_study(root, study, rows, compiler_sha, origins)
+def initialize_screening_worker(screening):
+    # Install the large reference lookup once per process, not once per study.
+    global _worker_screening
+    _worker_screening = screening
+    _worker_screening.protected = screening.protected.drop_duplicates()
+
+
+def prepare_study(item, root, compiler_sha):
+    study, parts, origins = item
+    screening = _worker_screening
+    screening.warnings = []
+    counts, report = Counter(), {}
+    rows = pd.concat(parts, ignore_index=True)
+    exact = np.zeros(len(rows), dtype=bool)
+    for name, indices in rows.groupby(ID, sort=False).indices.items():
+        exact[indices] = protected_mask(rows.iloc[indices], screening.protected,
+                                       any(o["minute_clock"] for o in origins[name]))
+    counts["protected_gps"] += int(exact.sum())
+    rows = rows.loc[~exact].sort_values([ID, TIME], kind="stable")
+    # Check raw histories: thinning can otherwise hide the matching fixes.
+    rows = exclude_test_aliases(study, rows, origins, screening, counts, report)
+    keep = []
+    times = rows[TIME].to_numpy("datetime64[ns]").view("int64")
+    for indices in rows.groupby(ID, sort=False).indices.values():
+        keep.extend(indices[thin_indices(times[indices])])
+    counts["thinned"] += len(rows) - len(keep)
+    rows = rows.iloc[keep].reset_index(drop=True)
+    entry = compile_study(root, study, rows, compiler_sha, origins) if keep else None
+    return study, len(rows), entry, counts, report.get("screening", []), screening.warnings
 
 
 def prepare(sources, studies, output, taxonomy_csv=ROOT / "taxonomy_mappings.csv", transform=None,
@@ -801,10 +827,17 @@ def prepare(sources, studies, output, taxonomy_csv=ROOT / "taxonomy_mappings.csv
                 writer = csv.DictWriter(handle, fieldnames=list(taxonomy.rows[0]))
                 writer.writerow({"input_name": UNKNOWN})
             taxonomy = load_taxonomy_vocabulary(root / "taxonomy_mappings.csv")
-        cleaned = clean_studies(sources, studies, taxonomy, counts, report, screening, transform)
-        with ProcessPoolExecutor(max_workers=4) as pool:
-            compiled = pool.map(partial(compile_prepared_study, root=root, compiler_sha=compiler_sha), cleaned)
-            for study, n, entry in compiled:
+        merged = merge_studies(sources, studies, taxonomy, counts, report, transform)
+        report["weak_matches"] = []
+        with ProcessPoolExecutor(max_workers=4, initializer=initialize_screening_worker,
+                                 initargs=(screening,)) as pool:
+            compiled = pool.map(partial(prepare_study, root=root, compiler_sha=compiler_sha), merged)
+            for study, n, entry, removed, findings, warnings in compiled:
+                counts.update(removed)
+                report.setdefault("screening", []).extend(findings)
+                report["weak_matches"].extend(warnings)
+                if not n:
+                    continue
                 if entry is None:
                     counts["unsupported"] += n
                     report["unsupported"].append(dict(study=study, points=n,
