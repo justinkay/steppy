@@ -1,8 +1,11 @@
 import copy
+from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 import torch
 
+from steppy.artifacts import artifact_identities, reference_manifest, sha256
 from steppy.config import load_config
 from steppy.data import TrainingBatches
 from steppy.taxonomy import load_taxonomy_vocabulary
@@ -62,12 +65,33 @@ def test_cleaned_run_resume_weights_optimizer_ema_rng_and_sample_index(
         study=lambda name, **kwargs: s,
     )
     dataset = TrainingBatches(compiled, c["data"], c["training"])
+    original_taxonomy = load_taxonomy_vocabulary(c["data"]["taxonomy_csv"])
+    paths = {}
+    for key in (
+        "train_dataset", "evaluation_dataset", "validation_manifest", "taxonomy_csv"
+    ):
+        path = tmp_path / key
+        c["data"][key], original = str(path), Path(c["data"][key])
+        if key.endswith("dataset"):
+            path.mkdir()
+            path = path / "manifest.json"
+        path.write_bytes(original.read_bytes() if key == "taxonomy_csv" else b"{}\n")
+        paths[key] = path
+    reference = reference_manifest()
+    reference["sha256"].update({key: sha256(path) for key, path in paths.items()})
+    monkeypatch.setattr("steppy.artifacts.reference_manifest", lambda: reference)
+    original_identities = artifact_identities(c)
+    paths["train_dataset"].write_text('{"fixture": "cleaned"}\n')
+    with paths["taxonomy_csv"].open("a") as handle:
+        handle.write("Unknown taxon,,,,,,,,,,,\n")
+    identities = artifact_identities(c)
+    for key in ("train_dataset", "taxonomy_csv"):
+        assert identities[key] != original_identities[key]
+        assert identities[key] == sha256(paths[key])
     taxonomy = load_taxonomy_vocabulary(c["data"]["taxonomy_csv"])
+    assert taxonomy.node_to_id == original_taxonomy.node_to_id
+    assert not taxonomy.encode("Unknown taxon")[0].any()
     device = torch.device("cpu")
-    identities = {"taxonomy_csv": taxonomy.csv_sha256}
-    monkeypatch.setattr(
-        "steppy.training.artifact_identities", lambda config: identities
-    )
     torch.manual_seed(1)
     model = build_model(c, taxonomy, device)
     optimizer = optimizer_for(model, c, device)
@@ -127,6 +151,17 @@ def test_cleaned_run_resume_weights_optimizer_ema_rng_and_sample_index(
             torch.get_rng_state(),
         ),
     )
+    for key, path in paths.items():
+        content = path.read_bytes()
+        path.write_bytes(content + b"\n")
+        error = (
+            "resume artifact identities changed"
+            if key in ("train_dataset", "taxonomy_csv")
+            else f"reference artifact mismatch: {key}"
+        )
+        with pytest.raises(ValueError, match=error):
+            load_resume(saved)
+        path.write_bytes(content)
 
 
 def test_workers_preserve_order_and_samples():

@@ -1,5 +1,3 @@
-"""Export verified, already-computed historical per-study scores for diagnostics."""
-
 import argparse
 import csv
 import gzip

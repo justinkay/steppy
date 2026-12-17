@@ -1,5 +1,3 @@
-"""Export matched no-move denominators without requiring other methods."""
-
 import argparse
 import json
 import math

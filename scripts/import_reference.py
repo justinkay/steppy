@@ -1,5 +1,3 @@
-"""Explicit offline conversion of the one verified historical trained EMA."""
-
 import argparse
 import json
 from pathlib import Path

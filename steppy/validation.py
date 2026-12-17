@@ -1,5 +1,3 @@
-"""Completed-step validation records, retry, and locked best-EMA selection."""
-
 from contextlib import contextmanager
 import fcntl
 import json
@@ -59,6 +57,17 @@ def successful_results(run_dir, config):
     return results
 
 
+def _temporal_score(result, config):
+    horizons = config["evaluation"]["horizons"]
+    score = sum(
+        result["groups"][horizon]["test_temporal"]["normalized_study_macro_energy"]
+        for horizon in horizons
+    ) / len(horizons)
+    if not math.isfinite(score):
+        raise ValueError(f"invalid temporal validation score at step {result['step']}")
+    return score
+
+
 def select_best(run_dir, config, *, final=False):
     run_dir = Path(run_dir)
     with validation_lock(run_dir):
@@ -73,7 +82,7 @@ def select_best(run_dir, config, *, final=False):
                 raise RuntimeError("no scheduled successful validation")
             return None
         best = min(
-            results, key=lambda r: (r["mean_normalized_study_macro_energy"], r["step"])
+            results, key=lambda r: (_temporal_score(r, config), r["step"])
         )
         checkpoint = run_dir / "checkpoints" / f"step_{best['step']}.pt"
         best_path = checkpoint.with_name("best.pt")
@@ -85,6 +94,8 @@ def select_best(run_dir, config, *, final=False):
             "step": best["step"],
             "checkpoint_sha256": best["checkpoint_sha256"],
             "model_weights": "ema",
+            "selection_split": "test_temporal",
+            "selection_score": _temporal_score(best, config),
             "mean_normalized_study_macro_energy": best[
                 "mean_normalized_study_macro_energy"
             ],

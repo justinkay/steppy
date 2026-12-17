@@ -1,5 +1,3 @@
-"""One loss/AdamW/EMA recipe and one resumable checkpoint schema."""
-
 from copy import deepcopy
 from importlib.metadata import version
 import json

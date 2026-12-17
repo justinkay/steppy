@@ -1,5 +1,3 @@
-"""One explicit configuration schema. Relative paths are repository-relative."""
-
 from copy import deepcopy
 import math
 from pathlib import Path

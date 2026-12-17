@@ -1,4 +1,5 @@
 import csv
+import fcntl
 import gzip
 import json
 from pathlib import Path
@@ -10,11 +11,13 @@ from movebench.bench.evaluation.energy import energy_score_grid
 from movebench.geometry import centered_grid_coordinates_m
 
 import full_evaluate
+import validate
 from full_evaluate import check_case_set, expected_shard, read_shard
 from steppy.artifacts import identity_hash, replace_link, sha256, write_json
 from steppy.config import load_config
 from steppy.evaluation import load_validation_manifest, study_macro
 from steppy.metrics import grid_energy_scores
+from steppy.wandb_logging import log_evaluation
 import steppy.validation as lifecycle
 
 
@@ -30,6 +33,13 @@ def result_for(path, step, score, config):
             Path(config["data"]["evaluation_dataset"]) / "manifest.json"
         ),
         "mean_normalized_study_macro_energy": score,
+        "groups": {
+            horizon: {
+                split: {"normalized_study_macro_energy": score}
+                for split in config["evaluation"]["splits"]
+            }
+            for horizon in config["evaluation"]["horizons"]
+        },
     }
 
 
@@ -48,6 +58,117 @@ def run_files(tmp_path):
         )
     replace_link(tmp_path / "checkpoints/step_6.pt", tmp_path / "checkpoints/last.pt")
     return c
+
+
+@pytest.mark.parametrize("steps", [(2, 4), (4, 2)])
+def test_validation_logs_one_history_and_keeps_diagnostics_separate(
+    tmp_path, monkeypatch, steps
+):
+    from steppy.artifacts import CHECKPOINT_FORMAT
+
+    config = run_files(tmp_path)
+    section = {
+        "samples": [{"study_id": "a", "point_id_start": 1}],
+        "studies": {"a": {"baseline_nomove_mean_energy_m": 2.0}},
+    }
+    manifest = {
+        "geometry": "fixture",
+        "timescales": {
+            h: {s: section for s in config["evaluation"]["splits"]}
+            for h in config["evaluation"]["horizons"]
+        },
+    }
+    compiled = SimpleNamespace(manifest=SimpleNamespace(
+        manifest_sha256=sha256(Path(config["data"]["evaluation_dataset"]) / "manifest.json")
+    ))
+    monkeypatch.setattr(validate, "load_evaluation_model", lambda checkpoint, *a, **k: (
+        None, None, {
+            "config": config, "format": CHECKPOINT_FORMAT,
+            "step": int(checkpoint.stem.removeprefix("step_")),
+            "logging_ids": {"validation": "validation-run"}, "provenance": {},
+        }
+    ))
+    monkeypatch.setattr(validate, "load_validation_manifest", lambda path: manifest)
+    monkeypatch.setattr(validate, "CompiledDataset", lambda *args: compiled)
+    monkeypatch.setattr(validate, "EvaluationCases", lambda *a, **k: k["samples"])
+    monkeypatch.setattr(validate, "score_dataset", lambda model, samples, *a, **k: [
+        {**sample, "nll": 1.0, "energy_score_m": 1.0} for sample in samples
+    ])
+    histories, finished = {}, []
+
+    def start(config, kind, run_id, directory, *, extra):
+        assert kind == "validation"
+        if extra["complete"]:
+            with (directory / "validation/selection.lock").open("a") as handle:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        history = histories.setdefault(run_id, [])
+        return SimpleNamespace(log=history.append, finish=lambda: finished.append(run_id))
+
+    monkeypatch.setattr(validate, "start_logging", start)
+    for step in steps:
+        validate.validate(tmp_path / f"checkpoints/step_{step}.pt", device=torch.device("cuda"))
+    history = histories["validation-run"]
+    assert [row["completed_updates"] for row in history] == list(steps)
+    assert all(row["mean_normalized_study_macro_energy"] == 0.5 for row in history)
+    checkpoint = tmp_path / "checkpoints/step_2.pt"
+    validate.validate(checkpoint, device=torch.device("cuda"))
+    assert len(history) == 2
+    validate.validate(checkpoint, device=torch.device("cpu"), sample_limit=1)
+    assert set(histories) == {"validation-run", "validation-run-s2-sample1"}
+    assert finished == ["validation-run", "validation-run", "validation-run-s2-sample1"]
+
+
+def test_validation_metrics_preserve_old_names_and_averaging():
+    temporal = study_macro(
+        [
+            {"study_id": "a", "point_id_start": 1, "nll": 2.0, "energy_score_m": 4.0},
+            {"study_id": "a", "point_id_start": 2, "nll": 2.0, "energy_score_m": 4.0},
+            {"study_id": "a", "point_id_start": 3, "nll": 2.0, "energy_score_m": 4.0},
+            {"study_id": "b", "point_id_start": 1, "nll": 10.0, "energy_score_m": 20.0},
+        ],
+        {"a": {"baseline_nomove_mean_energy_m": 8.0}, "b": {"baseline_nomove_mean_energy_m": 10.0}},
+    )
+    individual = study_macro(
+        [{"study_id": "c", "point_id_start": 1, "nll": 8.0, "energy_score_m": 12.0}],
+        {"c": {"baseline_nomove_mean_energy_m": 4.0}},
+    )
+    result = {
+        "step": 40000,
+        "groups": {
+            "12h": {"test_temporal": temporal, "test_individual": individual},
+            "1d": {"test_temporal": individual, "test_individual": individual},
+        },
+        "mean_normalized_study_macro_energy": 2.5625,
+    }
+    values = {}
+    log_evaluation(SimpleNamespace(log=values.update), result)
+    assert values["completed_updates"] == values["checkpoint_step"] == 40000
+    assert values["12h/test_temporal/normalized_study_macro_energy"] == 1.25
+    expected = {
+        "12h/test_temporal_loss": 4.0,
+        "12h/test_temporal_study_macro_loss": 6.0,
+        "12h/test_temporal_energy_score_m": 8.0,
+        "12h/test_temporal_normalized_study_macro_energy": 1.25,
+        "12h/test_individual_loss": 8.0,
+        "12h/mean_loss": 6.0,
+        "12h/mean_study_macro_loss": 7.0,
+        "12h/mean_energy_score_m": 10.0,
+        "12h/mean_normalized_study_macro_energy": 2.125,
+        "1d/mean_loss": 8.0,
+        "1d/mean_study_macro_loss": 8.0,
+        "1d/mean_energy_score_m": 12.0,
+        "1d/mean_normalized_study_macro_energy": 3.0,
+        "mean_loss": 7.0,
+        "mean_study_macro_loss": 7.5,
+        "mean_normalized_study_macro_energy": 2.5625,
+    }
+    for name, value in expected.items():
+        assert values[f"validation/{name}"] == value
+    result.pop("mean_normalized_study_macro_energy")
+    values = {}
+    log_evaluation(SimpleNamespace(log=values.update), result)
+    assert not any(name.startswith("validation/") for name in values)
 
 
 def test_validation_selection_out_of_order_ties_and_retention(tmp_path):
@@ -70,6 +191,33 @@ def test_validation_selection_out_of_order_ties_and_retention(tmp_path):
     bad = dict(r, mean_normalized_study_macro_energy=0.1)
     with pytest.raises(ValueError, match="cannot be overwritten"):
         lifecycle.commit_result(tmp_path, path, bad, c)
+
+
+def test_selection_uses_temporal_horizon_mean_and_earlier_ties(tmp_path):
+    config = run_files(tmp_path)
+    scores = {
+        2: ([0.0, 1.0, 1.0, 1.0], 0.125),
+        4: ([0.5, 0.25, 0.5, 0.25], 0.875),
+        6: ([0.25, 0.25, 0.5, 0.5], 1.0),
+    }
+    results = []
+    for step in (6, 2, 4):
+        temporal, individual = scores[step]
+        overall = (sum(temporal) / len(temporal) + individual) / 2
+        path = tmp_path / f"checkpoints/step_{step}.pt"
+        result = result_for(path, step, overall, config)
+        for horizon, score in zip(config["evaluation"]["horizons"], temporal):
+            result["groups"][horizon]["test_temporal"]["normalized_study_macro_energy"] = score
+            result["groups"][horizon]["test_individual"]["normalized_study_macro_energy"] = individual
+        results.append(result)
+        lifecycle.commit_result(tmp_path, path, result, config)
+    assert min(results, key=lambda r: r["mean_normalized_study_macro_energy"])["step"] == 2
+    selection = lifecycle.select_best(tmp_path, config, final=True)
+    assert selection["step"] == 4
+    assert selection["selection_split"] == "test_temporal"
+    assert selection["selection_score"] == 0.375
+    assert selection["mean_normalized_study_macro_energy"] == 0.625
+    assert (tmp_path / "checkpoints/best.pt").samefile(tmp_path / "checkpoints/step_4.pt")
 
 
 def test_inline_wait_failure_retry_and_async_use_identical_validator(
@@ -344,6 +492,8 @@ def test_prepare_pins_selected_ema_separately_from_last_and_hashes(
     selection = {
         "step": 2,
         "checkpoint_sha256": sha256(run / "checkpoints/best.pt"),
+        "selection_split": "test_temporal",
+        "selection_score": 0.4,
         "final": True,
     }
     monkeypatch.setattr(full_evaluate, "select_best", lambda *a, **k: selection)
@@ -356,6 +506,7 @@ def test_prepare_pins_selected_ema_separately_from_last_and_hashes(
         and pinned["model"]["weight"].item() == 2
     )
     assert manifest["source_checkpoint_sha256"] == selection["checkpoint_sha256"]
+    assert manifest["selection"] == pinned["selection"] == selection
     assert manifest["weights_sha256"] != manifest["source_checkpoint_sha256"]
     torch.save({**base, "step": 6}, run / "checkpoints/best.pt")
     assert (

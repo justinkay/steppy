@@ -1,5 +1,3 @@
-"""Thin explicit Slurm command submission."""
-
 from pathlib import Path
 import shlex
 import subprocess

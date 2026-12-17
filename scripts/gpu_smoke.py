@@ -1,5 +1,3 @@
-"""Bounded production-shape smoke: two updates plus one resumed replay (three total)."""
-
 import argparse
 import copy
 import json

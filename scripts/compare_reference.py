@@ -1,5 +1,3 @@
-"""Focused imported-EMA and real-data comparison; no full benchmark replay."""
-
 import argparse
 import json
 from pathlib import Path

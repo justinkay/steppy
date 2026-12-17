@@ -1,6 +1,7 @@
 """Score the frozen v5 cohort with the same validator in both execution modes."""
 
 import argparse
+from contextlib import nullcontext
 import json
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from steppy.validation import (
     scheduled_steps,
     select_best,
     successful_results,
+    validation_lock,
 )
 from steppy.training import load_resume
 from steppy.wandb_logging import log_evaluation, start_logging
@@ -129,21 +131,26 @@ def validate(
         write_json(output, result)
     logging_id = (
         metadata["logging_ids"]["validation"] if native else "reference-" + digest[:12]
-    ) + f'-s{metadata["step"]}'
-    if sample_limit:
-        logging_id += f"-sample{sample_limit}"
-    run = start_logging(
-        config,
-        "validation",
-        logging_id,
-        run_dir,
-        extra={
-            "evaluation_provenance": metadata["provenance"],
-            "complete": sample_limit is None,
-        },
     )
-    log_evaluation(run, result)
-    run.finish()
+    if not native or sample_limit is not None:
+        logging_id += f'-s{metadata["step"]}'
+    if sample_limit is not None:
+        logging_id += f"-sample{sample_limit}"
+    with validation_lock(run_dir) if native and sample_limit is None else nullcontext():
+        run = start_logging(
+            config,
+            "validation",
+            logging_id,
+            run_dir,
+            extra={
+                "evaluation_provenance": metadata["provenance"],
+                "complete": sample_limit is None,
+            },
+        )
+        try:
+            log_evaluation(run, result)
+        finally:
+            run.finish()
     return result
 
 

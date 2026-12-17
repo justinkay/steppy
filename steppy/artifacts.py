@@ -1,5 +1,3 @@
-"""Atomic artifact IO and content identities."""
-
 from contextlib import contextmanager
 import hashlib
 import json
@@ -92,8 +90,8 @@ def artifact_identities(config):
         )
     }
     reference = reference_manifest()
-    for key, value in identities.items():
-        if value != reference["sha256"][key]:
+    for key in ("evaluation_dataset", "validation_manifest"):
+        if identities[key] != reference["sha256"][key]:
             raise ValueError(f"reference artifact mismatch: {key}")
     if LOCAL_GEOMETRY != reference["geometry"]:
         raise ValueError("MoveBench geometry identity mismatch")

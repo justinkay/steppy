@@ -1,5 +1,3 @@
-"""Shared terminal-query scoring and fixed study-macro aggregation."""
-
 from collections import Counter, defaultdict
 import json
 import math

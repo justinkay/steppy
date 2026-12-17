@@ -1,5 +1,3 @@
-"""Local taxonomy vocabulary and serialization."""
-
 from __future__ import annotations
 
 import csv

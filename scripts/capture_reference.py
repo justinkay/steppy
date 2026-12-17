@@ -1,5 +1,3 @@
-"""Read-only verification of frozen sources and every compiled array."""
-
 import json
 from pathlib import Path
 

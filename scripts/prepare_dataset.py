@@ -1,5 +1,3 @@
-"""Prepare unthinned training CSVs, protecting every MoveBench test split."""
-
 import argparse
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor

@@ -1,5 +1,3 @@
-"""Full fixed-v5 qualification of imported EMA; run before production training."""
-
 import argparse
 import math
 from pathlib import Path

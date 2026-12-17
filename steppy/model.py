@@ -1,5 +1,3 @@
-"""Calendar observations, three conditioned prefixes, and fixed axial RoPE."""
-
 import torch
 from torch import nn
 from torch.nn import functional as F
