@@ -5,6 +5,9 @@ Justin Kay, Scott W. Forrest, and Sara Beery
 **ICLR 2027** [[Paper](https://arxiv.org/abs/2612.24379)]  
 
 
+We propose a new movement forecasting model, **Steppy**, that produces movement forecasts for any species and any time horizon dynamically at prediction time, leveraging ecologically-inspired architectural designs that enable it to learn useful and shared patterns across species and spatiotemporal scales. 
+Steppy outperforms existing state-of-the-art forecasting methods significantly, improving probabilistic forecasting on [MoveBench](https://data.csail.mit.edu/movebench/) by 18% on future trajectories from individuals who appear in the training data and 20% on trajectories for held-out individuals, even without incorporating any explicit environmental predictors. 
+
 ### Architecture
 
 <img width="21509" height="10000" alt="steppy-v5 (1)" src="https://github.com/user-attachments/assets/e234e168-e2b6-4524-b7a2-63fcd2a3c32e" />
