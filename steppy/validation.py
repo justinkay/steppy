@@ -12,10 +12,10 @@ from steppy.slurm import submit
 
 
 @contextmanager
-def validation_lock(run_dir):
+def validation_lock(run_dir, filename="selection.lock"):
     directory = Path(run_dir) / "validation"
     directory.mkdir(parents=True, exist_ok=True)
-    with (directory / "selection.lock").open("a") as handle:
+    with (directory / filename).open("a") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         yield directory
 
@@ -149,12 +149,17 @@ def commit_result(run_dir, checkpoint, result, config):
 
 
 def job_active(job_id):
-    result = subprocess.run(
-        ["squeue", "--noheader", "--jobs", str(job_id), "--format=%T"],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    try:
+        result = subprocess.run(
+            ["squeue", "--noheader", "--jobs", str(job_id), "--format=%T"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except subprocess.CalledProcessError as error:
+        if "invalid job id specified" in (error.stderr or "").lower():
+            return False
+        raise
     return bool(result.stdout.strip())
 
 
@@ -171,66 +176,69 @@ def dispatch_validation(run_dir, checkpoint, config, *, python=None):
     ]
     for key in ("evaluation_dataset", "validation_manifest", "taxonomy_csv"):
         command += ["--" + key.replace("_", "-"), config["data"][key]]
-    mode = config["training"]["validation_mode"]
-    with validation_lock(run_dir) as directory:
-        if (directory / f"step_{step}.json").exists():
-            return "succeeded"
-        file = status_path(run_dir, step)
-        status = (
-            json.loads(file.read_text())
-            if file.exists()
-            else {"step": step, "attempts": 0}
-        )
-        if status.get("state") == "submitted" and job_active(status["job_id"]):
-            return "submitted"
-        digest = sha256(checkpoint)
-        if status.get("checkpoint_sha256", digest) != digest:
-            raise ValueError("retry checkpoint identity changed")
-        status.update(
-            checkpoint_sha256=digest,
-            attempts=status["attempts"] + 1,
-            mode=mode,
-            state="running",
-        )
-        if mode == "async_slurm":
-            try:
-                job = submit(
-                    command,
-                    config["training"]["validation_slurm_profile"],
-                    directory / f"step_{step}.slurm",
-                    name=f"{run_dir.name}-val-{step}",
-                    log=directory / f"step_{step}.out",
-                )
-                status.update(state="submitted", job_id=job)
-            except (OSError, subprocess.CalledProcessError) as error:
-                status.update(state="failed", error=str(error))
+    command += ["--num-workers", str(config["training"]["num_workers"])]
+    # Serialize dispatch through inline completion; the validator takes only the selection lock.
+    with validation_lock(run_dir, f"step_{step}.dispatch.lock"):
+        mode = config["training"]["validation_mode"]
+        with validation_lock(run_dir) as directory:
+            if (directory / f"step_{step}.json").exists():
+                return "succeeded"
+            file = status_path(run_dir, step)
+            status = (
+                json.loads(file.read_text())
+                if file.exists()
+                else {"step": step, "attempts": 0}
+            )
+            if status.get("state") == "submitted" and job_active(status["job_id"]):
+                return "submitted"
+            digest = sha256(checkpoint)
+            if status.get("checkpoint_sha256", digest) != digest:
+                raise ValueError("retry checkpoint identity changed")
+            status.update(
+                checkpoint_sha256=digest,
+                attempts=status["attempts"] + 1,
+                mode=mode,
+                state="running",
+            )
+            if mode == "async_slurm":
+                try:
+                    job = submit(
+                        command,
+                        config["training"]["validation_slurm_profile"],
+                        directory / f"step_{step}.slurm",
+                        name=f"{run_dir.name}-val-{step}",
+                        log=directory / f"step_{step}.out",
+                    )
+                    status.update(state="submitted", job_id=job)
+                except (OSError, subprocess.CalledProcessError) as error:
+                    status.update(state="failed", error=str(error))
+                write_json(file, status)
+                if status["state"] == "failed":
+                    print(
+                        f'Validation submission failed at step {step}: {status["error"]}; checkpoint retained',
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                return status["state"]
             write_json(file, status)
-            if status["state"] == "failed":
+        # Wait outside the selection lock: the shared validator takes that lock to finish.
+        try:
+            result = subprocess.run(command, check=False)
+            error = (
+                None if result.returncode == 0 else f"validator exit {result.returncode}"
+            )
+        except OSError as exc:
+            error = str(exc)
+        with validation_lock(run_dir) as directory:
+            if not (directory / f"step_{step}.json").exists():
+                status.update(
+                    state="failed", error=error or "validator returned without completion"
+                )
+                write_json(file, status)
                 print(
-                    f'Validation submission failed at step {step}: {status["error"]}; checkpoint retained',
+                    f'Validation failed at step {step}: {status["error"]}; checkpoint retained',
                     file=sys.stderr,
                     flush=True,
                 )
-            return status["state"]
-        write_json(file, status)
-    # Wait outside the selection lock: the shared validator takes that lock to finish.
-    try:
-        result = subprocess.run(command, check=False)
-        error = (
-            None if result.returncode == 0 else f"validator exit {result.returncode}"
-        )
-    except OSError as exc:
-        error = str(exc)
-    with validation_lock(run_dir) as directory:
-        if not (directory / f"step_{step}.json").exists():
-            status.update(
-                state="failed", error=error or "validator returned without completion"
-            )
-            write_json(file, status)
-            print(
-                f'Validation failed at step {step}: {status["error"]}; checkpoint retained',
-                file=sys.stderr,
-                flush=True,
-            )
-            return "failed"
-    return "succeeded"
+                return "failed"
+        return "succeeded"

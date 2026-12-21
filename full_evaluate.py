@@ -14,18 +14,17 @@ import torch
 from steppy.artifacts import (
     WEIGHTS_FORMAT,
     atomic_file,
+    benchmark_manifest,
     identity_hash,
-    reference_manifest,
     replace_link,
     save_torch,
     sha256,
     write_json,
 )
 from steppy.compiled_data import CompiledDataset, CompiledDatasetManifest
-from steppy.config import ROOT, load_config
+from steppy.config import PATHS
 from steppy.data import EvaluationCases
 from steppy.evaluation import load_evaluation_model, score_dataset, study_macro
-from steppy.taxonomy import TaxonomyVocabulary
 from steppy.training import load_resume
 from steppy.validation import select_best
 from steppy.wandb_logging import log_evaluation, start_logging
@@ -41,11 +40,11 @@ def validate_normalizers(normalizers, dataset_sha, geometry, study_order):
         or normalizers["target_time_tolerance_factor"] != 2.0
     ):
         raise ValueError("normalizer cohort or geometry mismatch")
-    reference = reference_manifest()
-    if set(normalizers["groups"]) != set(reference["groups"]):
+    benchmark = benchmark_manifest()
+    if set(normalizers["groups"]) != set(benchmark["groups"]):
         raise ValueError("normalizer horizons changed")
     for horizon, splits in normalizers["groups"].items():
-        if set(splits) != set(reference["groups"][horizon]):
+        if set(splits) != set(benchmark["groups"][horizon]):
             raise ValueError("normalizer splits changed")
         for split, studies in splits.items():
             if set(studies) != set(study_order):
@@ -58,70 +57,50 @@ def validate_normalizers(normalizers, dataset_sha, geometry, study_order):
                     or record["baseline_nomove_mean_energy_m"] <= 0
                 ):
                     raise ValueError("nonpositive normalizer")
-            expected = reference["groups"][horizon][split]
+            expected = benchmark["groups"][horizon][split]
             if (
                 sum(r["count"] for r in studies.values()) != expected["count"]
                 or sum(bool(r["count"]) for r in studies.values())
                 != expected["studies"]
             ):
-                raise ValueError("normalizer reference coverage changed")
+                raise ValueError("normalizer benchmark coverage changed")
 
 
-def prepare(run_dir=None, *, weights=None, output_dir=None):
-    if run_dir is not None:
-        run_dir = Path(run_dir).resolve()
-        last, _ = load_resume(run_dir / "checkpoints/last.pt")
-        if last["step"] != last["config"]["training"]["max_steps"]:
-            raise RuntimeError(
-                "training has not completed its configured update budget"
-            )
-        config = last["config"]
-        del last
-        selection = select_best(run_dir, config, final=True)
-        source = run_dir / "checkpoints/best.pt"
-        if sha256(source) != selection["checkpoint_sha256"]:
-            raise ValueError("best checkpoint changed after selection")
-        checkpoint, _ = load_resume(source)
-        if checkpoint["step"] != selection["step"]:
-            raise ValueError("best checkpoint step mismatch")
-        payload = {
-            "format": WEIGHTS_FORMAT,
-            "model": checkpoint["ema"],
-            "config": config,
-            "taxonomy": checkpoint["taxonomy"],
-            "identities": checkpoint["identities"],
-            "step": checkpoint["step"],
-            "model_weights": "ema",
-            "source_checkpoint_sha256": selection["checkpoint_sha256"],
-            "selection": selection,
-            "provenance": {
-                **checkpoint["provenance"],
-                "kind": "native-run",
-                "run_identity": checkpoint["run_identity"],
-            },
-        }
-        output_dir = Path(
-            output_dir or run_dir / "full_evaluation" / f"step_{selection['step']}"
-        ).resolve()
-    else:
-        source = None
-        weights = Path(weights).resolve()
-        payload = torch.load(weights, map_location="cpu", weights_only=False)
-        reference = reference_manifest()
-        if (
-            payload.get("format") != WEIGHTS_FORMAT
-            or payload["provenance"]["kind"] != "reference-import"
-            or payload["source_checkpoint_sha256"] != reference["sha256"]["checkpoint"]
-            or payload["step"] != reference["selected_step"]
-            or payload["model_weights"] != "ema"
-        ):
-            raise ValueError(
-                "explicit imported evaluation requires verified reference EMA weights"
-            )
-        output_dir = Path(
-            output_dir or weights.parent / "reference-evaluation"
-        ).resolve()
-        config = payload["config"]
+def prepare(run_dir, *, output_dir=None):
+    run_dir = Path(run_dir).resolve()
+    last, _ = load_resume(run_dir / "checkpoints/last.pt")
+    if last["step"] != last["config"]["training"]["max_steps"]:
+        raise RuntimeError("training has not completed its configured update budget")
+    config = last["config"]
+    del last
+    selection = select_best(run_dir, config, final=True)
+    source = run_dir / "checkpoints/best.pt"
+    if sha256(source) != selection["checkpoint_sha256"]:
+        raise ValueError("best checkpoint changed after selection")
+    checkpoint, _ = load_resume(
+        source, data_paths={key: config["data"][key] for key in PATHS["data"]}
+    )
+    if checkpoint["step"] != selection["step"]:
+        raise ValueError("best checkpoint step mismatch")
+    payload = {
+        "format": WEIGHTS_FORMAT,
+        "model": checkpoint["ema"],
+        "config": config,
+        "taxonomy": checkpoint["taxonomy"],
+        "identities": checkpoint["identities"],
+        "step": checkpoint["step"],
+        "model_weights": "ema",
+        "source_checkpoint_sha256": selection["checkpoint_sha256"],
+        "selection": selection,
+        "provenance": {
+            **checkpoint["provenance"],
+            "kind": "native-run",
+            "run_identity": checkpoint["run_identity"],
+        },
+    }
+    output_dir = Path(
+        output_dir or run_dir / "full_evaluation" / f"step_{selection['step']}"
+    ).resolve()
     manifest_path = output_dir / "manifest.json"
     if manifest_path.exists():
         manifest, _ = read_manifest(manifest_path)
@@ -147,11 +126,8 @@ def prepare(run_dir=None, *, weights=None, output_dir=None):
         raise FileExistsError(
             "incomplete preparation has an existing immutable weights file; use a new output directory"
         )
-    if source is None:
-        replace_link(weights, pinned_weights)
-    else:
-        replace_link(source, output_dir / "selected-checkpoint.pt")
-        save_torch(pinned_weights, payload)
+    replace_link(source, output_dir / "selected-checkpoint.pt")
+    save_torch(pinned_weights, payload)
     pinned_normalizers = output_dir / "normalizers.json"
     with atomic_file(pinned_normalizers) as handle:
         handle.write(normalizers_path.read_bytes())
@@ -399,109 +375,55 @@ def aggregate(manifest_path, horizon, *, log=True):
     return result
 
 
-def assess(manifest_path):
+def summarize(manifest_path):
     manifest, _ = read_manifest(manifest_path)
-    reference = reference_manifest()
-    groups, means, gates = {}, {}, {}
-    historical_path = ROOT / "reference_results/historical-study-metrics.json"
-    historical = json.loads(historical_path.read_text())
+    benchmark = benchmark_manifest()
+    groups = {}
+    manifest_sha = sha256(manifest_path)
     for horizon in manifest["horizons"]:
         result = json.loads(
             (Path(manifest_path).parent / f"aggregate-{horizon}.json").read_text()
         )
         if (
             result.get("complete") is not True
-            or result["manifest_sha256"] != sha256(manifest_path)
+            or result["manifest_sha256"] != manifest_sha
             or result["weights_sha256"] != manifest["weights_sha256"]
+            or result["source_checkpoint_sha256"] != manifest["source_checkpoint_sha256"]
+            or result["step"] != manifest["step"]
+            or set(result["groups"]) != {horizon}
+            or set(result["groups"][horizon]) != set(manifest["splits"])
         ):
             raise ValueError("missing or mismatched aggregate")
         groups[horizon] = result["groups"][horizon]
         for split in manifest["splits"]:
-            actual, expected = (
-                groups[horizon][split],
-                reference["groups"][horizon][split],
-            )
+            actual = groups[horizon][split]
+            expected = benchmark["groups"][horizon][split]
             if (
                 actual["count"] != expected["count"]
                 or len(actual["studies"]) != expected["studies"]
+                or not math.isfinite(actual["normalized_study_macro_energy"])
             ):
-                raise ValueError("full reference coverage not met")
-            gates[f"{horizon}/{split}"] = (
-                actual["normalized_study_macro_energy"] <= expected["score"] * 1.02
-            )
-            previous = historical["groups"][horizon][split]
-            if set(actual["studies"]) != set(previous):
-                raise ValueError("historical per-study coverage changed")
-            for study, metrics in actual["studies"].items():
-                old = previous[study]
-                if metrics["count"] != old["count"]:
-                    raise ValueError("historical study case count changed")
-                metrics["historical_mean_energy_m"] = old["mean_energy_m"]
-                metrics["historical_normalized_energy"] = old["normalized_energy"]
-                metrics["mean_energy_change_m"] = (
-                    metrics["mean_energy_m"] - old["mean_energy_m"]
-                )
-                metrics["normalized_energy_change"] = (
-                    metrics["normalized_energy"] - old["normalized_energy"]
-                )
-                metrics["relative_normalized_energy_change"] = (
-                    metrics["normalized_energy_change"] / old["normalized_energy"]
-                    if old["normalized_energy"]
-                    else None
-                )
-    for split in manifest["splits"]:
-        means[split] = (
+                raise ValueError("invalid benchmark aggregate")
+    means = {
+        split: (
             sum(
                 groups[h][split]["normalized_study_macro_energy"]
                 for h in manifest["horizons"]
             )
-            / 4
+            / len(manifest["horizons"])
         )
-        gates[split] = (
-            means[split] <= reference["acceptance"]["split_reference"][split] * 1.01
-        )
-    weights = torch.load(manifest["weights"], map_location="cpu", weights_only=False)
-    config, preset = weights["config"], load_config(
-        "configs/models/raw-gaussian-fourier.yaml"
-    )
-    training_keys = (
-        "seed",
-        "batch_size",
-        "learning_rate",
-        "weight_decay",
-        "ema_decay",
-        "max_steps",
-        "validation_interval",
-    )
-    data_keys = (
-        "context_length",
-        "horizon_min_hours",
-        "horizon_max_hours",
-        "horizon_power",
-        "study_sampling_alpha",
-        "target_time_tolerance_factor",
-    )
-    gates["fresh_reference_recipe"] = (
-        manifest["provenance"]["kind"] == "native-run"
-        and manifest["selection"].get("final") is True
-        and config["model"] == preset["model"]
-        and all(
-            config["training"][key] == preset["training"][key] for key in training_keys
-        )
-        and all(config["data"][key] == preset["data"][key] for key in data_keys)
-    )
+        for split in manifest["splits"]
+    }
     result = {
         "complete": True,
-        "passed": all(gates.values()),
-        "historical_study_metrics_sha256": sha256(historical_path),
-        "gates": gates,
+        "step": manifest["step"],
         "split_means": means,
-        "manifest_sha256": sha256(manifest_path),
+        "manifest_sha256": manifest_sha,
         "source_checkpoint_sha256": manifest["source_checkpoint_sha256"],
         "weights_sha256": manifest["weights_sha256"],
         "groups": groups,
     }
-    write_json(Path(manifest_path).parent / "acceptance.json", result)
+    write_json(Path(manifest_path).parent / "summary.json", result)
     return result
 
 
@@ -509,9 +431,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="operation", required=True)
     p = sub.add_parser("prepare")
-    inputs = p.add_mutually_exclusive_group(required=True)
-    inputs.add_argument("--run-dir", type=Path)
-    inputs.add_argument("--weights", type=Path)
+    p.add_argument("--run-dir", type=Path, required=True)
     p.add_argument("--output-dir", type=Path)
     p = sub.add_parser("score")
     p.add_argument("--manifest", type=Path, required=True)
@@ -521,14 +441,14 @@ def main():
     selection.add_argument("--array-task", action="store_true")
     p.add_argument("--num-workers", type=int)
     p.add_argument("--batch-size", type=int)
-    for name in ("aggregate", "assess"):
+    for name in ("aggregate", "summarize"):
         p = sub.add_parser(name)
         p.add_argument("--manifest", type=Path, required=True)
         if name == "aggregate":
             p.add_argument("--horizon", required=True)
     args = parser.parse_args()
     if args.operation == "prepare":
-        print(prepare(args.run_dir, weights=args.weights, output_dir=args.output_dir))
+        print(prepare(args.run_dir, output_dir=args.output_dir))
     elif args.operation == "score":
         study = args.study_id
         if args.array_task:
@@ -552,7 +472,7 @@ def main():
     elif args.operation == "aggregate":
         print(json.dumps(aggregate(args.manifest, args.horizon), indent=2))
     else:
-        print(json.dumps(assess(args.manifest), indent=2))
+        print(json.dumps(summarize(args.manifest), indent=2))
 
 
 if __name__ == "__main__":

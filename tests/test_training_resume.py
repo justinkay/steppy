@@ -5,8 +5,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from steppy.artifacts import artifact_identities, reference_manifest, sha256
-from steppy.config import load_config
+from steppy.artifacts import artifact_identities, benchmark_manifest, sha256
+from steppy.config import ROOT, load_config
 from steppy.data import TrainingBatches
 from steppy.taxonomy import load_taxonomy_vocabulary
 from steppy.training import (
@@ -38,8 +38,9 @@ def assert_equal(a, b):
         assert a == b
 
 
+@pytest.mark.parametrize("publication", ["complete", "first", "later"])
 def test_cleaned_run_resume_weights_optimizer_ema_rng_and_sample_index(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, publication
 ):
     c = load_config("configs/models/raw-gaussian-fourier.yaml")
     c["model"].update(
@@ -65,6 +66,7 @@ def test_cleaned_run_resume_weights_optimizer_ema_rng_and_sample_index(
         study=lambda name, **kwargs: s,
     )
     dataset = TrainingBatches(compiled, c["data"], c["training"])
+    c["data"]["taxonomy_csv"] = str(ROOT / "taxonomy_mappings.csv")
     original_taxonomy = load_taxonomy_vocabulary(c["data"]["taxonomy_csv"])
     paths = {}
     for key in (
@@ -77,9 +79,9 @@ def test_cleaned_run_resume_weights_optimizer_ema_rng_and_sample_index(
             path = path / "manifest.json"
         path.write_bytes(original.read_bytes() if key == "taxonomy_csv" else b"{}\n")
         paths[key] = path
-    reference = reference_manifest()
-    reference["sha256"].update({key: sha256(path) for key, path in paths.items()})
-    monkeypatch.setattr("steppy.artifacts.reference_manifest", lambda: reference)
+    benchmark = benchmark_manifest()
+    benchmark["sha256"].update({key: sha256(path) for key, path in paths.items()})
+    monkeypatch.setattr("steppy.artifacts.benchmark_manifest", lambda *args: benchmark)
     original_identities = artifact_identities(c)
     paths["train_dataset"].write_text('{"fixture": "cleaned"}\n')
     with paths["taxonomy_csv"].open("a") as handle:
@@ -111,30 +113,62 @@ def test_cleaned_run_resume_weights_optimizer_ema_rng_and_sample_index(
             p.grad is not None and torch.isfinite(p.grad).all()
             for p in model.parameters()
         )
-        if step == 2:
-            saved = save_checkpoint(
-                tmp_path,
-                checkpoint_payload(
-                    model,
-                    optimizer,
-                    ema,
-                    step,
-                    c,
-                    taxonomy,
-                    identities,
-                    {"kind": "test"},
-                    "test",
-                    {"training": "test", "validation": "test-val"},
-                    {"step": 2, "metric": 1.0},
-                ),
+        if step == 2 or (step == 1 and publication == "later"):
+            payload = checkpoint_payload(
+                model,
+                optimizer,
+                ema,
+                step,
+                c,
+                taxonomy,
+                identities,
+                {"kind": "test"},
+                "test",
+                {"training": "test", "validation": "test-val"},
+                {"step": step, "metric": 1.0},
             )
+            if step == 1 or publication == "complete":
+                saved = save_checkpoint(tmp_path, payload)
+            else:
+                def interrupted(*args):
+                    raise OSError("interrupted before last.pt publication")
+
+                with monkeypatch.context() as patch:
+                    patch.setattr("steppy.training.replace_link", interrupted)
+                    with pytest.raises(OSError, match="interrupted"):
+                        save_checkpoint(tmp_path, payload)
+                saved = tmp_path / "checkpoints/last.pt"
+                if publication == "first":
+                    assert not saved.exists()
+                else:
+                    assert torch.load(saved, weights_only=False)["step"] == 1
     expected = copy.deepcopy(
         (model.state_dict(), optimizer.state_dict(), ema, torch.get_rng_state())
     )
     assert all(not torch.equal(before[k], v) for k, v in model.named_parameters())
     assert_equal(bank, ema["decoder.fourier_frequencies"])
     checkpoint, restored_taxonomy = load_resume(saved)
+    assert checkpoint["step"] == 2
     assert checkpoint["selection"] == {"step": 2, "metric": 1.0}
+    if publication != "complete":
+        import train
+
+        snapshot = tmp_path / "checkpoints/step_2.pt"
+        digest = sha256(snapshot)
+
+        def before_cuda_allocation(*args):
+            assert saved.samefile(snapshot)
+            raise RuntimeError("stop before CUDA allocation")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.cuda, "is_available", lambda: True)
+            patch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
+            patch.setattr(train, "build_model", before_cuda_allocation)
+            with pytest.raises(RuntimeError, match="stop before CUDA"):
+                train.run_training(c, tmp_path, resume=checkpoint)
+        assert sha256(snapshot) == digest
+        with pytest.raises(FileExistsError, match="immutable"):
+            save_checkpoint(tmp_path, checkpoint)
     torch.manual_seed(99)
     resumed = build_model(c, restored_taxonomy, device)
     resumed_optimizer = optimizer_for(resumed, c, device)
@@ -157,7 +191,7 @@ def test_cleaned_run_resume_weights_optimizer_ema_rng_and_sample_index(
         error = (
             "resume artifact identities changed"
             if key in ("train_dataset", "taxonomy_csv")
-            else f"reference artifact mismatch: {key}"
+            else f"benchmark artifact mismatch: {key}"
         )
         with pytest.raises(ValueError, match=error):
             load_resume(saved)

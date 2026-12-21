@@ -70,10 +70,8 @@ def replace_link(source, target):
         temporary.unlink(missing_ok=True)
 
 
-def reference_manifest():
-    return json.loads(
-        (ROOT / "reference_results/raw-gaussian-fourier-reference.json").read_text()
-    )
+def benchmark_manifest():
+    return json.loads((ROOT / "manifests/benchmark.json").read_text())
 
 
 def artifact_identities(config):
@@ -89,11 +87,11 @@ def artifact_identities(config):
             "taxonomy_csv",
         )
     }
-    reference = reference_manifest()
+    benchmark = benchmark_manifest()
     for key in ("evaluation_dataset", "validation_manifest"):
-        if identities[key] != reference["sha256"][key]:
-            raise ValueError(f"reference artifact mismatch: {key}")
-    if LOCAL_GEOMETRY != reference["geometry"]:
+        if identities[key] != benchmark["sha256"][key]:
+            raise ValueError(f"benchmark artifact mismatch: {key}")
+    if LOCAL_GEOMETRY != benchmark["geometry"]:
         raise ValueError("MoveBench geometry identity mismatch")
     return {
         **identities,

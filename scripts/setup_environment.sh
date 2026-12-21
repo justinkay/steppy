@@ -8,4 +8,3 @@ movebench_source=${2:-../movebench}
 mkdir -p .cache/movebench-source
 git -C "$movebench_source" archive 16b634e1c1e02eaef0b0e690f676e0cfbf14fcb9 | tar -x -C .cache/movebench-source
 .venv/bin/python -m pip install --no-deps .cache/movebench-source
-.venv/bin/python -m pip freeze > environment/resolved.txt

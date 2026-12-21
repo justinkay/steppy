@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "geometry": "aeqd_wgs84_per_observation_v2",
+  "sha256": {
+    "evaluation_dataset": "5d673848531bbb2c3e223d2352dece025527899125518c50817c0b895597af39",
+    "validation_manifest": "e79e8e8b4134a13ac13da05c810a51081fb09c57270970fa68b41bfce8809bff"
+  },
+  "groups": {
+    "1h": {
+      "test_temporal": {
+        "count": 750841,
+        "studies": 115
+      },
+      "test_individual": {
+        "count": 412776,
+        "studies": 109
+      }
+    },
+    "12h": {
+      "test_temporal": {
+        "count": 1030730,
+        "studies": 133
+      },
+      "test_individual": {
+        "count": 561279,
+        "studies": 124
+      }
+    },
+    "1d": {
+      "test_temporal": {
+        "count": 1022217,
+        "studies": 136
+      },
+      "test_individual": {
+        "count": 559406,
+        "studies": 126
+      }
+    },
+    "7d": {
+      "test_temporal": {
+        "count": 924746,
+        "studies": 132
+      },
+      "test_individual": {
+        "count": 518421,
+        "studies": 122
+      }
+    }
+  }
+}

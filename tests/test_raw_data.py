@@ -14,7 +14,7 @@ from steppy.data import (
     collate,
     raw_item,
 )
-from steppy.config import load_config, validate_config
+from steppy.config import ROOT, load_config, validate_config
 from steppy.taxonomy import TaxonomyVocabulary, load_taxonomy_vocabulary
 
 
@@ -96,7 +96,7 @@ def test_invalid_training_timing_factor(factor):
 
 def test_strict_config_and_taxonomy_roundtrip():
     c = load_config("configs/models/raw-gaussian-fourier.yaml")
-    taxonomy = load_taxonomy_vocabulary(c["data"]["taxonomy_csv"])
+    taxonomy = load_taxonomy_vocabulary(ROOT / "taxonomy_mappings.csv")
     assert taxonomy.num_nodes == 261
     assert (
         TaxonomyVocabulary.from_dict(taxonomy.to_dict()).node_to_id
@@ -145,12 +145,3 @@ def test_support_anchor_and_log_interpolation():
     assert s.support(4.0) == 40.0
     assert s.support(2.0) == pytest.approx(20.0)
     assert s.support(8.0) == pytest.approx((40 * 80) ** 0.5)
-
-
-def test_preparation_reference_helpers_remain_self_contained():
-    from reference.preparation.data import _continuous_predecessor as predecessor
-    from reference.preparation.data import _continuous_record as record
-
-    s = source(10)
-    terminal = record(s, 6, HOUR_NS, 10000)
-    assert predecessor(s, terminal, HOUR_NS, 10000).row_idx == 5

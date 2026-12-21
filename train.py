@@ -10,7 +10,7 @@ import uuid
 
 import torch
 
-from steppy.artifacts import artifact_identities, write_json
+from steppy.artifacts import artifact_identities, replace_link, write_json
 from steppy.compiled_data import CompiledDataset
 from steppy.config import load_config, resolve_path, validate_config
 from steppy.data import TrainingBatches
@@ -47,6 +47,11 @@ def run_training(config, run_dir, *, resume=None):
         run_dir.mkdir(parents=True, exist_ok=False)
     lock = (run_dir / "training.lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if resume is not None:
+        snapshot = run_dir / "checkpoints" / f"step_{resume['step']}.pt"
+        if snapshot.exists():
+            # Repair an interrupted last.pt publication while holding the training lock.
+            replace_link(snapshot, snapshot.with_name("last.pt"))
     identities = artifact_identities(config)
     taxonomy = load_taxonomy_vocabulary(config["data"]["taxonomy_csv"])
     torch.manual_seed(config["training"]["seed"])

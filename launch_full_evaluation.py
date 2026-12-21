@@ -75,25 +75,25 @@ def main():
         )
         jobs[horizon] = {"score_array": score_job, "aggregate": aggregate_job}
         aggregates.append(aggregate_job or f"AGGREGATE_{horizon}")
-    assess_job = submit(
+    summary_job = submit(
         [
             str(args.python.resolve()),
             str(ROOT / "full_evaluate.py"),
-            "assess",
+            "summarize",
             "--manifest",
             str(manifest_path),
         ],
         args.aggregate_profile,
-        directory / "assess.slurm",
-        name="steppy-assess",
-        log=directory / "assess-%j.out",
+        directory / "summary.slurm",
+        name="steppy-summary",
+        log=directory / "summary-%j.out",
         dependency=":".join(aggregates),
         dry_run=args.dry_run,
     )
     if not args.dry_run:
         write_json(
             directory / "jobs.json",
-            {"horizons": jobs, "assess": assess_job, "concurrency_per_horizon": cap},
+            {"horizons": jobs, "summary": summary_job, "concurrency_per_horizon": cap},
         )
 
 

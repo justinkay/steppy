@@ -1,4 +1,4 @@
-"""Score the frozen v5 cohort with the same validator in both execution modes."""
+"""Score a pinned validation cohort with the same validator in both execution modes."""
 
 import argparse
 from contextlib import nullcontext
@@ -7,7 +7,7 @@ from pathlib import Path
 
 import torch
 
-from steppy.artifacts import CHECKPOINT_FORMAT, ROOT, sha256, write_json
+from steppy.artifacts import CHECKPOINT_FORMAT, sha256, write_json
 from steppy.compiled_data import CompiledDataset
 from steppy.data import EvaluationCases
 from steppy.evaluation import (
@@ -96,10 +96,10 @@ def validate(
                 groups[h][s]["normalized_study_macro_energy"]
                 for s in config["evaluation"]["splits"]
             )
-            / 2
+            / len(config["evaluation"]["splits"])
             for h in config["evaluation"]["horizons"]
         )
-        / 4
+        / len(config["evaluation"]["horizons"])
     )
     result = {
         "step": metadata["step"],
@@ -117,7 +117,9 @@ def validate(
         ),
         "groups": groups,
         "mean_normalized_study_macro_energy": score,
-        "provenance_kind": "native-run" if native else "reference-import",
+        "provenance_kind": (
+            "native-run" if native else metadata["provenance"]["kind"]
+        ),
         "sample_limit_per_group": sample_limit,
     }
     if native and sample_limit is None:
@@ -130,7 +132,7 @@ def validate(
     if output is not None and native and sample_limit is None:
         write_json(output, result)
     logging_id = (
-        metadata["logging_ids"]["validation"] if native else "reference-" + digest[:12]
+        metadata["logging_ids"]["validation"] if native else "weights-" + digest[:12]
     )
     if not native or sample_limit is not None:
         logging_id += f'-s{metadata["step"]}'
@@ -173,11 +175,28 @@ def main():
         parser.error("--sample-limit must be positive")
     if args.num_workers is not None and args.num_workers < 0:
         parser.error("--num-workers must be nonnegative")
+    data_paths = {
+        key: str(Path(getattr(args, key)).resolve())
+        for key in ("evaluation_dataset", "validation_manifest", "taxonomy_csv")
+        if getattr(args, key)
+    }
     if args.retry_run:
-        checkpoint, _ = load_resume(args.retry_run / "checkpoints/last.pt")
+        if (
+            args.device != "cuda"
+            or args.sample_limit is not None
+            or args.output is not None
+        ):
+            parser.error(
+                "--retry-run requires complete CUDA validation and its scheduled output paths"
+            )
+        checkpoint, _ = load_resume(
+            args.retry_run / "checkpoints/last.pt", data_paths=data_paths
+        )
         config = checkpoint["config"]
         if args.validation_mode:
             config["training"]["validation_mode"] = args.validation_mode
+        if args.num_workers is not None:
+            config["training"]["num_workers"] = args.num_workers
         done = {r["step"] for r in successful_results(args.retry_run, config)}
         for step in scheduled_steps(config):
             if step <= checkpoint["step"] and step not in done:
@@ -196,17 +215,15 @@ def main():
             and config["training"]["validation_mode"] == "inline",
         )
     else:
+        if args.validation_mode is not None:
+            parser.error("--validation-mode applies only to --retry-run")
         validate(
             args.checkpoint,
             device=torch.device(args.device),
             output=args.output,
             sample_limit=args.sample_limit,
             num_workers=args.num_workers,
-            data_paths={
-                key: str(Path(getattr(args, key)).resolve())
-                for key in ("evaluation_dataset", "validation_manifest", "taxonomy_csv")
-                if getattr(args, key)
-            },
+            data_paths=data_paths,
         )
 
 

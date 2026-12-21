@@ -1,3 +1,4 @@
+import copy
 import csv
 import fcntl
 import gzip
@@ -14,7 +15,7 @@ import full_evaluate
 import validate
 from full_evaluate import check_case_set, expected_shard, read_shard
 from steppy.artifacts import identity_hash, replace_link, sha256, write_json
-from steppy.config import load_config
+from steppy.config import ROOT, load_config
 from steppy.evaluation import load_validation_manifest, study_macro
 from steppy.metrics import grid_energy_scores
 from steppy.wandb_logging import log_evaluation
@@ -287,6 +288,104 @@ def test_submission_failure_retains_checkpoint(tmp_path, monkeypatch):
         lifecycle.select_best(tmp_path, c, final=True)
 
 
+def test_job_lookup_distinguishes_expired_jobs_from_scheduler_errors(monkeypatch):
+    import subprocess
+
+    for output, expected in (("RUNNING\n", True), ("", False)):
+        monkeypatch.setattr(lifecycle.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=output))
+        assert lifecycle.job_active("123") is expected
+
+    def expired(*args, **kwargs):
+        raise subprocess.CalledProcessError(1, args[0], stderr="slurm_load_jobs error: Invalid job id specified")
+
+    monkeypatch.setattr(lifecycle.subprocess, "run", expired)
+    assert not lifecycle.job_active("123")
+
+    def unavailable(*args, **kwargs):
+        raise subprocess.CalledProcessError(1, args[0], stderr="Unable to contact slurm controller")
+
+    monkeypatch.setattr(lifecycle.subprocess, "run", unavailable)
+    with pytest.raises(subprocess.CalledProcessError):
+        lifecycle.job_active("123")
+
+
+def test_concurrent_inline_dispatch_runs_validator_once(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    config = run_files(tmp_path)
+    checkpoint = tmp_path / "checkpoints/step_2.pt"
+    started, finish = Event(), Event()
+    commands = []
+
+    def validator(command, check):
+        commands.append(command)
+        started.set()
+        assert finish.wait(10)
+        lifecycle.commit_result(tmp_path, checkpoint, result_for(checkpoint, 2, 0.5, config), config)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(lifecycle.subprocess, "run", validator)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(lifecycle.dispatch_validation, tmp_path, checkpoint, config)
+        try:
+            assert started.wait(10)
+            with (tmp_path / "validation/step_2.dispatch.lock").open("a") as handle:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            second = pool.submit(lifecycle.dispatch_validation, tmp_path, checkpoint, config)
+        finally:
+            finish.set()
+        assert first.result(timeout=10) == second.result(timeout=10) == "succeeded"
+    assert len(commands) == 1
+    assert json.loads(lifecycle.status_path(tmp_path, 2).read_text())["attempts"] == 1
+
+
+def test_retry_cli_applies_relocations_workers_and_mode(tmp_path, monkeypatch):
+    import sys
+
+    config = run_files(tmp_path)
+    relocated = tmp_path / "relocated"
+    relocated.mkdir()
+    (relocated / "manifest.json").write_text("{}")
+    (relocated / "v5.json").write_text("{}")
+    paths = {
+        "evaluation_dataset": str(relocated),
+        "validation_manifest": str(relocated / "v5.json"),
+        "taxonomy_csv": str(ROOT / "taxonomy_mappings.csv"),
+    }
+
+    def resume(path, *, data_paths):
+        assert path == tmp_path / "checkpoints/last.pt"
+        assert data_paths == paths
+        config["data"].update(data_paths)
+        return {"config": config, "step": 2}, None
+
+    commands = []
+    monkeypatch.setattr(validate, "load_resume", resume)
+    monkeypatch.setattr(lifecycle, "submit", lambda command, *a, **k: commands.append(command) or "123")
+    argv = ["validate.py", "--retry-run", str(tmp_path), "--num-workers", "3", "--validation-mode", "async_slurm"]
+    for key, value in paths.items():
+        argv += ["--" + key.replace("_", "-"), value]
+    monkeypatch.setattr(sys, "argv", argv)
+    validate.main()
+    assert len(commands) == 1
+    command = commands[0]
+    for key, value in {**paths, "num_workers": "3"}.items():
+        assert command[command.index("--" + key.replace("_", "-")) + 1] == value
+    assert json.loads(lifecycle.status_path(tmp_path, 2).read_text())["mode"] == "async_slurm"
+
+
+@pytest.mark.parametrize("options", [["--device", "cpu"], ["--sample-limit", "1"], ["--output", "sample.json"]])
+def test_retry_cli_rejects_diagnostic_options(tmp_path, monkeypatch, options):
+    import sys
+
+    monkeypatch.setattr(sys, "argv", ["validate.py", "--retry-run", str(tmp_path), *options])
+    with pytest.raises(SystemExit) as error:
+        validate.main()
+    assert error.value.code == 2
+
+
 def test_energy_matches_movebench_continuous_off_grid_targets():
     generator = torch.Generator().manual_seed(3)
     p = torch.rand(2, 101, 101, generator=generator, dtype=torch.float64)
@@ -411,7 +510,8 @@ def test_aggregate_refuses_missing_shards(tmp_path, monkeypatch):
 def test_prepare_pins_selected_ema_separately_from_last_and_hashes(
     tmp_path, monkeypatch
 ):
-    from steppy.artifacts import CHECKPOINT_FORMAT, WEIGHTS_FORMAT
+    from steppy.artifacts import CHECKPOINT_FORMAT, WEIGHTS_FORMAT, artifact_identities
+    from steppy.taxonomy import load_taxonomy_vocabulary
 
     c = load_config("configs/models/raw-gaussian-fourier.yaml")
     c["training"].update(max_steps=6, validation_interval=2)
@@ -433,7 +533,12 @@ def test_prepare_pins_selected_ema_separately_from_last_and_hashes(
         },
     }
     write_json(dataset / "manifest.json", dataset_manifest)
-    c["data"]["evaluation_dataset"] = str(dataset)
+    c["data"].update(
+        train_dataset=str(dataset), evaluation_dataset=str(dataset),
+        validation_manifest=str(tmp_path / "validation.json"),
+        taxonomy_csv=str(ROOT / "taxonomy_mappings.csv"),
+    )
+    Path(c["data"]["validation_manifest"]).write_text("{}")
     ds_hash = sha256(dataset / "manifest.json")
     norm = tmp_path / "normalizers.json"
     c["evaluation"]["full_normalizers"] = str(norm)
@@ -460,35 +565,49 @@ def test_prepare_pins_selected_ema_separately_from_last_and_hashes(
             "groups": groups,
         },
     )
-    monkeypatch.setattr(
-        full_evaluate,
-        "reference_manifest",
-        lambda: {
-            "groups": {
-                h: {s: {"count": 0, "studies": 0} for s in c["evaluation"]["splits"]}
-                for h in c["evaluation"]["horizons"]
-            }
+    from movebench.geometry import LOCAL_GEOMETRY
+    benchmark = {
+        "geometry": LOCAL_GEOMETRY,
+        "sha256": {
+            "evaluation_dataset": ds_hash,
+            "validation_manifest": sha256(c["data"]["validation_manifest"]),
         },
-    )
+        "groups": {
+            h: {s: {"count": 0, "studies": 0} for s in c["evaluation"]["splits"]}
+            for h in c["evaluation"]["horizons"]
+        },
+    }
+    normalizers = json.loads(norm.read_text())
+    normalizers["geometry"] = LOCAL_GEOMETRY
+    write_json(norm, normalizers)
+    monkeypatch.setattr(full_evaluate, "benchmark_manifest", lambda *args: benchmark)
+    monkeypatch.setattr("steppy.artifacts.benchmark_manifest", lambda *args: benchmark)
+    taxonomy = load_taxonomy_vocabulary(c["data"]["taxonomy_csv"])
     base = {
         "format": CHECKPOINT_FORMAT,
         "config": c,
-        "taxonomy": {},
-        "identities": {"evaluation_dataset": ds_hash, "geometry": "geometry"},
+        "taxonomy": taxonomy.to_dict(),
+        "identities": artifact_identities(c),
         "provenance": {},
         "run_identity": "run",
         "ema": {"weight": torch.tensor([2.0])},
+        "model": {"weight": torch.tensor([3.0])},
+        "optimizer": {},
+        "torch_rng_state": torch.get_rng_state(),
+        "cuda_rng_states": [],
+        "logging_ids": {},
+        "selection": None,
     }
-    torch.save({**base, "step": 2}, run / "checkpoints/best.pt")
+    old_config = copy.deepcopy(c)
+    for key in ("train_dataset", "evaluation_dataset", "validation_manifest", "taxonomy_csv"):
+        old_config["data"][key] = str(tmp_path / "old" / key)
+    torch.save({**base, "config": old_config, "step": 2}, run / "checkpoints/best.pt")
     torch.save(
         {**base, "step": 6, "ema": {"weight": torch.tensor([9.0])}},
         run / "checkpoints/last.pt",
     )
-    monkeypatch.setattr(
-        full_evaluate,
-        "load_resume",
-        lambda path: (torch.load(path, weights_only=False), None),
-    )
+    with pytest.raises(FileNotFoundError):
+        full_evaluate.load_resume(run / "checkpoints/best.pt")
     selection = {
         "step": 2,
         "checkpoint_sha256": sha256(run / "checkpoints/best.pt"),
@@ -507,6 +626,7 @@ def test_prepare_pins_selected_ema_separately_from_last_and_hashes(
     )
     assert manifest["source_checkpoint_sha256"] == selection["checkpoint_sha256"]
     assert manifest["selection"] == pinned["selection"] == selection
+    assert pinned["config"]["data"] == c["data"]
     assert manifest["weights_sha256"] != manifest["source_checkpoint_sha256"]
     torch.save({**base, "step": 6}, run / "checkpoints/best.pt")
     assert (
@@ -519,67 +639,61 @@ def test_prepare_pins_selected_ema_separately_from_last_and_hashes(
         full_evaluate.prepare(run, output_dir=tmp_path / "incomplete")
 
 
-def test_acceptance_gates_cannot_trade_off_groups_or_use_reference_import(
-    tmp_path, monkeypatch
-):
-    from steppy.artifacts import reference_manifest
-
-    reference = reference_manifest()
+def test_summary_requires_complete_matching_aggregates(tmp_path, monkeypatch):
     config = load_config("configs/models/raw-gaussian-fourier.yaml")
-    weights = tmp_path / "weights.pt"
-    torch.save({"config": config}, weights)
     path = tmp_path / "manifest.json"
     path.write_text("{}")
     manifest = {
         "horizons": config["evaluation"]["horizons"],
         "splits": config["evaluation"]["splits"],
-        "weights": str(weights),
-        "weights_sha256": sha256(weights),
+        "step": 6,
+        "weights_sha256": "weights",
         "source_checkpoint_sha256": "source",
-        "provenance": {"kind": "native-run"},
-        "selection": {"final": True},
     }
     monkeypatch.setattr(full_evaluate, "read_manifest", lambda path: (manifest, {}))
-    historical = json.loads(
-        (
-            full_evaluate.ROOT / "reference_results/historical-study-metrics.json"
-        ).read_text()
-    )
-    for horizon, splits in reference["groups"].items():
-        groups = {
-            split: {
-                "count": entry["count"],
-                "studies": historical["groups"][horizon][split],
-                "normalized_study_macro_energy": entry["score"],
-            }
-            for split, entry in splits.items()
-        }
-        write_json(
-            tmp_path / f"aggregate-{horizon}.json",
-            {
-                "complete": True,
-                "manifest_sha256": sha256(path),
-                "weights_sha256": manifest["weights_sha256"],
-                "groups": {horizon: groups},
-            },
-        )
-    assessed = full_evaluate.assess(path)
-    assert assessed["passed"]
-    assert all(
-        m["normalized_energy_change"] == 0
-        for groups in assessed["groups"].values()
-        for group in groups.values()
-        for m in group["studies"].values()
-    )
-    manifest["provenance"]["kind"] = "reference-import"
-    assert not full_evaluate.assess(path)["passed"]
-    manifest["provenance"]["kind"] = "native-run"
+    benchmark = {"groups": {
+        h: {s: {"count": 2, "studies": 1} for s in manifest["splits"]}
+        for h in manifest["horizons"]
+    }}
+    monkeypatch.setattr(full_evaluate, "benchmark_manifest", lambda *args: benchmark)
+    for index, horizon in enumerate(manifest["horizons"], 1):
+        write_json(tmp_path / f"aggregate-{horizon}.json", {
+            "complete": True,
+            "step": 6,
+            "manifest_sha256": sha256(path),
+            "weights_sha256": "weights",
+            "source_checkpoint_sha256": "source",
+            "groups": {horizon: {
+                split: {
+                    "count": 2,
+                    "studies": {"a": {"count": 2}},
+                    "normalized_study_macro_energy": index * (j + 1) / 4,
+                }
+                for j, split in enumerate(manifest["splits"])
+            }},
+        })
+    result = full_evaluate.summarize(path)
+    assert result["complete"]
+    assert result["split_means"] == {"test_temporal": 0.625, "test_individual": 1.25}
+    assert json.loads((tmp_path / "summary.json").read_text()) == result
     group = tmp_path / "aggregate-1h.json"
-    payload = json.loads(group.read_text())
-    payload["groups"]["1h"]["test_temporal"]["normalized_study_macro_energy"] *= 1.021
-    write_json(group, payload)
-    result = full_evaluate.assess(path)
-    assert not result["passed"] and not result["gates"]["1h/test_temporal"]
+    original = json.loads(group.read_text())
+    for field, value in (
+        ("complete", False), ("manifest_sha256", "stale"),
+        ("weights_sha256", "other"), ("source_checkpoint_sha256", "other"),
+        ("step", 4), ("groups", {}),
+    ):
+        write_json(group, {**original, field: value})
+        with pytest.raises(ValueError, match="mismatched aggregate"):
+            full_evaluate.summarize(path)
+    broken = copy.deepcopy(original)
+    broken["groups"]["1h"]["test_temporal"]["count"] = 1
+    write_json(group, broken)
+    with pytest.raises(ValueError, match="invalid benchmark aggregate"):
+        full_evaluate.summarize(path)
+    group.unlink()
+    with pytest.raises(FileNotFoundError):
+        full_evaluate.summarize(path)
 
 
 def test_concurrent_validation_completions_keep_best(tmp_path):

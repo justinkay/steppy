@@ -7,7 +7,7 @@ import uuid
 
 import torch
 
-from steppy.artifacts import ROOT, artifact_identities, write_json
+from steppy.artifacts import artifact_identities, write_json
 from steppy.compiled_data import CompiledDataset
 from steppy.config import load_config
 from steppy.data import TrainingBatches
@@ -161,7 +161,6 @@ def main():
         g["count"] for groups in result["groups"].values() for g in groups.values()
     )
     write_json(run_dir / "smoke-report.json", report)
-    write_json(ROOT / "reference_results/gpu-smoke.json", report)
     print(json.dumps(report, indent=2), flush=True)
 
 

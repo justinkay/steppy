@@ -221,41 +221,7 @@ def test_query_loss_is_global_query_mean_and_masked_padding_has_no_gradient():
     assert torch.count_nonzero(logits.grad[~mask]) == 0
 
 
-def test_strict_offline_mapping_and_production_parameter_count():
-    from scripts.import_reference import map_state
-    from steppy.artifacts import reference_manifest
-
+def test_production_parameter_count():
     config = load_config("configs/models/raw-gaussian-fourier.yaml")["model"]
     model = GaussianFourierModel(261, **config)
-    assert (
-        sum(p.numel() for p in model.parameters())
-        == reference_manifest()["parameter_count"]
-        == 28677376
-    )
-    small = small_model()
-    old = {}
-    for key, value in small.state_dict().items():
-        name = (
-            key.replace("observations.", "backbone.sequence_builder.", 1)
-            if key.startswith("observations.")
-            else "backbone." + key if key.startswith("transformer.") else key
-        )
-        if key == "observations.observation_proj.weight":
-            value = torch.cat((torch.zeros(value.shape[0], 3), value), dim=1)
-        if key == "observations.type_embed.weight":
-            value = torch.cat(
-                (value[:2], torch.zeros(5, value.shape[1]), value[2:]), dim=0
-            )
-        old[name] = value.clone()
-    mapped, mapping = map_state(old, small)
-    assert mapping["observations.observation_proj.weight"]["operation"] == "columns 3:7"
-    assert mapping["observations.type_embed.weight"]["operation"] == "rows [0, 1, 7]"
-    for key, value in small.state_dict().items():
-        torch.testing.assert_close(mapped[key], value, atol=0, rtol=0)
-    import pytest
-
-    with pytest.raises(ValueError, match="unmapped"):
-        map_state({**old, "unused": torch.tensor(1)}, small)
-    del old["decoder.query.bias"]
-    with pytest.raises(KeyError):
-        map_state(old, small)
+    assert sum(p.numel() for p in model.parameters()) == 28677376

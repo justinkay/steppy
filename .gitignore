@@ -1,9 +1,11 @@
 *.out
+*.png
+*.pdf
+visualizations/**/*.zip
+visualizations/**/*.json
+visualizations/**/*.csv
 *.md
-!docs/migration-spec.md
-!docs/migration-progress.md
 !docs/operations.md
-!reference/**/README.md
 artifacts/
 runs/
 .venv/

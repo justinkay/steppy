@@ -169,7 +169,31 @@ def save_checkpoint(run_dir, payload):
 
 
 def load_resume(path, *, data_paths=None):
-    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+    path = Path(path)
+    checkpoint = (
+        torch.load(path, map_location="cpu", weights_only=False)
+        if path.exists()
+        else None
+    )
+    if path.name == "last.pt":
+        snapshots = [
+            p
+            for p in path.parent.glob("step_*.pt")
+            if p.stem.removeprefix("step_").isdigit()
+        ]
+        latest = max(snapshots, key=lambda p: int(p.stem[5:]), default=None)
+        if latest is not None and (
+            checkpoint is None or int(latest.stem[5:]) > checkpoint["step"]
+        ):
+            # The immutable snapshot may have been published just before interruption.
+            run_identity = checkpoint["run_identity"] if checkpoint is not None else None
+            del checkpoint
+            checkpoint = torch.load(latest, map_location="cpu", weights_only=False)
+            if run_identity is not None and checkpoint["run_identity"] != run_identity:
+                raise ValueError("newer checkpoint belongs to a different run")
+            path = latest
+    if checkpoint is None:
+        raise FileNotFoundError(path)
     required = {
         "format",
         "step",
@@ -194,6 +218,7 @@ def load_resume(path, *, data_paths=None):
     if (
         type(checkpoint["step"]) is not int
         or not 0 <= checkpoint["step"] <= checkpoint["config"]["training"]["max_steps"]
+        or (path.stem.startswith("step_") and path.stem != f"step_{checkpoint['step']}")
     ):
         raise ValueError("invalid completed-step count")
     if checkpoint["identities"] != artifact_identities(checkpoint["config"]):

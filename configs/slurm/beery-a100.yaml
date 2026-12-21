@@ -1,5 +1,5 @@
 defaults:
-  partition: vision-beery
+  partition: vision-beery-a100
   qos: vision-beery-main
   account: vision-beery
   mem: 64GB
