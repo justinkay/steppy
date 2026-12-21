@@ -1,14 +1,9 @@
 # Steppy: Multi-scale, multi-species wildlife movement forecasting
 
+Justin Kay, Scott W. Forrest, and Sara Beery
 
-<p align="center">
-  <a href="https://data.csail.mit.edu/movebench/">[Website]</a>
-  <a href="https://arxiv.org/abs/2612.24379">[Paper]</a>
-</p>
+**ICLR 2027** [[Paper](https://arxiv.org/abs/2612.24379)]  
 
-<p align="center">
-  <strong>ICLR 2027</strong>
-</p>
 
 ### Architecture
 
