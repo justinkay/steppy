@@ -9,7 +9,7 @@ from steppy.training import initialize_ema, query_loss, update_ema
 
 
 def small_model(dropout=0):
-    config = load_config("configs/models/raw-gaussian-fourier.yaml")["model"]
+    config = load_config("configs/models/steppy.yaml")["model"]
     config.update(
         d_model=32,
         n_layers=2,
@@ -222,6 +222,6 @@ def test_query_loss_is_global_query_mean_and_masked_padding_has_no_gradient():
 
 
 def test_production_parameter_count():
-    config = load_config("configs/models/raw-gaussian-fourier.yaml")["model"]
+    config = load_config("configs/models/steppy.yaml")["model"]
     model = Steppy(261, **config)
     assert sum(p.numel() for p in model.parameters()) == 28677376

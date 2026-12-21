@@ -163,13 +163,14 @@ def job_active(job_id):
     return bool(result.stdout.strip())
 
 
-def dispatch_validation(run_dir, checkpoint, config, *, python=None):
+def dispatch_validation(run_dir, checkpoint, config):
     run_dir, checkpoint = Path(run_dir), Path(checkpoint)
     step = int(checkpoint.stem.removeprefix("step_"))
     if step not in scheduled_steps(config):
         raise ValueError("cannot dispatch an off-cadence validation")
+    mode = config["training"]["validation_mode"]
     command = [
-        str(python or sys.executable),
+        "python" if mode == "async_slurm" else sys.executable,
         str(ROOT / "validate.py"),
         "--checkpoint",
         str(checkpoint.resolve()),
@@ -179,7 +180,6 @@ def dispatch_validation(run_dir, checkpoint, config, *, python=None):
     command += ["--num-workers", str(config["training"]["num_workers"])]
     # Serialize dispatch through inline completion; the validator takes only the selection lock.
     with validation_lock(run_dir, f"step_{step}.dispatch.lock"):
-        mode = config["training"]["validation_mode"]
         with validation_lock(run_dir) as directory:
             if (directory / f"step_{step}.json").exists():
                 return "succeeded"

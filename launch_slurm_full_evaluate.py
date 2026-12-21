@@ -18,7 +18,6 @@ def main():
     parser.add_argument(
         "--aggregate-profile", default="configs/slurm/full-evaluation-cpu.yaml"
     )
-    parser.add_argument("--python", type=Path, default=ROOT / ".venv/bin/python")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     manifest_path = args.manifest.resolve() if args.manifest else prepare(args.run_dir)
@@ -36,7 +35,7 @@ def main():
         directory = manifest_path.parent / "launch"
         directory.mkdir(exist_ok=True)
         command = [
-            str(args.python.resolve()),
+            "python",
             str(ROOT / "full_evaluate.py"),
             "score",
             "--manifest",
@@ -56,7 +55,7 @@ def main():
         )
         aggregate_job = submit(
             [
-                str(args.python.resolve()),
+                "python",
                 str(ROOT / "full_evaluate.py"),
                 "aggregate",
                 "--manifest",
@@ -75,7 +74,7 @@ def main():
         aggregates.append(aggregate_job or f"AGGREGATE_{horizon}")
     summary_job = submit(
         [
-            str(args.python.resolve()),
+            "python",
             str(ROOT / "full_evaluate.py"),
             "summarize",
             "--manifest",

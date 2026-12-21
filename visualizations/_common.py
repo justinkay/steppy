@@ -10,7 +10,7 @@ import numpy as np
 from steppy.artifacts import sha256, write_json
 from steppy.config import ROOT
 
-RUN = "raw-gaussian-fourier-all-context-20260921-c512-s4"
+RUN = "steppy"
 INPUTS = ROOT / "artifacts/manuscript-figures" / RUN
 KEYS = ["timescale", "split", "study_id", "point_id_start"]
 COLORS = {"history": "#d47a15", "truth": "#c5286a"}

@@ -19,7 +19,7 @@ The encoder uses a causal self-attention mask that ensures observations only att
 **Decoder (top):** The hidden representation of each observation token is combined with random Fourier basis features of candidate locations to produce a spatial  prediction of where the animal will be τ units of time in the future.
 
 ### Main results
-<img width="1716" height="626" alt="energy_scores_by_distance_group_raw-gaussian-fourier-all-context-20260921-c512-s4 (1)" src="https://github.com/user-attachments/assets/06e95158-0475-4a12-8f01-797b1b8c2eef" />
+<img width="1716" height="626" alt="Steppy forecasting results by taxon and movement distance" src="https://github.com/user-attachments/assets/06e95158-0475-4a12-8f01-797b1b8c2eef" />
 
 **Steppy outperforms existing state-of-the-art wildlife movement forecasting methods significantly, displaying strong generalization to future time points and new individuals simultaneously.**
 Results comprise 110 species aggregated by taxonomy and median per-study maximum movement distance. Lower normalized energy scores are better. The top row is the [MoveBench](https://data.csail.mit.edu/movebench/) _temporal split_ containing held-out future time points of individuals in the training set. The bottom row is the MoveBench _individual split_, containing held-out individuals that were not seen during training.
@@ -28,8 +28,55 @@ Steppy is more accurate for every taxonomic grouping and every forecast horizon 
 
 ## Running Steppy
 
+```bash
+pip install -e .
+```
+
 ### Compile data
+
+We first compile multi-step training inputs into an efficient format for training Steppy.
+
+To compile MoveBench trajectories:
+
+```bash
+python -m scripts.prepare_dataset \
+  --studies {path/to/movebench}/releases/1.0.0/studies \
+  --output artifacts/movebench-1.0.0
+```
+
+To compile the expanded dataset (coming soon):
+
+```bash
+python -m scripts.prepare_dataset \
+  --csv-dir {path/to/csvs/} \
+  --studies {path/to/movebench}/releases/1.0.0/studies \
+  --output artifacts/production
+```
 
 ### Run training
 
+```bash
+python train.py \
+  --config configs/models/steppy.yaml \
+  --run-dir runs/production/steppy-seed1
+```
+
+To train on Slurm:
+
+```bash
+python launch_slurm_train.py \
+  --config configs/models/steppy.yaml \
+  --run-dir runs/production/steppy-seed1
+```
+
 ### Run full evaluation on MoveBench
+
+```bash
+python full_evaluate.py run \
+  --run-dir runs/production/steppy-seed1
+```
+
+```bash
+python launch_slurm_full_evaluate.py \
+  --run-dir runs/production/steppy-seed1
+```

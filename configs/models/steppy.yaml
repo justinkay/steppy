@@ -1,9 +1,9 @@
 schema_version: 1
 data:
-  train_dataset: artifacts/production-clean-20261216
-  evaluation_dataset: ../steppy2-sandbox/data/compiled/movebench-evaluation-20260913-all-studies
-  validation_manifest: ../steppy2-sandbox/manifests/fixed_validation_v5.json
-  taxonomy_csv: artifacts/production-clean-20261216/taxonomy_mappings.csv
+  train_dataset: artifacts/production
+  evaluation_dataset: artifacts/movebench-evaluation
+  validation_manifest: artifacts/fixed_validation_v5.json
+  taxonomy_csv: artifacts/production/taxonomy_mappings.csv
   context_length: 512
   horizon_min_hours: 0.3333333333333333
   horizon_max_hours: 168.0

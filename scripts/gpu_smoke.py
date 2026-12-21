@@ -36,7 +36,7 @@ def main():
     run_dir.mkdir(parents=True, exist_ok=False)
     if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
         raise RuntimeError("CUDA bfloat16 required")
-    config = load_config("configs/models/raw-gaussian-fourier.yaml")
+    config = load_config("configs/models/steppy.yaml")
     device = torch.device("cuda")
     taxonomy = load_taxonomy_vocabulary(config["data"]["taxonomy_csv"])
     identities = artifact_identities(config)

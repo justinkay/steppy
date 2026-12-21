@@ -5,9 +5,16 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from steppy.artifacts import artifact_identities, benchmark_manifest, sha256
+from steppy.artifacts import (
+    CHECKPOINT_FORMAT,
+    WEIGHTS_FORMAT,
+    artifact_identities,
+    benchmark_manifest,
+    sha256,
+)
 from steppy.config import ROOT, load_config
 from steppy.data import TrainingBatches
+from steppy.evaluation import load_evaluation_model
 from steppy.taxonomy import load_taxonomy_vocabulary
 from steppy.training import (
     build_model,
@@ -42,7 +49,7 @@ def assert_equal(a, b):
 def test_cleaned_run_resume_weights_optimizer_ema_rng_and_sample_index(
     tmp_path, monkeypatch, publication
 ):
-    c = load_config("configs/models/raw-gaussian-fourier.yaml")
+    c = load_config("configs/models/steppy.yaml")
     c["model"].update(
         d_model=32,
         n_layers=2,
@@ -127,6 +134,7 @@ def test_cleaned_run_resume_weights_optimizer_ema_rng_and_sample_index(
                 {"training": "test", "validation": "test-val"},
                 {"step": step, "metric": 1.0},
             )
+            assert payload["format"] == CHECKPOINT_FORMAT
             if step == 1 or publication == "complete":
                 saved = save_checkpoint(tmp_path, payload)
             else:
@@ -148,8 +156,23 @@ def test_cleaned_run_resume_weights_optimizer_ema_rng_and_sample_index(
     assert all(not torch.equal(before[k], v) for k, v in model.named_parameters())
     assert_equal(bank, ema["decoder.fourier_frequencies"])
     checkpoint, restored_taxonomy = load_resume(saved)
+    assert checkpoint["format"] == CHECKPOINT_FORMAT
     assert checkpoint["step"] == 2
     assert checkpoint["selection"] == {"step": 2, "metric": 1.0}
+    if publication == "complete":
+        weights_path = tmp_path / "weights.pt"
+        torch.save({
+            **{key: checkpoint[key] for key in ("config", "taxonomy", "identities", "step")},
+            "format": WEIGHTS_FORMAT,
+            "model": checkpoint["ema"],
+            "model_weights": "ema",
+        }, weights_path)
+        for path, expected_format in ((saved, CHECKPOINT_FORMAT), (weights_path, WEIGHTS_FORMAT)):
+            digest = sha256(path)
+            evaluation_model, _, metadata = load_evaluation_model(path, device)
+            assert metadata["format"] == expected_format
+            assert_equal(evaluation_model.state_dict(), checkpoint["ema"])
+            assert sha256(path) == digest
     if publication != "complete":
         import train
 
@@ -199,7 +222,7 @@ def test_cleaned_run_resume_weights_optimizer_ema_rng_and_sample_index(
 
 
 def test_workers_preserve_order_and_samples():
-    c = load_config("configs/models/raw-gaussian-fourier.yaml")
+    c = load_config("configs/models/steppy.yaml")
     c["training"].update(batch_size=2, max_steps=3, num_workers=0, pin_memory=False)
     c["data"].update(context_length=8, horizon_min_hours=1, horizon_max_hours=2)
     s = source()

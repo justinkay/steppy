@@ -5,6 +5,7 @@ import gzip
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 import torch
@@ -20,6 +21,47 @@ from steppy.evaluation import load_validation_manifest, study_macro
 from steppy.metrics import grid_energy_scores
 from steppy.wandb_logging import log_evaluation
 import steppy.validation as lifecycle
+
+
+@pytest.mark.parametrize("failed_stage", [None, "score", "aggregate"])
+def test_full_evaluation_run_cli_completes_or_stops_on_failure(
+    tmp_path, monkeypatch, capsys, failed_stage
+):
+    manifest_path = tmp_path / "evaluation/manifest.json"
+    manifest = {"horizons": ["1h", "12h", "1d", "7d"], "study_order": ["b", "a"]}
+    stages = {
+        "prepare": Mock(return_value=manifest_path),
+        "read_manifest": Mock(return_value=(manifest, {})),
+        "score": Mock(),
+        "aggregate": Mock(),
+        "summarize": Mock(return_value={"complete": True}),
+    }
+    if failed_stage:
+        stages[failed_stage].side_effect = RuntimeError("failed stage")
+    for name, stage in stages.items():
+        monkeypatch.setattr(full_evaluate, name, stage)
+    monkeypatch.setattr("sys.argv", [
+        "full_evaluate.py", "run", "--run-dir", str(tmp_path),
+        "--output-dir", str(manifest_path.parent),
+    ])
+    if failed_stage:
+        with pytest.raises(RuntimeError, match="failed stage"):
+            full_evaluate.main()
+        stages["summarize"].assert_not_called()
+        assert stages["score"].call_count == (1 if failed_stage == "score" else 2)
+        assert stages["aggregate"].call_count == (0 if failed_stage == "score" else 1)
+    else:
+        full_evaluate.main()
+        assert stages["score"].call_args_list == [
+            call(manifest_path, horizon, study, device=torch.device("cuda"))
+            for horizon in manifest["horizons"] for study in manifest["study_order"]
+        ]
+        assert stages["aggregate"].call_args_list == [
+            call(manifest_path, horizon) for horizon in manifest["horizons"]
+        ]
+        stages["summarize"].assert_called_once_with(manifest_path)
+        assert json.loads(capsys.readouterr().out) == {"complete": True}
+    stages["prepare"].assert_called_once_with(tmp_path, output_dir=manifest_path.parent)
 
 
 def result_for(path, step, score, config):
@@ -45,7 +87,7 @@ def result_for(path, step, score, config):
 
 
 def run_files(tmp_path):
-    c = load_config("configs/models/raw-gaussian-fourier.yaml")
+    c = load_config("configs/models/steppy.yaml")
     c["training"].update(max_steps=6, validation_interval=2)
     c["data"]["validation_manifest"] = str(tmp_path / "validation-manifest.json")
     Path(c["data"]["validation_manifest"]).write_text("{}")
@@ -259,7 +301,9 @@ def test_inline_wait_failure_retry_and_async_use_identical_validator(
     )
     pending = tmp_path / "checkpoints/step_4.pt"
     assert lifecycle.dispatch_validation(tmp_path, pending, c) == "submitted"
-    assert commands[0][:3] == submitted[0][:3] and commands[0][4:] == submitted[0][4:]
+    assert commands[0][0] == lifecycle.sys.executable
+    assert submitted[0][0] == "python"
+    assert commands[0][1:3] == submitted[0][1:3] and commands[0][4:] == submitted[0][4:]
     monkeypatch.setattr(lifecycle, "job_active", lambda job: True)
     assert (
         lifecycle.dispatch_validation(tmp_path, pending, c) == "submitted"
@@ -513,7 +557,7 @@ def test_prepare_pins_selected_ema_separately_from_last_and_hashes(
     from steppy.artifacts import CHECKPOINT_FORMAT, WEIGHTS_FORMAT, artifact_identities
     from steppy.taxonomy import load_taxonomy_vocabulary
 
-    c = load_config("configs/models/raw-gaussian-fourier.yaml")
+    c = load_config("configs/models/steppy.yaml")
     c["training"].update(max_steps=6, validation_interval=2)
     run = tmp_path / "run"
     (run / "checkpoints").mkdir(parents=True)
@@ -640,7 +684,7 @@ def test_prepare_pins_selected_ema_separately_from_last_and_hashes(
 
 
 def test_summary_requires_complete_matching_aggregates(tmp_path, monkeypatch):
-    config = load_config("configs/models/raw-gaussian-fourier.yaml")
+    config = load_config("configs/models/steppy.yaml")
     path = tmp_path / "manifest.json"
     path.write_text("{}")
     manifest = {

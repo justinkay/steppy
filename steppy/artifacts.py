@@ -11,8 +11,8 @@ from movebench.geometry import LOCAL_GEOMETRY
 
 from steppy.config import ROOT
 
-CHECKPOINT_FORMAT = "steppy.gaussian-fourier.resume.v1"
-WEIGHTS_FORMAT = "steppy.gaussian-fourier.weights.v1"
+CHECKPOINT_FORMAT = "steppy.resume.v1"
+WEIGHTS_FORMAT = "steppy.weights.v1"
 
 
 def sha256(path):

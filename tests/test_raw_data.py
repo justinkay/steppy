@@ -88,14 +88,14 @@ def test_raw_context_all_queries_targets_after_terminal_and_individual_boundary(
 
 @pytest.mark.parametrize("factor", [0, -1, float("nan"), float("inf")])
 def test_invalid_training_timing_factor(factor):
-    c = load_config("configs/models/raw-gaussian-fourier.yaml")
+    c = load_config("configs/models/steppy.yaml")
     c["data"]["target_time_tolerance_factor"] = factor
     with pytest.raises(ValueError):
         validate_config(c)
 
 
 def test_strict_config_and_taxonomy_roundtrip():
-    c = load_config("configs/models/raw-gaussian-fourier.yaml")
+    c = load_config("configs/models/steppy.yaml")
     taxonomy = load_taxonomy_vocabulary(ROOT / "taxonomy_mappings.csv")
     assert taxonomy.num_nodes == 261
     assert (
@@ -117,7 +117,7 @@ def test_sampling_index_reproducibility_and_pinned_tolerance_independence():
         manifest=SimpleNamespace(study_order=["fixture"]),
         study=lambda name, **kwargs: s,
     )
-    c = load_config("configs/models/raw-gaussian-fourier.yaml")
+    c = load_config("configs/models/steppy.yaml")
     c["training"].update(batch_size=2)
     c["data"].update(context_length=20, horizon_min_hours=1, horizon_max_hours=2)
     training = TrainingBatches(compiled, c["data"], c["training"])

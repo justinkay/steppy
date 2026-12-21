@@ -1,6 +1,7 @@
 from collections import Counter
 import json
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -11,7 +12,7 @@ import yaml
 from scripts.prepare_dataset import (
     GPS, ID, LAT, LON, SET_COL, TAXON, TIME, UNKNOWN, LeakageAudit, audit_dataset,
     Source, Track, benchmark_sources, calendar_features, compile_study,
-    group_tracks, prepare, protected_mask, read_tracks, thin_indices,
+    group_tracks, main, prepare, protected_mask, read_tracks, thin_indices,
 )
 from steppy.compiled_data import CompiledDataset
 from steppy.config import ROOT
@@ -34,7 +35,7 @@ def benchmark(tmp_path, rows=None):
     directory.mkdir(parents=True)
     rows.to_csv(directory / "trajectories.csv", index=False)
     (directory / "manifest.json").write_text(json.dumps({"source_csv": "/original/official.csv"}))
-    (root / "release.yaml").write_text(yaml.safe_dump({"studies": ["published"]}))
+    (root / "release.yaml").write_text(yaml.safe_dump({"release": "1.0.0", "studies": ["published"]}))
     return root / "studies"
 
 
@@ -214,9 +215,66 @@ def test_audit_detects_rounded_coordinates_with_a_shifted_clock(tmp_path):
 
 def test_incomplete_benchmark_cannot_pass(tmp_path):
     studies = benchmark(tmp_path)
-    (studies.parent / "release.yaml").write_text(yaml.safe_dump({"studies": ["published", "missing"]}))
+    (studies.parent / "release.yaml").write_text(yaml.safe_dump(
+        {"release": "1.0.0", "studies": ["published", "missing"]}))
     with pytest.raises(ValueError, match="Incomplete"):
         benchmark_sources(studies)
+
+
+def test_movebench_command_preserves_release_training_rows(tmp_path, monkeypatch):
+    rows = fixes(80, taxon="Capreolus capreolus")
+    rows[TIME] = pd.date_range("2020-01-01", periods=len(rows), freq="5min")
+    rows["point_id"] = np.arange(len(rows)) * 3 + 100
+    rows[SET_COL] = "train"
+    rows.loc[60:69, SET_COL] = "test_temporal"
+    rows.loc[70:, SET_COL] = "test_individual"
+    rows.loc[5, SET_COL] = "unused"
+    rows["manually-marked-outlier"] = False
+    rows.loc[6, "manually-marked-outlier"] = True
+    rows.loc[7, TAXON] = None
+    rows.loc[8, LAT] = np.nan
+    studies = benchmark(tmp_path, rows)
+    # Two published studies with identical observations must remain separate.
+    second = studies / "second"
+    second.mkdir()
+    for filename in ("trajectories.csv", "manifest.json"):
+        (second / filename).write_bytes((studies / "published" / filename).read_bytes())
+    (studies.parent / "release.yaml").write_text(yaml.safe_dump(
+        {"release": "1.0.0", "studies": ["published", "second"]}))
+    output = tmp_path / "movebench"
+    monkeypatch.setattr(sys, "argv", ["prepare_dataset", "--studies", str(studies),
+                                     "--output", str(output)])
+    main()
+    expected = rows.iloc[:60].drop(index=[5, 6, 7, 8])
+    taxonomy = load_taxonomy_vocabulary(output / "taxonomy_mappings.csv")
+    compiled = CompiledDataset(output, taxonomy)
+    assert compiled.manifest.study_order == ("published", "second")
+    assert compiled.manifest.compiler_config["movebench_release"] == "1.0.0"
+    assert compiled.manifest.compiler_config["training_source"] == "movebench"
+    for name in compiled.manifest.study_order:
+        study = compiled.study(name)
+        np.testing.assert_array_equal(study.point_ids, expected["point_id"])
+        np.testing.assert_array_equal(study.timestamps_ns, expected[TIME].to_numpy("datetime64[ns]").view("int64"))
+        np.testing.assert_allclose(study.latitudes, expected[LAT], rtol=0, atol=1e-13)
+        np.testing.assert_allclose(study.longitudes, expected[LON], rtol=0, atol=1e-13)
+        assert study.taxon_dictionary == ("Capreolus capreolus",)
+        assert np.min(np.diff(study.timestamps_ns)) == 5 * 60_000_000_000
+    report = json.loads((output / "preparation.json").read_text())
+    assert report["rows"]["retained"] == 2 * len(expected)
+    assert len(report["inputs"]) == 2
+    assert report["excluded_identities"] == []
+    with pytest.raises(FileExistsError):
+        prepare(None, studies, output)
+
+
+def test_movebench_rejects_another_release(tmp_path):
+    studies = benchmark(tmp_path)
+    (studies.parent / "release.yaml").write_text(yaml.safe_dump(
+        {"release": "1.0.1", "studies": ["published"]}))
+    output = tmp_path / "unpublished"
+    with pytest.raises(ValueError, match="release 1.0.0"):
+        prepare(None, studies, output)
+    assert not output.exists()
 
 
 def test_compile_bursts_never_cross_animals(tmp_path):

@@ -12,11 +12,10 @@ def main():
     source.add_argument("--resume", type=Path)
     parser.add_argument("--run-dir", type=Path)
     parser.add_argument("--profile", default="configs/slurm/beery-a100.yaml")
-    parser.add_argument("--python", type=Path, default=ROOT / ".venv/bin/python")
     parser.add_argument("--validation-mode", choices=["inline", "async_slurm"])
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
-    command = [str(args.python.resolve()), str(ROOT / "train.py")]
+    command = ["python", str(ROOT / "train.py")]
     if args.config:
         load_config(args.config)
         if args.run_dir is None:

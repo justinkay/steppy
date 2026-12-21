@@ -18,10 +18,12 @@ from movebench.trajectories import (
     LAT_COL as LAT,
     LON_COL as LON,
     OUTLIER_COL,
+    POINT_ID_COL,
     SET_COL,
     TIME_COL as TIME,
     compute_step_length_extent_m,
     fit_interval_gap_cutoffs,
+    load_trajectories_csv,
     prepare_interval_step_starts,
 )
 from scipy import sparse
@@ -85,7 +87,10 @@ def training_sources(directory):
 
 def benchmark_sources(studies):
     release = studies.parent / "release.yaml"
-    expected = set(yaml.safe_load(release.read_text())["studies"])
+    definition = yaml.safe_load(release.read_text())
+    if definition["release"] != "1.0.0":
+        raise ValueError("Expected MoveBench release 1.0.0")
+    expected = set(definition["studies"])
     paths = sorted(studies.glob("*/trajectories.csv"))
     if not expected or {p.parent.name for p in paths} != expected:
         raise ValueError("Incomplete MoveBench study directory")
@@ -734,7 +739,8 @@ def compile_study(root, study, rows, compiler_sha, origins):
     ends = np.append(bursts, np.uint32(n))
     codes, taxa = pd.factorize(rows[TAXON], sort=True)
     arrays = {
-        "point_ids": np.arange(n, dtype=np.int64),
+        "point_ids": (rows[POINT_ID_COL].to_numpy(dtype=np.int64)
+                      if POINT_ID_COL in rows else np.arange(n, dtype=np.int64)),
         "timestamps_ns": rows[TIME].to_numpy("datetime64[ns]").view("int64"),
         "longitudes": rows[LON].to_numpy(),
         "latitudes": rows[LAT].to_numpy(),
@@ -800,17 +806,48 @@ def prepare_study(item, root, compiler_sha):
     return study, len(rows), entry, counts, report.get("screening", []), screening.warnings
 
 
+def prepare_movebench_study(source, root, compiler_sha, taxa):
+    rows = load_trajectories_csv(source.path)
+    counts = Counter(input=len(rows))
+    counts["non_training"] = int(rows[SET_COL].ne("train").sum())
+    rows = rows.loc[rows[SET_COL].eq("train")]
+    columns = [ID, *GPS, TAXON, POINT_ID_COL]
+    valid = rows[columns].notna().all(axis=1)
+    counts["invalid"] = int((~valid).sum())
+    rows = rows.loc[valid, columns].sort_values(
+        [ID, TIME, POINT_ID_COL], kind="stable"
+    ).reset_index(drop=True)
+    rows[ID] = rows[ID].astype(str)
+    rows[TAXON] = rows[TAXON].astype(str).str.strip()
+    unreviewed = set(rows[TAXON]) - taxa
+    if unreviewed:
+        raise ValueError(f"Taxa need reviewed local mappings: {sorted(unreviewed)}")
+    study = source.path.parent.name
+    origins = {name: [dict(study=study, individual=name)] for name in rows[ID].unique()}
+    entry = compile_study(root, study, rows, compiler_sha, origins) if len(rows) else None
+    return study, len(rows), entry, counts, [], []
+
+
 def prepare(sources, studies, output, taxonomy_csv=ROOT / "taxonomy_mappings.csv", transform=None,
             excluded_identities=()):
     if output.exists():
         raise FileExistsError(output)
-    if not sources or len({s.path.stem for s in sources}) != len(sources):
+    movebench_only = sources is None
+    if movebench_only:
+        sources = benchmark_sources(studies)
+    elif not sources or len({s.path.stem for s in sources}) != len(sources):
         raise ValueError("Expected nonempty training sources with unique study IDs")
     compiler_sha = sha256(__file__)
-    screening = LeakageAudit(studies)
+    screening = None if movebench_only else LeakageAudit(studies)
     counts, entries = Counter(), {}
     report = dict(inputs=[], benchmark=[], animals=[], unsupported=[], rows=counts,
-                  excluded_identities=[*EXCLUDED_IDENTITIES, *excluded_identities])
+                  excluded_identities=[] if movebench_only else [*EXCLUDED_IDENTITIES, *excluded_identities])
+    if movebench_only:
+        report["release_sha256"] = sha256(studies.parent / "release.yaml")
+        report["inputs"] = [dict(path=str(s.path), sha256=sha256(s.path),
+                                 manifest_sha256=sha256(s.path.with_name("manifest.json")))
+                            for s in sources]
+        report["input_rows"] = "After MoveBench outlier and timestamp filtering"
     if transform is not None:
         import inspect
         report["extension_sha256"] = sha256(inspect.getsourcefile(getattr(transform, "func", transform)))
@@ -825,11 +862,16 @@ def prepare(sources, studies, output, taxonomy_csv=ROOT / "taxonomy_mappings.csv
                 writer = csv.DictWriter(handle, fieldnames=list(taxonomy.rows[0]))
                 writer.writerow({"input_name": UNKNOWN})
             taxonomy = load_taxonomy_vocabulary(root / "taxonomy_mappings.csv")
-        merged = merge_studies(sources, studies, taxonomy, counts, report, transform)
         report["weak_matches"] = []
-        with ProcessPoolExecutor(max_workers=4, initializer=initialize_screening_worker,
-                                 initargs=(screening,)) as pool:
-            compiled = pool.map(partial(prepare_study, root=root, compiler_sha=compiler_sha), merged)
+        with ProcessPoolExecutor(max_workers=4,
+                                 initializer=None if movebench_only else initialize_screening_worker,
+                                 initargs=() if movebench_only else (screening,)) as pool:
+            if movebench_only:
+                compiled = pool.map(partial(prepare_movebench_study, root=root,
+                                           compiler_sha=compiler_sha, taxa=set(taxonomy.by_input)), sources)
+            else:
+                merged = merge_studies(sources, studies, taxonomy, counts, report, transform)
+                compiled = pool.map(partial(prepare_study, root=root, compiler_sha=compiler_sha), merged)
             for study, n, entry, removed, findings, warnings in compiled:
                 counts.update(removed)
                 report.setdefault("screening", []).extend(findings)
@@ -852,24 +894,29 @@ def prepare(sources, studies, output, taxonomy_csv=ROOT / "taxonomy_mappings.csv
             version=COMPILED_DATASET_VERSION, kind="training", studies=entries,
             study_order=list(entries), compiler_sha256=compiler_sha,
             compiler_config=dict(support_horizons=SUPPORT_HOURS,
-                                 context_sequence_lengths={}, training_split="train"),
+                                 context_sequence_lengths={}, training_split="train",
+                                 movebench_release="1.0.0",
+                                 training_source="movebench" if movebench_only else "production"),
             row_counts=counts, taxonomy_sha256=taxonomy.csv_sha256,
         ))
-        audit = audit_dataset(root, studies)
-        write_json(root / "audit.json", audit)
-        if not audit["passed"]:
-            raise ValueError("Leakage audit failed; dataset was not published:\n" + json.dumps(audit, indent=2))
+        if not movebench_only:
+            audit = audit_dataset(root, studies)
+            write_json(root / "audit.json", audit)
+            if not audit["passed"]:
+                raise ValueError("Leakage audit failed; dataset was not published:\n" + json.dumps(audit, indent=2))
         root.rename(output)
     print(json.dumps(dict(counts)), sha256(output / "manifest.json"))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--csv-dir", type=Path, required=True, help="Unthinned, expanded training CSVs")
-    parser.add_argument("--studies", type=Path, required=True, help="MoveBench studies directory")
+    parser.add_argument("--csv-dir", type=Path,
+                        help="Expanded production CSVs; omit to compile only MoveBench training data")
+    parser.add_argument("--studies", type=Path, required=True, help="MoveBench 1.0.0 studies directory")
     parser.add_argument("--output", type=Path, required=True, help="New compiled training directory")
     args = parser.parse_args()
-    prepare(training_sources(args.csv_dir), args.studies, args.output)
+    prepare(training_sources(args.csv_dir) if args.csv_dir is not None else None,
+            args.studies, args.output)
 
 
 if __name__ == "__main__":

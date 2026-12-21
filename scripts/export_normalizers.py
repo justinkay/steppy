@@ -74,7 +74,7 @@ def main():
         default=ROOT / "artifacts/full_evaluation_normalizers.json",
     )
     args = parser.parse_args()
-    config = load_config("configs/models/raw-gaussian-fourier.yaml")
+    config = load_config("configs/models/steppy.yaml")
     identities = artifact_identities(config)
     compiled = CompiledDataset(
         config["data"]["evaluation_dataset"],

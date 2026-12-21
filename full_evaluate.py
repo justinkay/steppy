@@ -428,9 +428,10 @@ def summarize(manifest_path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="operation", required=True)
-    p = sub.add_parser("prepare")
-    p.add_argument("--run-dir", type=Path, required=True)
-    p.add_argument("--output-dir", type=Path)
+    for name in ("run", "prepare"):
+        p = sub.add_parser(name)
+        p.add_argument("--run-dir", type=Path, required=True)
+        p.add_argument("--output-dir", type=Path)
     p = sub.add_parser("score")
     p.add_argument("--manifest", type=Path, required=True)
     p.add_argument("--horizon", required=True)
@@ -445,7 +446,15 @@ def main():
         if name == "aggregate":
             p.add_argument("--horizon", required=True)
     args = parser.parse_args()
-    if args.operation == "prepare":
+    if args.operation == "run":
+        manifest_path = prepare(args.run_dir, output_dir=args.output_dir)
+        manifest, _ = read_manifest(manifest_path)
+        for horizon in manifest["horizons"]:
+            for study in manifest["study_order"]:
+                score(manifest_path, horizon, study, device=torch.device("cuda"))
+            aggregate(manifest_path, horizon)
+        print(json.dumps(summarize(manifest_path), indent=2))
+    elif args.operation == "prepare":
         print(prepare(args.run_dir, output_dir=args.output_dir))
     elif args.operation == "score":
         study = args.study_id
