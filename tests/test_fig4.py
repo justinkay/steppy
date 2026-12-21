@@ -5,7 +5,7 @@ import pytest
 pytest.importorskip("matplotlib")
 pytest.importorskip("pyarrow")
 
-from visualizations.fig4.plot_fig4 import baseline_group, summarize
+from scripts.evaluate_context import baseline_group, summarize
 
 
 def baseline():

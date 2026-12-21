@@ -1,5 +1,3 @@
-"""Fresh or resumed continuous-horizon training of the canonical model."""
-
 import argparse
 import fcntl
 import json

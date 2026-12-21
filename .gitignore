@@ -4,8 +4,8 @@
 visualizations/**/*.zip
 visualizations/**/*.json
 visualizations/**/*.csv
+visualizations/outputs/
 *.md
-!docs/operations.md
 artifacts/
 runs/
 .venv/

@@ -1,5 +1,3 @@
-"""Score a pinned validation cohort with the same validator in both execution modes."""
-
 import argparse
 from contextlib import nullcontext
 import json

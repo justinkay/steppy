@@ -1,5 +1,3 @@
-"""Submit one fresh or resumed training run using an explicit Python environment."""
-
 import argparse
 from pathlib import Path
 

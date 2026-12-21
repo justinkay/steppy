@@ -4,7 +4,7 @@ import torch
 from torch.nn import functional as F
 
 from steppy.config import load_config
-from steppy.model import GaussianFourierModel, apply_rope
+from steppy.model import Steppy, apply_rope
 from steppy.training import initialize_ema, query_loss, update_ema
 
 
@@ -20,7 +20,7 @@ def small_model(dropout=0):
         decoder_hidden_dim=8,
         fourier_num_frequencies=8,
     )
-    return GaussianFourierModel(12, **config)
+    return Steppy(12, **config)
 
 
 def batch(length=6):
@@ -223,5 +223,5 @@ def test_query_loss_is_global_query_mean_and_masked_padding_has_no_gradient():
 
 def test_production_parameter_count():
     config = load_config("configs/models/raw-gaussian-fourier.yaml")["model"]
-    model = GaussianFourierModel(261, **config)
+    model = Steppy(261, **config)
     assert sum(p.numel() for p in model.parameters()) == 28677376

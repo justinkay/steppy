@@ -11,7 +11,7 @@ from steppy.artifacts import CHECKPOINT_FORMAT, WEIGHTS_FORMAT, identity_hash, s
 from steppy.config import validate_config
 from steppy.data import collate
 from steppy.metrics import grid_energy_scores
-from steppy.model import GaussianFourierModel
+from steppy.model import Steppy
 from steppy.taxonomy import TaxonomyVocabulary, load_taxonomy_vocabulary
 from steppy.training import model_batch
 
@@ -45,7 +45,7 @@ def load_evaluation_model(path, device, *, data_paths=None):
     )
     if artifact["format"] == WEIGHTS_FORMAT and artifact["model_weights"] != "ema":
         raise ValueError("evaluation requires EMA weights")
-    model = GaussianFourierModel(taxonomy.num_nodes, **config["model"]).to(device)
+    model = Steppy(taxonomy.num_nodes, **config["model"]).to(device)
     model.load_state_dict(state, strict=True)
     model.eval()
     metadata = {

@@ -1,5 +1,3 @@
-"""Scalar metrics and run identities in the existing W&B projects."""
-
 from pathlib import Path
 
 import wandb

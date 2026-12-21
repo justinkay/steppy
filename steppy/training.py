@@ -17,12 +17,12 @@ from steppy.artifacts import (
 )
 from steppy.config import ROOT, validate_config
 from steppy.data import MODEL_FIELDS
-from steppy.model import GaussianFourierModel
+from steppy.model import Steppy
 from steppy.taxonomy import TaxonomyVocabulary
 
 
 def build_model(config, taxonomy, device):
-    return GaussianFourierModel(taxonomy.num_nodes, **config["model"]).to(device)
+    return Steppy(taxonomy.num_nodes, **config["model"]).to(device)
 
 
 def initialize_ema(model):

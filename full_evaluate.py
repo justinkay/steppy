@@ -1,5 +1,3 @@
-"""Pin the selected EMA, score study shards, and reject incomplete benchmark results."""
-
 import argparse
 import csv
 import gzip

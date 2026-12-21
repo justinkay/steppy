@@ -1,5 +1,3 @@
-"""Pin once, submit one study array per horizon, then afterok aggregation."""
-
 import argparse
 from pathlib import Path
 
