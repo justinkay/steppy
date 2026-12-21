@@ -1,6 +1,5 @@
 from copy import deepcopy
 from importlib.metadata import version
-import json
 from pathlib import Path
 import subprocess
 
@@ -104,8 +103,7 @@ def runtime_provenance(device):
             ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
         ).strip(),
         "source_files": {str(path.relative_to(ROOT)): sha256(path) for path in files},
-        "movebench": json.loads((ROOT / "movebench.lock.json").read_text()),
-        "environment_lock_sha256": sha256(ROOT / "environment/requirements.lock"),
+        "pyproject_sha256": sha256(ROOT / "pyproject.toml"),
         "versions": {
             name: version(name)
             for name in ("torch", "numpy", "pyproj", "PyYAML", "wandb", "pandas")

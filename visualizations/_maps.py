@@ -15,9 +15,10 @@ from rasterio.transform import from_bounds
 from rasterio.warp import reproject
 
 from movebench.geometry import local_aeqd_crs, local_bounds_to_wgs84_parts
+from movebench.layers.config import FixedStepSpec
 from movebench.layers.constants import GEE_NODATA_SENTINEL
 from movebench.layers.io import LayerIO
-from movebench.layers.plan import LayerPlan
+from movebench.layers.plan import Channel, LayerPlan
 from movebench.rasters import reproject_to_meters
 
 
@@ -31,7 +32,12 @@ class RasterSources:
     def __init__(self, filename):
         sources = json.loads(Path(filename).read_text())
         self.studies = sources["studies"]
-        self.plans = {name: LayerPlan.from_dict(plan) for name, plan in sources["plans"].items()}
+        self.plans = {}
+        for name, plan in sources["plans"].items():
+            plan["channels"] = [Channel(**channel) for channel in plan["channels"]]
+            if plan.get("step") is not None:
+                plan["step"] = FixedStepSpec(**plan["step"])
+            self.plans[name] = LayerPlan(**plan)
 
     @lru_cache(maxsize=256)
     def layers(self, timescale, study):
